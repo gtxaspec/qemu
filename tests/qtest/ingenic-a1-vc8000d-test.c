@@ -322,6 +322,121 @@ static void test_pp_crop(void)
     qtest_quit(qts);
 }
 
+/*
+ * Issue #34: a floor of idle virtual time between one job's decode stall
+ * ending and the next job's decode starting, so the guest's cores run and
+ * release pictures between back-to-back decodes (otherwise libimp reports
+ * -99, no free picture buffer). Two chained picture jobs, each a junk
+ * slice that completes mid-grey to its own output buffer; the second
+ * buffer turns grey only once its decode has run, which is the observable.
+ */
+#define J2          (RAM + 0x200)
+#define STRM2       (RAM + 0x2000)
+#define OUT1_LUMA   (RAM + 0x30000)
+#define OUT1_CHROMA (RAM + 0x38000)
+#define OUT2_LUMA   (RAM + 0x40000)
+#define OUT2_CHROMA (RAM + 0x48000)
+#define STATUS2     (RAM + 0x1100)
+
+static void floor_build(QTestState *qts)
+{
+    static const uint8_t strm[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84,
+                                    0, 0, 0, 0, 0 };
+    const uint32_t job1[] = {
+        OP_WREG(1, 0x100c), 0x7800000f,
+        OP_WREG(1, 0x1010), (8 << 19) | (8 << 6),
+        OP_WREG(1, 0x1018), sizeof(strm),
+        OP_WREG(1, 0x12a4), STRM2,
+        OP_WREG(1, 0x1104), OUT1_LUMA,
+        OP_WREG(1, 0x118c), OUT1_CHROMA,
+        OP_WREG(1, 0x1408), 0x1000,
+        OP_WREG(1, 0x140c), 0,
+        OP_WREG(1, 0x1004), 1,
+        OP_STALL(0x100), 0,
+        OP_RREG(1, 0x1004), STATUS, 0, 0,
+        OP_JMP | (1 << 26), J2, 0, 9,
+    };
+    const uint32_t job2[] = {
+        OP_WREG(1, 0x100c), 0x7800000f,
+        OP_WREG(1, 0x1010), (8 << 19) | (8 << 6),
+        OP_WREG(1, 0x1018), sizeof(strm),
+        OP_WREG(1, 0x12a4), STRM2,
+        OP_WREG(1, 0x1104), OUT2_LUMA,
+        OP_WREG(1, 0x118c), OUT2_CHROMA,
+        OP_WREG(1, 0x1408), 0x1000,
+        OP_WREG(1, 0x140c), 0,
+        OP_WREG(1, 0x1004), 1,
+        OP_STALL(0x100), 0,
+        OP_RREG(1, 0x1004), STATUS2, 0, 0,
+        OP_JMP, 0, 0, 10,
+    };
+
+    qtest_memwrite(qts, STRM2, strm, sizeof(strm));
+    qtest_memset(qts, OUT1_LUMA, 0xee, 0x1000);
+    qtest_memset(qts, OUT2_LUMA, 0xee, 0x1000);
+    put(qts, RAM, job1, ARRAY_SIZE(job1));
+    put(qts, J2, job2, ARRAY_SIZE(job2));
+    qtest_writel(qts, VCMD + 0x48, 0xffff00ff);
+    qtest_writel(qts, VCMD + 0x50, RAM);
+    qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(job1) / 2);
+    qtest_writel(qts, VCMD + 0x40, 0x01);
+}
+
+/* the whole luma and chroma planes grey: the floor delays, never corrupts */
+static void floor_check_grey(QTestState *qts)
+{
+    uint8_t buf[0x1000];
+
+    qtest_memread(qts, OUT2_LUMA, buf, sizeof(buf));
+    for (unsigned i = 0; i < sizeof(buf); i++) {
+        g_assert_cmphex(buf[i], ==, 0x80);
+    }
+    qtest_memread(qts, OUT2_CHROMA, buf, 0x800);
+    for (unsigned i = 0; i < 0x800; i++) {
+        g_assert_cmphex(buf[i], ==, 0x80);
+    }
+}
+
+/* the default floor (300 us) holds the second decode past the 544 us stall */
+static void test_decode_floor(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1 "
+        "-global ingenic-a1-vc8000d.floor-ns=300000");
+
+    floor_build(qts);
+    /* the first job decodes at once; its stall holds the chain */
+    g_assert_cmphex(qtest_readb(qts, OUT1_LUMA), ==, 0x80);
+    g_assert_cmphex(qtest_readb(qts, OUT2_LUMA), ==, 0xee);
+
+    /* past the 544 us stall, but inside the 300 us floor: job 2 held */
+    qtest_clock_step(qts, 600000);
+    g_assert_cmphex(qtest_readb(qts, OUT1_LUMA), ==, 0x80);
+    g_assert_cmphex(qtest_readb(qts, OUT2_LUMA), ==, 0xee);
+
+    /* past the floor: job 2 decodes, byte for byte as without it */
+    qtest_clock_step(qts, 400000);
+    g_assert_cmphex(qtest_readb(qts, OUT2_LUMA), ==, 0x80);
+    floor_check_grey(qts);
+    qtest_quit(qts);
+}
+
+/* floor-ns=0 keeps the old behaviour: the second decode follows the stall */
+static void test_decode_floor_off(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1 "
+        "-global ingenic-a1-vc8000d.floor-ns=0");
+
+    floor_build(qts);
+    g_assert_cmphex(qtest_readb(qts, OUT1_LUMA), ==, 0x80);
+    g_assert_cmphex(qtest_readb(qts, OUT2_LUMA), ==, 0xee);
+
+    /* no floor: by 600 us job 2 has decoded, where the floor held it */
+    qtest_clock_step(qts, 600000);
+    g_assert_cmphex(qtest_readb(qts, OUT2_LUMA), ==, 0x80);
+    floor_check_grey(qts);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -336,5 +451,8 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
+    qtest_add_func("ingenic-a1-vc8000d/decode-floor", test_decode_floor);
+    qtest_add_func("ingenic-a1-vc8000d/decode-floor-off",
+                   test_decode_floor_off);
     return g_test_run();
 }

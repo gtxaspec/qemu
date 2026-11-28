@@ -42,6 +42,7 @@ struct IngenicA1Vc8000dState {
     uint32_t vcmd_version;
     uint32_t dec_id;
     uint32_t build_id;
+    uint32_t floor_ns;          /* min idle before a decode (issue #34) */
 
     Vc8000dCodec *codec;
     bool warned_nodec;
@@ -50,6 +51,8 @@ struct IngenicA1Vc8000dState {
     bool stalled;
     unsigned patch_waits;       /* retries of an unfilled status address */
     uint64_t resume;            /* the command after the stall */
+    int64_t last_job_end;       /* virtual time a job's decode stall ended */
+    bool decoded;               /* a decode ran since the last stall */
 };
 
 #endif

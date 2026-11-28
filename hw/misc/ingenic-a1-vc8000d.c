@@ -69,6 +69,16 @@
  */
 #define STALL_NS        (544 * 1000)
 
+/*
+ * A floor of idle virtual time between one job's decode stall ending and
+ * the next job's decode starting. A synchronous decode holds the BQL for
+ * its host time; back to back under host load the guest's cores never run,
+ * so the VO/IPU path does not release pictures and the next decode finds
+ * none free, which libimp reports as -99 (issue #34). The floor is a gap
+ * with the lock free, so the guest runs between decodes. 0 disables it.
+ */
+#define FLOOR_NS        (300 * 1000)
+
 /* a status address still in the first page is waited for, 100 ms at most */
 #define PATCH_MIN       0x1000
 #define PATCH_WAIT_NS   (50 * 1000)
@@ -87,6 +97,9 @@
 #define DEC_CTRL_E      BIT(0)
 #define DEC_CTRL_IRQ    BIT(8)
 #define DEC_CTRL_RDY    BIT(12)
+
+/* the core's control register as a device offset, for the floor check */
+#define DEC_CTRL_OFF    (VC8000D_DEC_BASE + DEC_CTRL * 4)
 
 /*
  * VCMD +0x08 to +0x3c, read on a bench A1N after vdec.ko had initialised.
@@ -134,6 +147,7 @@ static void vc8000d_dec_write(IngenicA1Vc8000dState *s, unsigned idx,
             vc8000d_codec_run(s);
             s->dec[DEC_CTRL] &= ~DEC_CTRL_E;
             s->dec[DEC_CTRL] |= DEC_CTRL_IRQ;
+            s->decoded = true;
         }
         return;
     default:
@@ -179,6 +193,25 @@ static bool vc8000d_fetch(IngenicA1Vc8000dState *s, uint64_t addr,
 }
 
 /*
+ * True when the WREG command at addr (cnt words starting at device offset
+ * reg) sets the core's enable bit, i.e. it starts a decode. The driver
+ * writes the control register last, on its own or at the end of a run of
+ * registers, so the word is looked up by offset rather than assumed.
+ */
+static bool vc8000d_wreg_decodes(IngenicA1Vc8000dState *s, uint64_t addr,
+                                 uint32_t reg, uint32_t cnt)
+{
+    uint32_t v, i;
+
+    if (reg > DEC_CTRL_OFF || DEC_CTRL_OFF >= reg + cnt * 4 ||
+        (DEC_CTRL_OFF - reg) % 4) {
+        return false;
+    }
+    i = (DEC_CTRL_OFF - reg) / 4;
+    return vc8000d_fetch(s, addr + 4 + i * 4, &v, 1) && (v & DEC_CTRL_E);
+}
+
+/*
  * Run the chain at addr to its end, or to the next stall: true when the
  * chain ended, false when a timer resumes it
  */
@@ -202,6 +235,24 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
         case OP_WREG:
             cnt = extract32(w[0], 16, 11);
             reg = w[0] & 0xffff;
+            if (s->floor_ns && vc8000d_wreg_decodes(s, addr, reg, cnt)) {
+                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                int64_t due = s->last_job_end + s->floor_ns;
+
+                if (now < due) {
+                    /*
+                     * Hold the sequencer before this decode until the floor
+                     * since the last job's end has passed, with the BQL free
+                     * so the guest releases its pictures (issue #34). The
+                     * command re-runs from here when the timer fires, and the
+                     * register writes it repeats are the same values.
+                     */
+                    s->resume = addr;
+                    s->stalled = true;
+                    timer_mod(s->timer, due);
+                    return false;
+                }
+            }
             for (i = 0; i < cnt; i++) {
                 uint32_t v;
 
@@ -315,6 +366,11 @@ static void vc8000d_stall_done(void *opaque)
     IngenicA1Vc8000dState *s = opaque;
 
     s->stalled = false;
+    if (s->decoded) {
+        /* the stall after a decode is the job's end: floor from here */
+        s->last_job_end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->decoded = false;
+    }
     if (vc8000d_run(s, s->resume)) {
         vc8000d_update_irq(s);
     }
@@ -386,6 +442,8 @@ static void vc8000d_reset(DeviceState *dev)
     s->vcmd_latched = false;
     timer_del(s->timer);
     s->stalled = false;
+    s->decoded = false;
+    s->last_job_end = INT64_MIN / 2;    /* no floor before the first decode */
     s->dec[DEC_ID] = s->dec_id;
     s->dec[DEC_BUILD_ID] = s->build_id;
     s->dec[2] = 0x454;
@@ -427,7 +485,7 @@ static int vc8000d_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vc8000d_vmstate = {
     .name = TYPE_INGENIC_A1_VC8000D,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .post_load = vc8000d_post_load,
     .fields = (const VMStateField[]) {
@@ -439,6 +497,8 @@ static const VMStateDescription vc8000d_vmstate = {
         VMSTATE_UINT32_ARRAY(dec, IngenicA1Vc8000dState, VC8000D_DEC_WORDS),
         VMSTATE_UINT32_ARRAY(cache, IngenicA1Vc8000dState,
                              VC8000D_CACHE_WORDS),
+        VMSTATE_INT64_V(last_job_end, IngenicA1Vc8000dState, 4),
+        VMSTATE_BOOL_V(decoded, IngenicA1Vc8000dState, 4),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -448,6 +508,7 @@ static const Property vc8000d_props[] = {
                        0x43421200),
     DEFINE_PROP_UINT32("id", IngenicA1Vc8000dState, dec_id, 0x80018000),
     DEFINE_PROP_UINT32("build-id", IngenicA1Vc8000dState, build_id, 0x1f87),
+    DEFINE_PROP_UINT32("floor-ns", IngenicA1Vc8000dState, floor_ns, FLOOR_NS),
 };
 
 static void vc8000d_class_init(ObjectClass *klass, const void *data)
