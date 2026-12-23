@@ -20,7 +20,8 @@
  * A valid entry is read/written by a single CPU, therefore there is
  * no need for qatomic_rcu_read() and pc is always consistent with a
  * non-NULL value of 'tb'.  Strictly speaking pc is only needed for
- * CF_PCREL, but it's used always for simplicity.
+ * CF_PCREL, but it's used always for simplicity.  Its high half can hold
+ * an address space, see tb_jmp_cache_key().
  */
 typedef struct CPUJumpCache {
     struct rcu_head rcu;
@@ -29,5 +30,15 @@ typedef struct CPUJumpCache {
         vaddr pc;
     } array[TB_JMP_CACHE_SIZE];
 } CPUJumpCache;
+
+/* What an entry's pc has to be for @pc, in the address space of @cpu now */
+static inline vaddr tb_jmp_cache_key(const CPUState *cpu, vaddr pc)
+{
+    if (cpu->tb_jmp_space &&
+        (pc < cpu->tb_jmp_shared_first || pc > cpu->tb_jmp_shared_last)) {
+        return pc | cpu->tb_jmp_space;
+    }
+    return pc;
+}
 
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

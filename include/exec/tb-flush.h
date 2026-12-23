@@ -8,6 +8,8 @@
 #ifndef _TB_FLUSH_H_
 #define _TB_FLUSH_H_
 
+#include "exec/vaddr.h"
+
 /**
  * tb_flush__exclusive_or_serial()
  *
@@ -34,5 +36,22 @@ void tb_flush__exclusive_or_serial(void);
 void queue_tb_flush(CPUState *cs);
 
 void tcg_flush_jmp_cache(CPUState *cs);
+
+/**
+ * tcg_set_jmp_cache_space() - change the jump cache's address space
+ * @cs: CPUState, running this or stopped
+ * @from: the address space (the ASID) the guest leaves, not 0
+ * @to: the one it enters, not 0
+ * @first: the first address that is the same in all of them
+ * @last: the last such address
+ *
+ * From here on a TB is found in the jump cache only if it was put there in
+ * @to or its PC is a shared one, so that a guest finds its TBs again when it
+ * returns to an address space. A page flush drops a PC's TBs in every space.
+ * What was put there since the space last changed by other means than this
+ * (a reset, a snapshot) goes. For guests with 32-bit addresses.
+ */
+void tcg_set_jmp_cache_space(CPUState *cs, uint32_t from, uint32_t to,
+                             vaddr first, vaddr last);
 
 #endif /* _TB_FLUSH_H_ */

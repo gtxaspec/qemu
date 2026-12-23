@@ -141,7 +141,10 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
      */
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        /* 32 bits: the page before page 0 may be a 32-bit guest's last */
+        /*
+         * 32 bits: the others may hold an address space, and the page
+         * before page 0 may be a 32-bit guest's last
+         */
         if (!((uint32_t)(jc->array[i0 + i].pc ^ page_addr) &
               TARGET_PAGE_MASK)) {
             qatomic_set(&jc->array[i0 + i].tb, NULL);
@@ -417,6 +420,40 @@ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
     tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, ALL_MMUIDX_BITS);
 }
 
+void tlb_exchange_mmuidx(CPUState *cpu, int a, int b, bool flush)
+{
+    CPUTLB *tlb = &cpu->neg.tlb;
+    CPUTLBDescFast *fa = cpu_tlb_fast(cpu, a), *fb = cpu_tlb_fast(cpu, b);
+    MMUIdxMap both = (1 << a) | (1 << b);
+
+    assert_cpu_is_self_or_stopped(cpu);
+
+    qemu_spin_lock(&tlb->c.lock);
+    QEMU_BUILD_BUG_ON(sizeof(MMUIdxMap) * 8 < NB_MMU_MODES);
+    if (tlb->c.dirty & both) {
+        CPUTLBDesc d = tlb->d[a];
+        CPUTLBDescFast f = *fa;
+
+        tlb->d[a] = tlb->d[b];
+        tlb->d[b] = d;
+        *fa = *fb;
+        *fb = f;
+        if ((tlb->c.dirty & both) != both) {
+            tlb->c.dirty ^= both;
+        }
+        /* A table resizes only when flushed: do that when it needs to grow */
+        if (tlb->d[a].n_used_entries * 10 > tlb_n_entries(fa) * 7 &&
+            tlb_n_entries(fa) < 1 << CPU_TLB_DYN_MAX_BITS) {
+            flush = true;
+        }
+        if (flush && (tlb->c.dirty & (1 << a))) {
+            tlb_flush_one_mmuidx_locked(cpu, a, get_clock_realtime());
+            tlb->c.dirty &= ~(1 << a);
+        }
+    }
+    qemu_spin_unlock(&tlb->c.lock);
+}
+
 static bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
                                       vaddr page, vaddr mask)
 {
@@ -518,6 +555,8 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     assert_cpu_is_self_or_stopped(cpu);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    /* Nothing was added to the others since their last flush */
+    idxmap &= cpu->neg.tlb.c.dirty;
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         if ((idxmap >> mmu_idx) & 1) {
             flush_all |= tlb_flush_page_locked(cpu, mmu_idx, addr);
@@ -916,16 +955,21 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 
 /* Called with tlb_c.lock held */
 static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
-                                         vaddr addr)
+                                         const CPUTLBEntryFull *full,
+                                         vaddr addr, hwaddr xlat_offset)
 {
-    if (tlb_entry->addr_write == (addr | TLB_NOTDIRTY)) {
+    if (tlb_entry->addr_write == (addr | TLB_NOTDIRTY) &&
+        full->xlat_offset == xlat_offset) {
         tlb_entry->addr_write = addr;
     }
 }
 
-/* update the TLB corresponding to virtual page vaddr
-   so that it is no longer dirty */
-static void tlb_set_dirty(CPUState *cpu, vaddr addr)
+/*
+ * update the TLB corresponding to virtual page vaddr
+ * so that it is no longer dirty. The TLB of another address space can map
+ * vaddr to another page, with another xlat_offset: that one stays as it is.
+ */
+static void tlb_set_dirty(CPUState *cpu, vaddr addr, hwaddr xlat_offset)
 {
     int mmu_idx;
 
@@ -934,13 +978,15 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
-    }
-
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
         int k;
+
+        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr),
+                              &desc->fulltlb[tlb_index(cpu, mmu_idx, addr)],
+                              addr, xlat_offset);
         for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
+            tlb_set_dirty1_locked(&desc->vtable[k], &desc->vfulltlb[k],
+                                  addr, xlat_offset);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
@@ -1330,7 +1376,7 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     /* We remove the notdirty callback only if the code has been flushed. */
     if (!physical_memory_is_clean(ram_addr)) {
         trace_memory_notdirty_set_dirty(mem_vaddr);
-        tlb_set_dirty(cpu, mem_vaddr);
+        tlb_set_dirty(cpu, mem_vaddr, full->xlat_offset);
     }
 }
 

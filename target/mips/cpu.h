@@ -1460,6 +1460,9 @@ uint32_t cpu_rddsp(uint32_t mask_num, const CPUMIPSState *env);
 #define MMU_ERL_IDX 3
 /* KSU's three modes and ERL: what a mapping can be held under */
 #define MMU_ALL_IDX_MASK 0xf
+/* Kernel and user mode's for each ASID parked by mips_tlb_switch_asid() */
+#define MMU_PARKED_IDX 4
+#define MIPS_PARKED_ASIDS 8
 
 static inline int hflags_mmu_index(uint32_t hflags)
 {

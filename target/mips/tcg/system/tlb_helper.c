@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "internal.h"
 #include "exec/cputlb.h"
+#include "exec/tb-flush.h"
 #include "exec/page-protection.h"
 #include "exec/target_page.h"
 #include "accel/tcg/cpu-ldst.h"
@@ -35,6 +36,26 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
                                int use_extra);
 static bool r4k_tlb_matches(const CPUMIPSState *env, const r4k_tlb_t *tlb,
                             target_ulong va, uint32_t mmid, bool mi);
+
+/* The MMU indexes that hold parked entries of @asid */
+static MMUIdxMap mips_tlb_parked_map(const CPUMIPSState *env, uint16_t asid)
+{
+    MMUIdxMap map = 0;
+
+    for (int i = 0; i < MIPS_PARKED_ASIDS; i++) {
+        if (env->tlb->parked_asid[i] == asid) {
+            map |= 3 << (MMU_PARKED_IDX + 2 * i);
+        }
+    }
+    return map;
+}
+
+static void mips_tlb_forget_parked(CPUMIPSState *env)
+{
+    for (int i = 0; i < MIPS_PARKED_ASIDS; i++) {
+        env->tlb->parked_asid[i] = -1;
+    }
+}
 
 /* TLB management */
 
@@ -497,7 +518,7 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
 
     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
     /* If this will change the current ASID/MMID, flush qemu's TLB.  */
-    if (MMID != tlb_mmid) {
+    if (MMID != tlb_mmid || tlb->EHINV) {
         cpu_mips_tlb_flush(env);
     }
 
@@ -798,6 +819,7 @@ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 void mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb = g_malloc0(sizeof(CPUMIPSTLBContext));
+    mips_tlb_forget_parked(env);
 
     switch (def->mmu_type) {
     case MMU_TYPE_NONE:
@@ -817,10 +839,54 @@ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
     }
 }
 
+/*
+ * The ASID goes from @from to @to: park the QEMU TLB's entries of the first
+ * and bring back those of the second, if they are still there. Each guest
+ * TLB entry that goes takes its parked QEMU entries along, by its ASID.
+ */
+void mips_tlb_switch_asid(CPUMIPSState *env, uint16_t from, uint16_t to)
+{
+    CPUMIPSTLBContext *t = env->tlb;
+    CPUState *cs = env_cpu(env);
+    int slot = 0;
+    bool flush;
+    const MMUIdxMap rare = MMU_ALL_IDX_MASK &
+                           ~((1 << MMU_KERNEL_IDX) | (1 << MMU_USER_IDX));
+
+    QEMU_BUILD_BUG_ON(MMU_PARKED_IDX + 2 * MIPS_PARKED_ASIDS > NB_MMU_MODES);
+    if (TARGET_LONG_BITS == 64 || t->helper_tlbwi != r4k_helper_tlbwi ||
+        (env->CP0_Config5 & (1 << CP0C5_MI)) ||
+        (env->CP0_Config3 & (1 << CP0C3_SC)) || ase_mt_available(env)) {
+        tlb_flush(cs);
+        return;
+    }
+    for (int i = 0; i < MIPS_PARKED_ASIDS; i++) {
+        if (t->parked_asid[i] == to) {
+            slot = i;
+            break;
+        }
+        if (t->parked_at[i] < t->parked_at[slot]) {
+            slot = i;
+        }
+    }
+    flush = t->parked_asid[slot] != to;
+    tlb_exchange_mmuidx(cs, MMU_KERNEL_IDX, MMU_PARKED_IDX + 2 * slot, flush);
+    tlb_exchange_mmuidx(cs, MMU_USER_IDX, MMU_PARKED_IDX + 2 * slot + 1, flush);
+    t->parked_asid[slot] = from;
+    t->parked_at[slot] = ++t->parked_clock;
+    /* What else holds mapped addresses: supervisor mode, ERL */
+    if (tlb_dirty_mmuidx(cs) & rare) {
+        tlb_flush_by_mmuidx(cs, rare);
+    }
+    tcg_set_jmp_cache_space(cs, from + 1, to + 1, (uint32_t)KSEG0_BASE,
+                            (uint32_t)KSEG2_BASE - 1);
+}
+
 void cpu_mips_tlb_flush(CPUMIPSState *env)
 {
     /* Flush qemu's TLB and discard all shadowed entries.  */
     tlb_flush(env_cpu(env));
+    mips_tlb_forget_parked(env);
     env->tlb->tlb_in_use = env->tlb->nb_tlb;
     r4k_shadow_reset(env->tlb);
 }
@@ -1744,6 +1810,7 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
     uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
     uint32_t MMID = env->CP0_MemoryMapID;
     bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
+    MMUIdxMap idxmap;
     uint32_t tlb_mmid;
     target_ulong mask;
 
@@ -1765,12 +1832,17 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
     }
 
     /*
-     * The qemu TLB is flushed when the ASID/MMID changes, so no need to
-     * flush these entries again.
+     * The qemu TLB holds this ASID's entries where they are parked, or
+     * nowhere, unless it is the current one.
      */
     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
-    if (tlb->G == 0 && tlb_mmid != MMID) {
-        return;
+    if (tlb->G) {
+        idxmap = MAKE_64BIT_MASK(0, NB_MMU_MODES);
+    } else {
+        idxmap = mi ? 0 : mips_tlb_parked_map(env, tlb->ASID);
+        if (tlb_mmid == MMID) {
+            idxmap |= MMU_ALL_IDX_MASK;
+        }
     }
 
     /* 1k pages are not supported. */
@@ -1784,7 +1856,7 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
 #endif
         end = addr | (mask >> 1);
         while (addr < end) {
-            tlb_flush_page_by_mmuidx(cs, addr, MMU_ALL_IDX_MASK);
+            tlb_flush_page_by_mmuidx(cs, addr, idxmap);
             addr += TARGET_PAGE_SIZE;
         }
     }
@@ -1797,7 +1869,7 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
 #endif
         end = addr | mask;
         while (addr - 1 < end) {
-            tlb_flush_page_by_mmuidx(cs, addr, MMU_ALL_IDX_MASK);
+            tlb_flush_page_by_mmuidx(cs, addr, idxmap);
             addr += TARGET_PAGE_SIZE;
         }
     }

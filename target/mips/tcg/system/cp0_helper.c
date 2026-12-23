@@ -1204,10 +1204,11 @@ void HELPER(mtc0_entryhi)(CPUMIPSState *env, target_ulong arg1)
     if (ase_mt_available(env)) {
         sync_c0_entryhi(env, env->current_tc);
     }
-    /* If the ASID changes, flush qemu's TLB.  */
+    /* If the ASID changes, change qemu's TLB. */
     if ((old & env->CP0_EntryHi_ASID_mask) !=
         (val & env->CP0_EntryHi_ASID_mask)) {
-        tlb_flush(env_cpu(env));
+        mips_tlb_switch_asid(env, old & env->CP0_EntryHi_ASID_mask,
+                             val & env->CP0_EntryHi_ASID_mask);
     }
 }
 

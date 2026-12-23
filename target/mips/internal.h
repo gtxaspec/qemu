@@ -200,6 +200,13 @@ struct CPUMIPSTLBContext {
     uint32_t nb_tlbwi_done;
     uint8_t *tlbwi_done;
     /*
+     * The QEMU TLB entries of the ASIDs last left, parked from
+     * MMU_PARKED_IDX on, and when each was left; -1 in an unused one.
+     */
+    int parked_asid[MIPS_PARKED_ASIDS];
+    uint64_t parked_at[MIPS_PARKED_ASIDS];
+    uint64_t parked_clock;
+    /*
      * With random_step set, Random is a counter that only TLBWR moves, by
      * random_step between Wired and the last VTLB entry. Otherwise each use
      * gets a fresh pseudo-random value.

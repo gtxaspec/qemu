@@ -692,3 +692,14 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         qatomic_set(&jc->array[i].tb, NULL);
     }
 }
+
+void tcg_set_jmp_cache_space(CPUState *cpu, uint32_t from, uint32_t to,
+                             vaddr first, vaddr last)
+{
+    if (cpu->tb_jmp_space != (vaddr)from << 32) {
+        tcg_flush_jmp_cache(cpu);
+    }
+    cpu->tb_jmp_space = (vaddr)to << 32;
+    cpu->tb_jmp_shared_first = first;
+    cpu->tb_jmp_shared_last = last;
+}

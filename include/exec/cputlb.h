@@ -175,6 +175,26 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
  */
 void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap);
 
+/* The MMU indexes that may hold entries; @cpu runs this, or is stopped */
+static inline MMUIdxMap tlb_dirty_mmuidx(const CPUState *cpu)
+{
+    return cpu->neg.tlb.c.dirty;
+}
+
+/**
+ * tlb_exchange_mmuidx:
+ * @cpu: CPU whose TLB to change
+ * @a: MMU index
+ * @b: MMU index
+ * @flush: drop the entries that come to @a
+ *
+ * Exchange the entries held under two MMU indexes. A target can keep the
+ * entries of an address space (an ASID) it switches from under an index
+ * no translated code uses, and have them back when it returns.
+ * The jump cache is left alone: see tcg_set_jmp_cache_space().
+ */
+void tlb_exchange_mmuidx(CPUState *cpu, int a, int b, bool flush);
+
 /**
  * tlb_flush_by_mmuidx_all_cpus_synced:
  * @cpu: Originating CPU of the flush

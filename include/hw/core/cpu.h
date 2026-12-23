@@ -529,6 +529,10 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    /* See tcg_set_jmp_cache_space() */
+    vaddr tb_jmp_space;
+    vaddr tb_jmp_shared_first;
+    vaddr tb_jmp_shared_last;
 
     GArray *gdb_regs;
     int gdb_num_regs;
