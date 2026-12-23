@@ -494,6 +494,7 @@ ingenic_isp_cut(unsigned vic, uint32_t frame, unsigned percent) "VIC %u frame %u
 ingenic_isp_csi(int held) "CSI receiver reset %d"
 ingenic_isp_mclk(int on) "sensor clock %d"
 ingenic_isp_switch(unsigned input) "MIPI switch: input %u"
+ingenic_isp_skip(uint32_t frame, unsigned frames, int64_t late_ns) "frame %u: %u sensor frames skipped, the guest ready %" PRId64 " ns late"
 ingenic_isp_switch_away(uint32_t frame, unsigned looks) "frame %u waited for the guest's CPU: %u looks not counted"
 ingenic_isp_switch_late(const char *what, uint32_t mask) "a frame goes on: %s (0x%x)"
 ingenic_isp_mdma(unsigned vic, uint32_t frame, unsigned slot, uint32_t addr, unsigned fmt, unsigned left) "VIC %u frame %u: raw capture into slot %u, 0x%08x, format %u, %u left"

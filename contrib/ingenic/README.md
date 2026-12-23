@@ -579,6 +579,13 @@ The driver counts each frame in two interrupts and puts a frame it was
 not ready for into the other sensor's buffers, so here VIC 0 holds each
 frame until the guest has served the last one, set each channel up for
 the next sensor and queued its buffers: the frame rate follows the guest.
+With the VIC flipping the switch, a guest that begins to later than the
+frame was due has it skipped, as a T23N does, and the same sensor's next
+one comes, on the sensor's own time (`-trace ingenic_isp_skip`). The part
+wants the guest ready before the frame starts, 1.2 ms after the last with
+two os02n10, which none is here: with two sensors it has until the frame's
+end. With this driver on one sensor the part's own limit holds, 0.8 ms
+before the first line.
 The W8U's thingino profile streams all four channels as it is (direct
 mode 0). In direct mode 2 the two 1080p mains share the IVDC ring, and
 the frames wait for the Helix too (below): mains and subs come out at the

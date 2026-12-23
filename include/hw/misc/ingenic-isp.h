@@ -222,6 +222,8 @@ struct IngenicIspState {
     uint32_t vic_switch;                /* the position VIC 0 drives it to */
     uint32_t chans_set;                 /* channels the driver set up for */
                                         /* the next frame behind it */
+    int64_t ready_at;                   /* when it began to, */
+    int64_t ready_by;                   /* in time for the frame up to then */
     uint32_t ivdc_input;                /* whose frame IVDC last carried */
     uint32_t ivdc_sent[INGENIC_ISP_SENSORS];     /* each ring sensor's last */
     uint32_t ivdc_frame_no[INGENIC_ISP_SENSORS]; /* input and frame number */

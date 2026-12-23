@@ -22,6 +22,10 @@
  * that keeps the guest's CPU alone from running, for up to 10 s, or a guest
  * that has interrupts off all that time, still in its handler.
  *
+ * With the VIC's own switch on, as that driver has it with one sensor too, a
+ * guest that is ready late finds its frame skipped, as measured on a T23N:
+ * the next one is the same input's, on the sensor's own time.
+ *
  * Status bit 28 is raised by each line the ISP sends: cleared, it comes
  * back with the next line, and stays clear through the vertical blank.
  *
@@ -44,7 +48,9 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
+#define I2C0            0x10050000
 #define ISP             0x13300000
 #define ISP_CH_EN       (ISP + 0xd040)
 #define ISP_CH0         (ISP + 0xd100)
@@ -216,7 +222,21 @@ static bool took(QTestState *qts)
 #define BUF_Y           0x00400000
 #define BARS            64
 
-static void switch_hold(QTestState *qts)
+/* The channels set up: the frame goes at once, or its sensor's next does */
+static void set_up_late(QTestState *qts, bool skips)
+{
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
+    }
+    qtest_clock_step(qts, 2 * MS);
+    g_assert_cmpint(took(qts), ==, !skips);
+    if (skips) {
+        qtest_clock_step(qts, 2 * FRAME_NS);
+        g_assert_true(took(qts));
+    }
+}
+
+static void switch_hold(QTestState *qts, bool skips)
 {
     qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, CPM_CLKGR1, 0);
@@ -235,15 +255,10 @@ static void switch_hold(QTestState *qts)
     qtest_clock_step(qts, 2 * MS);
     g_assert_true(took(qts));
 
-    /* set up late: at once */
     serve(qts, false);
     qtest_clock_step(qts, FRAME_NS + 10 * MS);
     g_assert_false(took(qts));
-    for (int n = 0; n < 3; n++) {
-        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
-    }
-    qtest_clock_step(qts, 2 * MS);
-    g_assert_true(took(qts));
+    set_up_late(qts, skips);
 }
 
 /* The host stops QEMU for @ns: the clock jumps, no timer runs meanwhile */
@@ -277,12 +292,8 @@ static void test_switch_stall(void)
     qtest_clock_step(qts, 10 * MS);
     g_assert_false(took(qts));
 
-    /* the guest goes on and sets them up: the frame goes at once */
-    for (int n = 0; n < 3; n++) {
-        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
-    }
-    qtest_clock_step(qts, 2 * MS);
-    g_assert_true(took(qts));
+    /* the guest goes on and sets them up */
+    set_up_late(qts, true);
     qtest_quit(qts);
 }
 
@@ -304,15 +315,11 @@ static void test_switch_starved(void)
     qtest_clock_step(qts, FRAME_NS + MS);
     g_assert_true(took(qts));
 
-    /* past the ten frame times, and once set up the frame goes at once */
+    /* past the ten frame times, until set up */
     serve(qts, false);
     qtest_clock_step(qts, 30 * (int64_t)FRAME_NS);
     g_assert_false(took(qts));
-    for (int n = 0; n < 3; n++) {
-        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
-    }
-    qtest_clock_step(qts, 2 * MS);
-    g_assert_true(took(qts));
+    set_up_late(qts, true);
 
     /* never set up: 10 s, then the ten frame times */
     serve(qts, false);
@@ -400,7 +407,7 @@ static void test_switch_masked(void)
     qtest_writel(qts, PROG_STATUS, 0x1);
     g_assert_true(took_within(qts, 20000));
 
-    /* off again, and set up: at once */
+    /* off again, and set up */
     qtest_writel(qts, PROG_STATUS, 0);
     serve(qts, false);
     g_assert_false(took_within(qts, 1000));
@@ -420,7 +427,7 @@ static void test_switch(void)
                                  "fps=25 -device image-sensor,model=jxq03,"
                                  "bus=i2c0,address=0x32,input=1,fps=25");
 
-    switch_hold(qts);
+    switch_hold(qts, false);
     qtest_quit(qts);
 }
 
@@ -438,8 +445,9 @@ static void test_switch_auto(void)
                                  "fps=25 -device image-sensor,model=jxq03,"
                                  "bus=i2c0,address=0x32,input=1,fps=25");
 
+    qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, ISP_VIC_SWITCH, 0x80010001);
-    switch_hold(qts);
+    switch_hold(qts, true);
     qtest_quit(qts);
 }
 
@@ -477,6 +485,187 @@ static void test_switch_turns(void)
         g_assert_cmpint(f[0][x], ==, f[1][BARS - 1 - x]);
     }
     g_assert_cmpint(f[0][7], !=, f[1][7]);
+    qtest_quit(qts);
+}
+
+/*
+ * A handler @late after "all done", with the sensors of the case, against a
+ * T23N's one SC2336 at 25 fps: up to 9.20 ms nothing is lost, from 9.24 ms
+ * one frame, at 80 ms two. Two sensors lose none while the model still
+ * makes the frame, then as many as pass up to the same one's next
+ */
+#define ISP_SIZE        (ISP + 0x004)
+#define ISP_INT_STA     (ISP + 0x0b4)
+#define ISP_INT_CLR     (ISP + 0x0b8)
+#define ISP_TICK_EN     (ISP + 0x0c0)
+#define ISP_TICK_CLR    (ISP + 0x0c4)
+#define ISP_TICK_STA    (ISP + 0x0c8)
+#define ALL_DONE        (1u << 15)
+#define STEP            (100 * 1000)
+#define LATE_SAVE       (1u << 31)
+
+#define ONE             "-machine ingenic-t23 -device image-sensor," \
+                        "model=sc2336,bus=i2c0,fps=25,mclk-gate=off"
+#define TWO             ONE " -device image-sensor,model=sc2336," \
+                        "bus=i2c1,input=1,fps=25,mclk-gate=off"
+
+/*
+ * The handler of the multi-sensor firmware, a buffer of its own a frame. Of
+ * the registers for the next frame it writes +0xc first
+ */
+static void all_done(QTestState *qts, unsigned k, int64_t slow)
+{
+    qtest_writel(qts, ISP_TICK_CLR, qtest_readl(qts, ISP_TICK_STA));
+    qtest_writel(qts, ISP_INT_CLR, qtest_readl(qts, ISP_INT_STA));
+    qtest_writel(qts, ISP_VIC + 0x1f0, 0xffffffff);
+    qtest_writel(qts, ISP + 0x00c, 1);
+    if (slow) {
+        qtest_clock_step(qts, slow);
+    }
+    for (int n = 0; n < 3; n++) {
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x44, 0);
+        qtest_writel(qts, ISP_CH0 + n * 0x100 + 0x64, 0);
+    }
+    qtest_writel(qts, ISP_CH0 + 0x30, BUF_Y + k * 0x10000);
+    qtest_writel(qts, ISP_CH0 + 0x50, BUF_Y + k * 0x10000 + 0x8000);
+}
+
+/* Time to the next "all done", which no other sign of a frame comes before */
+static int64_t next_frame(QTestState *qts, unsigned k)
+{
+    int64_t ns = 0;
+
+    while (!(qtest_readl(qts, ISP_TICK_STA) & ALL_DONE)) {
+        g_assert_cmphex(qtest_readl(qts, ISP_INT_STA), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, ISP_VIC + 0x1e0), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, ISP_CH0 + 0x3c) & 1, ==, 1);
+        qtest_clock_step(qts, STEP);
+        ns += STEP;
+        g_assert_cmpint(ns, <, 10 * (int64_t)FRAME_NS);
+    }
+    /* into the buffer queued for it, and no other */
+    g_assert_cmphex(qtest_readl(qts, ISP_CH0 + 0x3c) & 1, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, ISP_CH0 + 0x38), ==, BUF_Y + k * 0x10000);
+    g_assert_cmphex(qtest_readl(qts, ISP_CH0 + 0x3c) & 1, ==, 1);
+    return ns;
+}
+
+/* The SC2336 on bus @n out of standby */
+static void stream_on(QTestState *qts, unsigned n)
+{
+    uint32_t i2c = I2C0 + n * 0x1000;
+
+    qtest_writel(qts, i2c + 0x6c, 0);
+    qtest_writel(qts, i2c + 0x04, 0x30);
+    qtest_writel(qts, i2c + 0x6c, 1);
+    qtest_writel(qts, i2c + 0x10, 0x01);
+    qtest_writel(qts, i2c + 0x10, 0x00);
+    qtest_writel(qts, i2c + 0x10, 0x201);
+}
+
+static QTestState *late_start(const char *args, bool two)
+{
+    QTestState *qts = qtest_init(args);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    qtest_writel(qts, CPM_CIMCDR, 0);
+    stream_on(qts, 0);
+    if (two) {
+        stream_on(qts, 1);
+    }
+    qtest_writel(qts, ISP_SIZE, 1920 << 16 | LINES);
+    qtest_writel(qts, ISP_TICK_EN, ALL_DONE);
+    qtest_writel(qts, ISP_CH0 + 0x04, 64 << 16 | 64);
+    qtest_writel(qts, ISP_CH0 + 0x40, 64);
+    qtest_writel(qts, ISP_CH0 + 0x60, 64);
+    qtest_writel(qts, ISP_CH_EN, 1);
+    qtest_writel(qts, ISP_VIC_SWITCH, 0x80010001);
+    all_done(qts, 0, 0);
+    qtest_writel(qts, ISP_VIC, 1);
+    next_frame(qts, 0);
+    return qts;
+}
+
+static void wait_status(QTestState *qts, const char *key, const char *busy)
+{
+    for (int i = 0; i < 6000; i++) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': %s }", key);
+        const char *st = qdict_get_try_str(qdict_get_qdict(rsp, "return"),
+                                           "status");
+        bool done = st && strcmp(st, busy) && strcmp(st, "setup") &&
+                    strcmp(st, "device");
+
+        g_assert(!done || strcmp(st, "failed"));
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_usleep(10000);
+    }
+    g_assert_not_reached();
+}
+
+/* Save @src and go on in a new QEMU, whose qtest clock starts at 0 again */
+static QTestState *moved(QTestState *src, const char *args)
+{
+    g_autofree char *path = g_strdup_printf("%s/ingenic-ivdc-pace-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    int64_t now = qtest_clock_step(src, 1);
+    QTestState *dst;
+
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("%s -incoming %s", args, uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    qtest_clock_step(dst, now);
+    qtest_quit(src);
+    unlink(path);
+    return dst;
+}
+
+static void test_late(const void *data)
+{
+    uint32_t arg = GPOINTER_TO_UINT(data);
+    bool two = arg & 1, save = arg & LATE_SAVE;
+    int64_t late = (arg & ~LATE_SAVE) / 2 * 10000ll, lost, ns;
+    const char *args = two ? TWO : ONE;
+    QTestState *qts = late_start(args, two);
+    uint8_t f[3][BARS];
+
+    lost = two ? (late > 40 * MS ? 1 : 0) :
+           late <= 9200 * 1000 ? 0 : late <= 49 * MS ? 1 : 2;
+    row(qts, f[0]);
+    for (unsigned k = 1; k < 7; k++) {
+        /* late three times, then on time */
+        int64_t d = k < 4 ? late : 0;
+
+        if (d) {
+            qtest_clock_step(qts, d);
+        }
+        /* a TCG guest's 5 ms for its writes do not count */
+        all_done(qts, k, 5 * MS);
+        if (save && k == 2) {
+            qts = moved(qts, args);
+        }
+        ns = d + 5 * MS + next_frame(qts, k);
+        g_assert_cmpint(ns, >=, (1 + (d ? lost : 0)) * FRAME_NS - 2 * STEP);
+        /* a frame passed as those writes end goes then */
+        g_assert_cmpint(ns, <=, (1 + (d ? lost : 0)) * FRAME_NS +
+                        (two ? 7 : 2) * MS);
+    }
+    for (unsigned k = 1; k < 3; k++) {
+        qtest_memread(qts, BUF_Y + k * 0x10000, f[k], BARS);
+    }
+    /* the inputs in turn whatever was skipped: the second's is mirrored */
+    for (int x = 7; x < BARS; x += 8) {
+        g_assert_cmpint(f[0][x], ==, f[2][x]);
+        g_assert_cmpint(f[0][x], ==, f[1][two ? BARS - 1 - x : x]);
+    }
     qtest_quit(qts);
 }
 
@@ -579,6 +768,25 @@ int main(int argc, char **argv)
                    test_switch_starved);
     qtest_add_func("/ingenic-ivdc-pace/t23/switch-masked",
                    test_switch_masked);
+    /* 2 x the time in 10 us, and 1 for two sensors */
+    for (unsigned two = 0; two < 2; two++) {
+        static const uint16_t late[] = { 0, 900, 920, 940, 3000, 4500, 7800,
+                                         8000 };
+
+        /* 80 ms is just when two sensors' next one goes */
+        for (unsigned i = 0; i < ARRAY_SIZE(late) - two; i++) {
+            g_autofree char *name =
+                g_strdup_printf("/ingenic-ivdc-pace/t23/late/%s/%uus",
+                                two ? "two" : "one", late[i] * 10);
+
+            qtest_add_data_func(name, GUINT_TO_POINTER(late[i] * 2 + two),
+                                test_late);
+        }
+    }
+    qtest_add_data_func("/ingenic-ivdc-pace/t23/late/one/save",
+                        GUINT_TO_POINTER(LATE_SAVE | 3000 * 2), test_late);
+    qtest_add_data_func("/ingenic-ivdc-pace/t23/late/two/save",
+                        GUINT_TO_POINTER(LATE_SAVE | 7800 * 2 | 1), test_late);
     qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
     return g_test_run();

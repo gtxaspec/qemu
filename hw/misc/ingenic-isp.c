@@ -1645,6 +1645,8 @@ struct IngenicIspLayout {
     hwaddr vic_mipi_fmt;            /* its MIPI data type, if not +0x14 */
     hwaddr vic_switch;              /* bit 0: the VIC flips the MIPI switch */
     uint32_t vic_switch_on;         /* or these bits, on a VIC of two inputs */
+    hwaddr next_set;                /* what its driver writes first for the */
+                                    /* next frame, once "all done" is served */
     hwaddr vic_sub;                 /* which of the two a frame came from */
     bool vic_turns;                 /* several sensors: see isp_core_turn() */
     hwaddr core_kick;               /* a write lets the core take a frame */
@@ -2066,6 +2068,7 @@ static const IngenicIspLayout ingenic_t23_isp_layout = {
     .vic_stride = 0x10000,
     .vic_mode = 0x00c,
     .vic_switch = 0x200,
+    .next_set = 0x00c,
     .vpu_stall = true,
     .vic_stop = true,
     .vic_int = &ingenic_isp_vic_int,
@@ -10466,6 +10469,23 @@ static bool isp_vic_switching(IngenicIspState *s)
     return isp_switched(s) && l->vic_switch && (VIC(0, l->vic_switch) & 1);
 }
 
+/*
+ * A T23's VIC with its switch on, as the multi-sensor firmware sets it up
+ * with one sensor too: it takes a frame once the guest is ready for it
+ */
+static bool isp_vic_paced(IngenicIspState *s)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+
+    return l->vic_switch && !l->vic_switch_on && (VIC(0, l->vic_switch) & 1);
+}
+
+/* Where VIC 0's next frame waits for the guest to set it up */
+static bool isp_vic_waits(IngenicIspState *s)
+{
+    return isp_switched(s) || isp_vic_paced(s);
+}
+
 /* A T32 VIC's switch: on, it takes inputs n and n + 2 in turn */
 static bool isp_vic_two(IngenicIspState *s, unsigned n)
 {
@@ -10587,6 +10607,24 @@ static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n)
 #define SWITCH_AWAY_MAX     10000   /* chosen: the ms not counted, at most */
 
 /*
+ * A T23's VIC with its switch on does not wait for a late guest: it skips
+ * the frame, with no interrupt and no buffer taken, and takes the same
+ * input's next. Measured with the handler held up before it sets the next
+ * frame up: a T23N with one SC2336 (25 fps, 1080 of 1440 lines, so 10.0 ms
+ * of blanking) loses nothing up to 9.20 ms after "all done" and one frame
+ * from 9.24 on, two at 80 ms. With two OS02N10 of 15 fps in turn, 1.2 ms
+ * between their frames, the next interrupt comes 67.9 ms after "all done".
+ * Which of the handler's writes it is that the VIC waits for is not known,
+ * only that it is one of those for the next frame. The model times the first
+ * of them: all take the part some 30 us and a TCG guest 5 ms.
+ *
+ * Two sensors leave less than a TCG guest takes to get to its handler: there
+ * it has until the model makes the frame, at the frame's end. So it has where
+ * a sensor's blanking is not known.
+ */
+#define FLIP_READY          (780 * SCALE_US)
+
+/*
  * Whether the driver's interrupt for the last IVDC frame is still being
  * served: the ISP's line is up, or a channel's done entry is unread
  */
@@ -10619,12 +10657,12 @@ static void isp_cpu_answer(CPUState *cpu, run_on_cpu_data data)
  * CPU since VIC 0 last looked, or was in a handler. Each look leaves its
  * thread some work, which it does between two blocks of the guest's code, or
  * woken from the guest's wait: undone at the next look, the thread has not
- * run. Only behind a MIPI switch; -icount's clock stands with the CPU, and
- * qtest has none.
+ * run. Only where VIC 0 waits for the guest; -icount's clock stands with the
+ * CPU, and qtest has none.
  */
 static bool isp_cpu_away(IngenicIspState *s)
 {
-    if (!isp_switched(s) || icount_enabled() || qtest_enabled()) {
+    if (!isp_vic_waits(s) || icount_enabled() || qtest_enabled()) {
         return s->x_cpu_away;
     }
     if (s->cpu_asked) {
@@ -10694,7 +10732,7 @@ static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
             s->ivdc_unserved = 0;
         }
     }
-    if (!isp_switched(s) || v->n) {
+    if (!isp_vic_waits(s) || v->n) {
         return NULL;
     }
     if ((VIC(0, vi->sta) & ~VIC(0, vi->msk) & VIC_INT_FRAME_DONE) ||
@@ -10725,6 +10763,49 @@ static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
     }
     v->served = 0;
     return NULL;
+}
+
+/*
+ * When the guest has to be ready for VIC 0's frame at @next, the last one's
+ * "all done" having come at @now
+ */
+static int64_t isp_ready_by(IngenicIspState *s, ImageSensorState *sensor,
+                            int64_t now, int64_t next)
+{
+    uint32_t rate = image_sensor_line_rate(sensor, isp_layout(s)->raw_part);
+    uint32_t fw, fh;
+    int64_t blank;
+
+    isp_frame_size(s, &fw, &fh);
+    if (isp_sensors(s) > 1 || !rate || !fh) {
+        return next;
+    }
+    blank = isp_period(s, sensor) - (int64_t)fh * NANOSECONDS_PER_SECOND / rate;
+    return now + MAX(blank - FLIP_READY, 0);
+}
+
+/* The guest was not ready for the frame now due: wait for the one it is */
+static bool isp_frame_skipped(IngenicIspState *s, IngenicIspVic *v,
+                              int64_t period)
+{
+    int64_t late = s->ready_at - s->ready_by;
+    unsigned n;
+
+    if (v->n || !isp_vic_paced(s) || !s->ready_at || !s->ready_by ||
+        late <= 0) {
+        return false;
+    }
+    n = DIV_ROUND_UP(late, period);
+    s->ready_by += n * period;
+    v->next += n * period;
+    trace_ingenic_isp_skip(v->frame + 1, n, late);
+    if (v->next <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+        return false;
+    }
+    v->polled = 0;
+    v->away = 0;
+    timer_mod(v->timer, v->next);
+    return true;
 }
 
 /* Why VIC @v takes no frame, NULL when it does: traced as it changes */
@@ -11578,7 +11659,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
         }
         isp_msca_sync(s, p);
         if (l->chans_at_start && s->msca_latched[p] && !waited &&
-            !(isp_switched(s) && !vn)) {
+            !(isp_vic_waits(s) && !vn)) {
             chans = s->msca_chans[p];
         }
     }
@@ -11862,6 +11943,10 @@ static void isp_frame_run(IngenicIspVic *v)
         timer_mod(v->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
         return;
     }
+    if (isp_frame_skipped(s, v, isp_period(s, sensor))) {
+        isp_vic_wait(v, "the frame the guest is ready for");
+        return;
+    }
     if (v->away) {
         trace_ingenic_isp_switch_away(v->frame + 1, v->away);
     }
@@ -11930,8 +12015,9 @@ static void isp_frame_run(IngenicIspVic *v)
     isp_core_frame(s, sensor, v->frame, v->n, p, waited);
     isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
               l->vic_frame_start | VIC_INT_FRAME_DONE);
-    if (isp_switched(s) && !v->n) {
+    if (!v->n) {
         s->chans_set = 0;
+        s->ready_at = 0;
     }
     if (!v->n && isp_vic_switching(s)) {
         s->vic_switch ^= 1;
@@ -11953,6 +12039,9 @@ static void isp_frame_run(IngenicIspVic *v)
     shut = now - began - MIN(s->out_us * SCALE_US, now - began);
     next = MAX(MAX(next, now), began + ISP_BQL_SHARE * shut);
     v->next = next;
+    if (!v->n) {
+        s->ready_by = isp_vic_paced(s) ? isp_ready_by(s, sensor, now, next) : 0;
+    }
     timer_mod(v->timer, next);
 }
 
@@ -12124,6 +12213,12 @@ static void isp_vic_start(IngenicIspState *s, int vic)
         s->core_turn = 0;
         s->ipc_ready = 0;
     }
+    if (!vic) {
+        s->ready_by = 0;
+        if (!isp_switched(s)) {
+            s->chans_set = MAKE_64BIT_MASK(0, INGENIC_ISP_CHANS);
+        }
+    }
     if (isp_switched(s) && !vic) {
         s->vic_switch = 0;          /* the driver's first frame is input 0's */
     }
@@ -12198,6 +12293,9 @@ static void isp_clock_now(void *opaque, int n, int level)
         if (s->ch0_from) {
             s->ch0_from += d;
         }
+        s->ready_at += s->ready_at ? d : 0;
+        s->ready_by += s->ready_by ? d : 0;
+        s->vic[0].next += s->vic[0].next ? d : 0;
         if (s->late_pending && s->late_due >= 0) {
             timer_mod(s->late_timer, s->late_due + d);
         }
@@ -13092,6 +13190,9 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
     hwaddr reg;
     int vic;
 
+    if (l->next_set && off == l->next_set && !s->ready_at) {
+        s->ready_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
     for (unsigned p = 0; p < 2; p++) {
         hwaddr at = p ? l->hldc_sec : l->hldc;
 
@@ -13208,8 +13309,13 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
             }
             return;
         }
-        if (cr == r->clr_y && isp_switched(s) && !p) {
+        if (cr == r->clr_y && !p &&
+            s->chans_set != MAKE_64BIT_MASK(0, INGENIC_ISP_CHANS)) {
             s->chans_set |= BIT(n);
+            if (s->chans_set == MAKE_64BIT_MASK(0, INGENIC_ISP_CHANS) &&
+                !s->ready_at) {
+                s->ready_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            }
         }
         if (cr == r->clr_y || cr == r->clr_uv || cr == r->clr_done_y ||
             cr == r->clr_done_uv) {
@@ -13741,6 +13847,8 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->ivdc_unserved = 0;
     s->ch0_ivdc = false;
     s->chans_set = 0;
+    s->ready_at = 0;
+    s->ready_by = 0;
     s->shadow_value = 0;
     s->shadow_pending = false;
     s->shadow_open = false;
@@ -14385,7 +14493,7 @@ static const VMStateDescription vmstate_ingenic_isp_raw32_sub = {
 
 static bool isp_switch_needed(void *opaque)
 {
-    return isp_switched(INGENIC_ISP(opaque));
+    return isp_vic_waits(INGENIC_ISP(opaque));
 }
 
 static const VMStateDescription vmstate_ingenic_isp_switch_sub = {
@@ -14396,6 +14504,24 @@ static const VMStateDescription vmstate_ingenic_isp_switch_sub = {
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(chans_set, IngenicIspState),
         VMSTATE_INT64_V(vic[0].served, IngenicIspState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool isp_ready_needed(void *opaque)
+{
+    return isp_vic_paced(INGENIC_ISP(opaque));
+}
+
+static const VMStateDescription vmstate_ingenic_isp_ready_sub = {
+    .name = TYPE_INGENIC_ISP "/ready",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_ready_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64(ready_at, IngenicIspState),
+        VMSTATE_INT64(ready_by, IngenicIspState),
+        VMSTATE_INT64(vic[0].next, IngenicIspState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -14514,6 +14640,10 @@ static int ingenic_isp_pre_load(void *opaque)
         s->vic[v].away = 0;
     }
     s->csi_up = false;
+    /* an older release's, with one sensor, says nothing of these */
+    s->chans_set = MAKE_64BIT_MASK(0, INGENIC_ISP_CHANS);
+    s->ready_at = 0;
+    s->ready_by = 0;
     return 0;
 }
 
@@ -14608,6 +14738,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_start_sub,
         &vmstate_ingenic_isp_step_sub,
         &vmstate_ingenic_isp_switch_sub,
+        &vmstate_ingenic_isp_ready_sub,
         &vmstate_ingenic_isp_ivdc_sub,
         &vmstate_ingenic_isp_mdma_sub,
         &vmstate_ingenic_isp_mdma_kick_sub,
