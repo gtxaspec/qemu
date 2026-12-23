@@ -27,9 +27,15 @@
  *   the driver drains while +0x7c bit 0 (empty) is clear (bits 11:8 count
  *   the entries): +0x74 gives the Y address and pops the entry, +0x8c and
  *   +0x90 its UV address and frame number. With no buffer queued the
- *   channel drops the frame, and it does while the last is undrained: the
- *   T40 driver reports only the last entry it drains, and a guest can fall
- *   a frame behind here where silicon would not. On a T23DL, T31X and
+ *   channel drops the frame. A T40's and a T41's go on while entries are
+ *   unread (done_unread), as a T31X's do, each kept until read. The T40's
+ *   driver reads one entry of channels 1 and 2 an interrupt, the T41's one of
+ *   0 and 2: two dones served as one leave an entry behind for good, each
+ *   read then giving the frame before, and of two buffers one goes round, for
+ *   half the frames (a T40XP and a T41NQ streaming, until a restart), as a
+ *   frame takes only a buffer queued before it begins (see
+ *   isp_push_late()). On the other parts, not measured, a frame is dropped
+ *   too while the last is undrained. On a T23DL, T31X and
  *   T40XP a frame goes out on the channels enabled as it reached the MSCA
  *   (when the T23's and T40's busy bits set): one disabled mid-frame still
  *   puts it out, one enabled mid-frame waits for the next frame. A T31X
@@ -1748,6 +1754,10 @@ struct IngenicIspLayout {
     bool fifo_ptrs;                 /* a channel's done and push FIFO */
                                     /* statuses carry pointers, five */
                                     /* deep */
+    bool done_ptrs;                 /* its done FIFO's alone does */
+    bool push_begun;                /* with a done entry unread a frame */
+                                    /* takes no buffer queued since it */
+                                    /* began */
     bool push_latch;                /* a buffer pushed after a frame */
                                     /* reached the MSCA waits for the next; */
                                     /* a push register reads back the */
@@ -2390,6 +2400,9 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     .reset = ingenic_t40_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t40_isp_reset),
     .chan = &ingenic_isp_chan_regs,
+    .done_unread = true,
+    .done_ptrs = true,
+    .push_begun = true,
     .drop = 0x30,
     .drop_mark = UINT32_MAX,
     .ch0_out = { 0x1675c, 0x167f4 },
@@ -2475,6 +2488,9 @@ static const IngenicIspLayout ingenic_t41_isp_layout = {
     .stats = &ingenic_t41_isp_stats,
     .osd = &ingenic_t41_isp_osd,
     .chan = &ingenic_isp_chan_regs,
+    .done_unread = true,
+    .done_ptrs = true,
+    .push_begun = true,
     .drop = 0x30,
     .drop_mark = UINT32_MAX,
     .wb_r = 0x4004,
@@ -2805,7 +2821,9 @@ static const char *isp_reg_name(IngenicIspState *s, hwaddr off, char *buf)
  * 11:8, the read pointer in 15:12 and the write pointer in 19:16, both
  * running 0 to 4. A T31X with each frame read reads 0x11001, 0x22001, ...
  * 0x44001, 0x1: empty with the pointers equal. The stock driver drains the
- * done while bit 0 is clear.
+ * done while bit 0 is clear. A T40XP's and a T41NQ's done read the same (one
+ * entry 0x4100, 0x10100, ... 0x43100, two 0x3200, 0x14200, ...); that a sixth
+ * is lost there too is taken from the T31X, their push statuses not looked at.
  */
 #define ISP_FIFO_PTRS   5
 
@@ -7527,6 +7545,33 @@ static void isp_tap_chan(IngenicIspState *s, unsigned p, unsigned n,
                            cw, ch_h);
 }
 
+/*
+ * A channel of pipeline @p, its push FIFO empty, is given a buffer: whether
+ * the next frame has begun without one. A T40XP's frame takes only a buffer
+ * queued by then: one queued 2 to 24 ms after the last frame's end went to the
+ * frame after the next, which is what makes a done entry left behind cost
+ * every second frame (a T41NQ loses as many; when it takes them was not
+ * looked at). A TCG guest is often later than that with a buffer the part's
+ * would have queued in time, so the model holds it to this only while a done
+ * entry stays unread for a whole frame (isp_chan_frame()).
+ */
+static bool isp_push_late(IngenicIspState *s, unsigned p)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    int64_t begins = s->shadow_idle_until;
+
+    if (!l->push_begun || !(s->vic_running & BIT(p))) {
+        return false;
+    }
+    if (l->chans_at_start) {
+        if (s->msca_latched[p]) {
+            return true;
+        }
+        begins = s->msca_busy_at[p];
+    }
+    return begins && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= begins;
+}
+
 /* Channel @n of pipeline @p takes a frame: false if it drops it */
 static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
                            uint32_t frame, unsigned p, unsigned n)
@@ -7538,7 +7583,7 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
     g_autofree uint8_t *nv12 = NULL;
     uint32_t w, h, cx, cy, cw, ch_h;
     uint32_t y, uv, i;
-    bool unread;
+    bool unread, late;
 
     if (!isp_chan_geometry(s, p, n, &w, &h, &cx, &cy, &cw, &ch_h)) {
         trace_ingenic_isp_chan_drop(p, n, frame, "no size");
@@ -7556,7 +7601,8 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
      * an entry must stay until read (inferred, no T32 Pro to measure).
      */
     unread = ch->done_n && !l->late_done && !l->done_unread;
-    if (!ch->y_n || !ch->uv_n || unread ||
+    late = ch->done_n && (s->push_late[p] & BIT(n));
+    if (!ch->y_n || !ch->uv_n || unread || late ||
         (l->push_latch && !p && !n && s->msca_latched[0] &&
          !s->ch0_latched)) {
         trace_ingenic_isp_chan_drop(p, n, frame, unread ?
@@ -7736,7 +7782,8 @@ static void isp_msca_sync(IngenicIspState *s, unsigned p)
         s->ch0_latched = !p && (s->msca_chans[0] & ~s->drop_skip[0] & 1) &&
                          s->chan[0][0].y_n && s->chan[0][0].uv_n;
         if (s->ch0_latched &&
-            (!s->chan[0][0].done_n || isp_layout(s)->late_done)) {
+            (!s->chan[0][0].done_n || isp_layout(s)->late_done ||
+             isp_layout(s)->done_unread)) {
             s->ch0_from = s->msca_busy_at[p];
         }
         R(pipe->ch_en) &= ~isp_layout(s)->ch_en_pulse;
@@ -11450,6 +11497,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
     core = !p && !isp_core_keeps(s, sensor, &depth);
     stalled = core ? "the core's input overflows" : isp_overload(s, sensor, p);
     if (stalled) {
+        s->push_late[p] = 0;
         trace_ingenic_isp_stall(p, frame, stalled);
         if (l->err_sta) {
             if (depth < 2) {
@@ -11519,6 +11567,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
         }
     }
     s->defer_done = false;
+    s->push_late[p] = 0;
     s->drop_decided[p] = 0;
     /* a channel that put the frame out goes idle, one that dropped it not */
     if (late) {
@@ -12339,7 +12388,7 @@ static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
             return ch->done_y[i];
         }
         if (cr == r->done_sta) {
-            if (l->fifo_ptrs) {
+            if (l->fifo_ptrs || l->done_ptrs) {
                 return isp_fifo_sta(ch->done_n, ch->done_pp);
             }
             return ch->done_n << 8 | !ch->done_n;
@@ -12869,6 +12918,7 @@ static void isp_core_reset(IngenicIspState *s)
     s->core_resumed = 0;
     isp_steps_stop(s, false);
     memset(s->chan, 0, sizeof(s->chan));
+    memset(s->push_late, 0, sizeof(s->push_late));
     isp_raw_reset(s);
     isp_hldc_reset(s);
     s->hldc_stalled = false;
@@ -13102,6 +13152,10 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
                 ch->y_n = 0;
             }
             if (v || !l->rcfg) {
+                if (!ch->y_n) {
+                    s->push_late[p] = deposit32(s->push_late[p], n, 1,
+                                                isp_push_late(s, p));
+                }
                 isp_push(ch->y, ch->y_rd, &ch->y_n,
                          l->fifo_ptrs ? ISP_FIFO_PTRS : INGENIC_ISP_FIFO, v);
                 trace_ingenic_isp_chan_push(p, n, "Y", v, ch->y_n);
@@ -13627,6 +13681,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->core_wait = false;
     s->core_resumed = 0;
     memset(s->chan, 0, sizeof(s->chan));
+    memset(s->push_late, 0, sizeof(s->push_late));
     s->vic_running = 0;
     s->vic_switch = 0;
     s->ivdc_input = 0;
@@ -14416,6 +14471,7 @@ static int ingenic_isp_pre_load(void *opaque)
 
     isp_quiesce(s);
     s->due = 0;
+    memset(s->push_late, 0, sizeof(s->push_late));
     isp_steps_stop(s, true);
     for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
         s->vic[v].polled = 0;           /* on the clock before the load */
@@ -14441,6 +14497,24 @@ static int ingenic_isp_pre_save(void *opaque)
     s->due = 0;
     return 0;
 }
+
+static bool ingenic_isp_push_late_needed(void *opaque)
+{
+    IngenicIspState *s = opaque;
+
+    return s->push_late[0] || s->push_late[1];
+}
+
+static const VMStateDescription vmstate_ingenic_isp_push_late_sub = {
+    .name = TYPE_INGENIC_ISP "/push-late",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ingenic_isp_push_late_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(push_late, IngenicIspState, INGENIC_ISP_PIPES),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ingenic_isp = {
     .name = TYPE_INGENIC_ISP,
@@ -14511,6 +14585,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_t41_stats_sub,
         &vmstate_ingenic_isp_mdns_sub,
         &vmstate_ingenic_isp_coef_sub,
+        &vmstate_ingenic_isp_push_late_sub,
         NULL
     }
 };

@@ -837,7 +837,7 @@ static unsigned wide_frames(QTestState *qts, const Wide *w, uint32_t cw,
         qtest_writel(qts, ISP + w->trig, 1);
     }
     qtest_clock_step(qts, frame_ns * 3);
-    if (!(qtest_readl(qts, base + w->done) & 1)) {
+    while (!(qtest_readl(qts, base + w->done) & 1)) {
         qtest_readl(qts, base + w->done_y);
     }
     for (int i = 0; i < 16; i++) {

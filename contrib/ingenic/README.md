@@ -623,6 +623,18 @@ T40's first pipeline takes the steps of a T40XP, six of the core and two of
 the VIC; that part counts 6.4 to 7.0 of the core, the guest 6.8. The other
 parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
 
+A T40's and a T41's channel queues each finished frame's address until the
+driver reads it, five at most. Their tx-isp reads one an interrupt for some
+channels (the T40's 1 and 2, the T41's 0 and 2), so where a guest serves two
+frames' interrupts as one, an address stays behind until the stream
+restarts, and with two buffers the stream runs at half its rate from there,
+or stops the second time, as on the cameras. The status word tells: +0x7c of
+the channel (0x1331627c is the T40's channel 1, 0x133f017c the T41's 0)
+keeps reading 0x100 in bits 11:0 where 0x001 is empty. A driver that reads
+until the queue is empty recovers. The model is kinder in one thing: a
+buffer given back while a frame runs still takes that frame, unless an
+address was left behind (`ingenic-isp-done-test`).
+
 The encoders behind them:
 
 | SoC                       | Encoders                 | Output             |

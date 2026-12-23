@@ -578,7 +578,7 @@ static void test_raw_loop(void)
 
     /* the VIC's frame is the WDMA's alone: the channel has none */
     g_assert_cmphex(qtest_readl(qts, T41_DMA_STA) & 0x30, ==, 0x10);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) >> 8, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) & 0xf00, ==, 0);
     g_assert_cmphex(qtest_readb(qts, y), ==, 0);
 
     /* a flat mid-grey frame in the WDMA's buffer, given to the RDMA */
@@ -590,7 +590,7 @@ static void test_raw_loop(void)
     g_assert_cmphex(qtest_readl(qts, T41_DMA_STA) & 0x20, ==, 0x20);
     g_assert_cmphex(qtest_readl(qts, T41_RDMA + 0x1c), ==, BUF);
     g_assert_cmphex(qtest_readl(qts, T41_RDMA + 0x1c), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) >> 8, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) & 0xf00, ==, 0x100);
     g_assert_cmphex(qtest_readl(qts, ISP + 0xf0174), ==, y);
     /* 128 in each colour: luma 16 + 220 / 2, no chroma */
     for (uint32_t i = 0; i < W * H; i += 37) {
@@ -611,7 +611,7 @@ static void test_raw_loop(void)
     qtest_writel(qts, ch + 0x6c, y + 0x2000);
     qtest_writel(qts, ch + 0x84, uv + 0x2000);
     qtest_clock_step(qts, FRAME_NS);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) >> 8, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) & 0xf00, ==, 0x100);
     g_assert_cmphex(qtest_readb(qts, y + 0x2000), >, 200);
     qtest_quit(qts);
 }
@@ -659,7 +659,7 @@ static void test_raw_bayer(const void *data)
     g_assert_cmpuint(red, >, blue * 3 / 2);
 
     qtest_writel(qts, T41_RDMA + 0x0c, BUF);
-    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) >> 8, ==, 1);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0xf017c) & 0xf00, ==, 0x100);
     for (uint32_t i = 0; i < W * H / 2; i += 2 * 37) {
         uint8_t cb = qtest_readb(qts, uv + i);
         uint8_t cr = qtest_readb(qts, uv + i + 1);
