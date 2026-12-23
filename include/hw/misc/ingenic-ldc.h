@@ -57,6 +57,7 @@ struct IngenicLdcState {
     /* T32: what the last job left in the line buffer and of each table */
     uint8_t ring[INGENIC_LDC_LINES][INGENIC_LDC_LINE];
     uint32_t entry[2];
+    uint32_t gen;               /* the frame's and the settings' number */
     LdcPlan *plan[2];           /* each plane's settings worked out */
 };
 
@@ -65,5 +66,7 @@ bool ingenic_ldc_online(IngenicLdcState *s, uint32_t *w, uint32_t *h);
 bool ingenic_ldc_online_frame(IngenicLdcState *s, uint8_t *luma, uint8_t *uv,
                               uint32_t w, uint32_t h);
 void ingenic_ldc_online_done(IngenicLdcState *s);
+/* A number that changes with the frame and the settings */
+uint32_t ingenic_ldc_online_gen(const IngenicLdcState *s);
 
 #endif /* HW_MISC_INGENIC_LDC_H */

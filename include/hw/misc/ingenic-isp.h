@@ -102,6 +102,13 @@ typedef struct IngenicIspHeld {
     uint32_t val;                       /* what it writes; the line's level */
 } IngenicIspHeld;
 
+/* The core frame the T32's LDC corrected last, for all that draw from it */
+typedef struct IngenicIspLdcPic {
+    uint8_t *pic;
+    const ImageSensorState *sensor;
+    uint32_t frame, w, h, gen;
+} IngenicIspLdcPic;
+
 struct IngenicIspState {
     /*< private >*/
     SysBusDevice parent_obj;
@@ -280,6 +287,7 @@ struct IngenicIspState {
     bool hldc_stalled;                  /* logged */
     IngenicIspLdc ldc;                  /* T33, T32 Pro */
     IngenicLdcState *ldc_eng;           /* T32: the engine beside it */
+    IngenicIspLdcPic ldc_pic;           /* the last frame it corrected */
     IngenicT30NcuState *ncu;            /* T30: the noise reducer before it */
     Object *cpm;                        /* the CPM: the clock the ISP runs at */
     uint32_t keep_acc;                  /* frames let through, in 1/1000ths */

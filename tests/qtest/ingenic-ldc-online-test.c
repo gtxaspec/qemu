@@ -126,9 +126,71 @@ static void test_online(void)
     qtest_quit(qts);
 }
 
+/*
+ * A table smaller than the core frame (the vendor's 1920 x 1080 on a 2560 x
+ * 1440 frame, on a T32LQ): the frame lies in the engine's input buffer in its
+ * own size, the engine works on the table's picture and strides, and the
+ * channel gets the output buffer read in the frame's size, with what was in
+ * the memory past the engine's bytes.
+ */
+static void small_table(QTestState *qts, uint32_t mode, uint32_t in)
+{
+    static uint8_t fill[LEN];
+
+    memset(fill, 0xa5, LEN);
+    qtest_memwrite(qts, OUT, fill, LEN);
+    engine(qts, mode);
+    qtest_writel(qts, LDC + 0x10, (H / 2) << 16 | (W / 2));
+    qtest_writel(qts, LDC + 0x14, 194);
+    qtest_writel(qts, LDC + 0x1c, 2000 << 16 | 2000);
+    qtest_writel(qts, LDC + 0x50, 0x060c0f0f);
+    qtest_writel(qts, LDC + 0x30, in);
+    qtest_writel(qts, LDC + 0x34, W / 2);
+    qtest_writel(qts, LDC + 0x38, OUT);
+    qtest_writel(qts, LDC + 0x3c, W / 2);
+    qtest_writel(qts, LDC + 0x40, in + W * H);
+    qtest_writel(qts, LDC + 0x44, W / 2);
+    qtest_writel(qts, LDC + 0x48, OUT + W * H);
+    qtest_writel(qts, LDC + 0x4c, W / 2);
+    qtest_writel(qts, LDC + 0x04, 1);
+}
+
+static void test_online_small(void)
+{
+    g_autofree uint8_t *ref = g_malloc(LEN);
+    g_autofree uint8_t *want = g_malloc(LEN);
+    g_autofree uint8_t *got = g_malloc(LEN);
+    QTestState *qts = start();
+
+    qtest_writel(qts, ISP + CH_EN, 1);
+    channel(qts, 0, W, H, BUF0);
+    frames(qts, 2);
+    qtest_memread(qts, BUF0, ref, LEN);
+    small_table(qts, 0, BUF0);
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(qtest_readl(qts, LDC + 0x68), ==, 1);
+    qtest_memread(qts, OUT, want, LEN);
+    g_assert_cmphex(want[W * H / 4 - 1], !=, 0xa5);
+    g_assert_cmphex(want[W * H / 4], ==, 0xa5);
+    g_assert_cmphex(want[LEN - 1], ==, 0xa5);
+    qtest_quit(qts);
+
+    qts = start();
+    small_table(qts, 1, BUF1);
+    qtest_writel(qts, ISP + CH_EN, 1);
+    channel(qts, 0, W, H, BUF0);
+    frames(qts, 2);
+    qtest_memread(qts, BUF1, got, LEN);
+    g_assert_cmpint(memcmp(got, ref, LEN), ==, 0);
+    qtest_memread(qts, BUF0, got, LEN);
+    g_assert_cmpint(memcmp(got, want, LEN), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-ldc-online/t32/frame", test_online);
+    qtest_add_func("ingenic-ldc-online/t32/small-table", test_online_small);
     return g_test_run();
 }

@@ -56,9 +56,7 @@
  *   status bit 0 came back after each clear while frames ran. Where the
  *   input was the same, the output was byte for byte that of an offline job
  *   of the same registers and tables. The model puts the ISP's drawn core
- *   frame through the same remap, see ingenic_ldc_online_frame(), when the
- *   engine's picture is the frame's size (otherwise the part's strides tear
- *   the picture, which is not modelled).
+ *   frame through the same remap, see ingenic_ldc_online_frame().
  *
  * T32 layout: 0x04 WORK_EN (bit 0: a write of 1 while idle starts a job,
  * reads 1 until it ends, a write of 0 abandons it), 0x08 bit 0 online (see
@@ -1307,14 +1305,45 @@ bool ingenic_ldc_online(IngenicLdcState *s, uint32_t *w, uint32_t *h)
  * One core frame through the engine, in place: the ISP's picture is the
  * input, the corrected one replaces it. False if the settings never end
  * a frame.
+ *
+ * If the table's picture is not the frame's size, the frame lies in the
+ * buffers the driver gave the engine in its own size, the engine takes its
+ * picture from there and puts it out with the table's strides, and the
+ * scaler reads the output in the frame's: torn, and what the engine does
+ * not write is what the memory held. A T32LQ's 1920 x 1080 table on a
+ * 2560 x 1440 frame shows it: 9/16 of the channel's rows are the engine's
+ * and the chroma's others all 0.
  */
 bool ingenic_ldc_online_frame(IngenicLdcState *s, uint8_t *luma, uint8_t *uv,
                               uint32_t w, uint32_t h)
 {
+    uint32_t lw = extract32(s->res, 0, 16), lh = extract32(s->res, 16, 16);
     size_t n = (size_t)w * h;
     g_autofree uint8_t *in = NULL;
     LdcMem my, muv;
 
+    if (lw != w || lh != h) {
+        for (int i = 0; i < 4; i++) {
+            if (!s->addr[i]) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-ldc: online with a "
+                              "%ux%u table on %ux%u and no buffers\n",
+                              lw, lh, w, h);
+                return false;
+            }
+        }
+        address_space_write(&address_space_memory, s->addr[Y_IN],
+                            MEMTXATTRS_UNSPECIFIED, luma, n);
+        address_space_write(&address_space_memory, s->addr[UV_IN],
+                            MEMTXATTRS_UNSPECIFIED, uv, n / 2);
+        if (!ldc_correct(s, lw, lh, NULL, NULL)) {
+            return false;
+        }
+        address_space_read(&address_space_memory, s->addr[Y_OUT],
+                           MEMTXATTRS_UNSPECIFIED, luma, n);
+        address_space_read(&address_space_memory, s->addr[UV_OUT],
+                           MEMTXATTRS_UNSPECIFIED, uv, n / 2);
+        return true;
+    }
     in = g_malloc(n * 3 / 2);
     memcpy(in, luma, n);
     memcpy(in + n, uv, n / 2);
@@ -1327,7 +1356,13 @@ bool ingenic_ldc_online_frame(IngenicLdcState *s, uint8_t *luma, uint8_t *uv,
 void ingenic_ldc_online_done(IngenicLdcState *s)
 {
     s->status |= ST_DONE;
+    s->gen++;
     ldc_update_irq(s);
+}
+
+uint32_t ingenic_ldc_online_gen(const IngenicLdcState *s)
+{
+    return s->gen;
 }
 
 static void ldc_start(IngenicLdcState *s)
@@ -1345,6 +1380,7 @@ static void ldc_abandon(IngenicLdcState *s)
 
 static void ldc_reset_regs(IngenicLdcState *s)
 {
+    s->gen++;
     s->ctrl = s->mode = s->status = s->mask = 0;
     s->coef[0] = s->coef[1] = 0;
     s->udis = s->fill = s->ctl74 = s->frm_clk = 0;
@@ -1599,6 +1635,9 @@ static void ldc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 
     trace_ingenic_ldc_write(s->model ?: "t32", addr, val);
 
+    if (addr != 0x6c && addr != 0x70) {
+        s->gen++;
+    }
     if (r) {
         *r = stride ? val & 0xffff : val;
     } else if (t >= 0) {
@@ -1633,6 +1672,7 @@ static int ldc_post_load(void *opaque, int version_id)
 {
     IngenicLdcState *s = opaque;
 
+    s->gen++;
     if (s->ctrl & BIT(0)) {
         qemu_bh_schedule(s->bh);
     }

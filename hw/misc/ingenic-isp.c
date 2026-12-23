@@ -3700,11 +3700,7 @@ static bool isp_hldc_on(IngenicIspState *s, unsigned pipe)
     return isp_hldc(s, pipe) && !(R(by.off) & by.bits);
 }
 
-/*
- * The LDC beside the ISP takes each core frame in its online mode, when its
- * picture is the frame's size; its frame size otherwise sets the strides a
- * frame is read with and the picture comes out torn, which is not modelled
- */
+/* The LDC beside the ISP takes each core frame in its online mode */
 static bool isp_ldc_on(IngenicIspState *s, unsigned pipe, uint32_t *w,
                        uint32_t *h)
 {
@@ -3714,7 +3710,7 @@ static bool isp_ldc_on(IngenicIspState *s, unsigned pipe, uint32_t *w,
         return false;
     }
     isp_frame_size(s, w, h);
-    return *w == lw && *h == lh;
+    return *w && *h;
 }
 
 /*
@@ -5407,6 +5403,37 @@ static void isp_hldc_remap(IngenicIspState *s, unsigned pipe, uint8_t *luma,
     }
 }
 
+/*
+ * Core frame @frame as the T32's LDC puts it out in its online mode, fw x fh.
+ * The engine runs once a frame, however many passes draw from it, as its line
+ * buffer carries over from each run to the next.
+ */
+static const uint8_t *isp_ldc_frame(IngenicIspState *s,
+                                    ImageSensorState *sensor, uint32_t frame,
+                                    uint32_t fw, uint32_t fh)
+{
+    IngenicIspLdcPic *p = &s->ldc_pic;
+    uint32_t gen = ingenic_ldc_online_gen(s->ldc_eng);
+    size_t n = (size_t)fw * fh;
+
+    if (p->pic && p->sensor == sensor && p->frame == frame && p->w == fw &&
+        p->h == fh && p->gen == gen) {
+        return p->pic;
+    }
+    if (p->w != fw || p->h != fh || !p->pic) {
+        g_free(p->pic);
+        p->pic = g_malloc(n * 3 / 2);
+    }
+    p->sensor = sensor;
+    p->frame = frame;
+    p->w = fw;
+    p->h = fh;
+    p->gen = gen;
+    image_sensor_render(sensor, frame, fw, fh, p->pic);
+    ingenic_ldc_online_frame(s->ldc_eng, p->pic, p->pic + n, fw, fh);
+    return p->pic;
+}
+
 static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
                            unsigned pipe, uint32_t frame, uint32_t w,
                            uint32_t h, uint8_t *luma, uint8_t *uv)
@@ -5427,16 +5454,13 @@ static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
         return;
     }
     if (isp_ldc_on(s, pipe, &fw, &fh)) {
+        nr = isp_ldc_frame(s, sensor, frame, fw, fh);
         if (fw == w && fh == h) {
-            image_sensor_render_planes(sensor, frame, w, h, luma, uv);
-            ingenic_ldc_online_frame(s->ldc_eng, luma, uv, w, h);
-            return;
+            memcpy(luma, nr, (size_t)w * h);
+            memcpy(uv, nr + (size_t)w * h, (size_t)w * h / 2);
+        } else {
+            isp_scale(s, nr, fw, fh, w, h, luma, uv);
         }
-        pic = g_malloc((size_t)fw * fh * 3 / 2);
-        image_sensor_render(sensor, frame, fw, fh, pic);
-        ingenic_ldc_online_frame(s->ldc_eng, pic, pic + (size_t)fw * fh, fw,
-                                 fh);
-        isp_scale(s, pic, fw, fh, w, h, luma, uv);
         return;
     }
     if (!isp_hldc_on(s, pipe)) {
@@ -13842,6 +13866,7 @@ static void ingenic_isp_finalize(Object *obj)
     g_array_free(INGENIC_ISP(obj)->held, true);
     ingenic_hldc_free(&INGENIC_ISP(obj)->hldc[0]);
     ingenic_hldc_free(&INGENIC_ISP(obj)->hldc[1]);
+    g_free(INGENIC_ISP(obj)->ldc_pic.pic);
     ingenic_frame_tap_free(&INGENIC_ISP(obj)->tap);
 }
 
