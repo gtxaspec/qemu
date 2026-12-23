@@ -5399,6 +5399,41 @@ static void isp_raw_scene(IngenicIspState *s, uint32_t w, uint32_t h,
     isp_raw_yuv(v8, fw, fh, isp_raw_order(s), w, h, luma, uv);
 }
 
+typedef struct IspHldcRemap {
+    const HldcTable *t;
+    uint8_t *buf;
+    uint32_t w, h;                      /* the plane's, a row w bytes */
+    unsigned bpp;
+} IspHldcRemap;
+
+static void isp_hldc_band(void *arg, unsigned i, unsigned n)
+{
+    const IspHldcRemap *r = arg;
+
+    ingenic_hldc_remap(r->t, r->buf, r->w, r->bpp, r->h * i / n,
+                       r->h * (i + 1) / n);
+}
+
+/*
+ * The lens correction of an NV12 frame @w x @h, its planes @w apart. Its
+ * table stands while the frame is under way: only the frame's own code makes
+ * another, and a register write waits for the frame's end
+ */
+static void isp_hldc_remap(IngenicIspState *s, unsigned pipe, uint8_t *luma,
+                           uint8_t *uv, uint32_t w, uint32_t h)
+{
+    unsigned bands = w * h < MDNS_BAND_PIXELS ? 1 : isp_nbands(s);
+
+    for (unsigned c = 0; c < 2; c++) {
+        IspHldcRemap r = {
+            ingenic_hldc_table(&s->hldc[pipe], c, w, h), c ? uv : luma,
+            w, h >> c, 1 + c,
+        };
+
+        isp_par(s, bands, isp_hldc_band, &r);
+    }
+}
+
 static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
                            unsigned pipe, uint32_t frame, uint32_t w,
                            uint32_t h, uint8_t *luma, uint8_t *uv)
@@ -5438,12 +5473,12 @@ static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
     isp_hldc_frame(s, pipe, &fw, &fh);
     if (!fw || !fh || (fw == w && fh == h)) {
         image_sensor_render_planes(sensor, frame, w, h, luma, uv);
-        ingenic_hldc_remap(&s->hldc[pipe], luma, uv, w, h);
+        isp_hldc_remap(s, pipe, luma, uv, w, h);
         return;
     }
     pic = g_malloc((size_t)fw * fh * 3 / 2);
     image_sensor_render(sensor, frame, fw, fh, pic);
-    ingenic_hldc_remap(&s->hldc[pipe], pic, pic + (size_t)fw * fh, fw, fh);
+    isp_hldc_remap(s, pipe, pic, pic + (size_t)fw * fh, fw, fh);
     isp_scale(s, pic, fw, fh, w, h, luma, uv);
 }
 

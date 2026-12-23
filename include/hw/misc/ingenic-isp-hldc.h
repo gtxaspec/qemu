@@ -16,6 +16,8 @@
 #define INGENIC_HLDC_FIELDS 5       /* k, zoom, norm, centre, 0x24 */
 #define INGENIC_HLDC_TABLES 4
 
+typedef struct HldcTable HldcTable;
+
 typedef struct IngenicIspHldc {
     uint32_t ctrl;                                  /* 0x00 */
     uint32_t pend[2][INGENIC_HLDC_FIELDS];          /* luma, chroma */
@@ -27,7 +29,7 @@ typedef struct IngenicIspHldc {
     bool wide;                  /* T23, T31: 0x44 reads both bits */
 
     /* host-only: the source positions of the settings last used */
-    struct HldcTable *tab[INGENIC_HLDC_TABLES];
+    HldcTable *tab[INGENIC_HLDC_TABLES];
     unsigned tab_next;
 } IngenicIspHldc;
 
@@ -47,8 +49,15 @@ void ingenic_hldc_frame_start(IngenicIspHldc *h);
 /* Whether, enabled, the settings stop the ISP for a @w x @h frame */
 bool ingenic_hldc_stalls(IngenicIspHldc *h, uint32_t w, uint32_t ht);
 
-/* Remap an NV12 frame @w x @h, its planes @w apart, in place */
-void ingenic_hldc_remap(IngenicIspHldc *h, uint8_t *luma, uint8_t *uv,
-                        uint32_t w, uint32_t ht);
+/*
+ * What moves the pixels of a @w x @ht frame's luma (@c 0) or chroma (1): good
+ * until the next call or a reset
+ */
+const HldcTable *ingenic_hldc_table(IngenicIspHldc *h, unsigned c, uint32_t w,
+                                    uint32_t ht);
+
+/* Remap rows @y0 to @y1 - 1 of that plane, @bpp 1 (Y) or 2 (UV), in place */
+void ingenic_hldc_remap(const HldcTable *t, uint8_t *buf, uint32_t stride,
+                        unsigned bpp, uint32_t y0, uint32_t y1);
 
 #endif

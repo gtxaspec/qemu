@@ -143,12 +143,12 @@ static int64_t hldc_pos(const HldcPlane *p, int32_t x, int32_t y)
  * positions depend on nothing in the picture. @stalls is what the unclamped
  * positions say; @ident[y] marks a row that takes every pixel from itself.
  */
-typedef struct HldcTable {
+struct HldcTable {
     HldcPlane plane;
     bool stalls;
     uint8_t *ident;
     uint32_t *pos;
-} HldcTable;
+};
 
 static void hldc_table_free(HldcTable *t)
 {
@@ -209,8 +209,8 @@ static HldcTable *hldc_table(IngenicIspHldc *h, const HldcPlane *p)
  * The row is padded by one pixel so the next one can be read without a
  * test: it carries weight 0 where the position is the last pixel's.
  */
-static void hldc_plane_remap(const HldcTable *t, uint8_t *buf,
-                             uint32_t stride, unsigned bpp)
+void ingenic_hldc_remap(const HldcTable *t, uint8_t *buf, uint32_t stride,
+                        unsigned bpp, uint32_t y0, uint32_t y1)
 {
     const HldcPlane *p = &t->plane;
     g_autofree uint8_t *row = NULL;
@@ -220,7 +220,7 @@ static void hldc_plane_remap(const HldcTable *t, uint8_t *buf,
     }
     row = g_malloc((p->w + 1) * bpp);
 
-    for (uint32_t y = 0; y < p->h; y++) {
+    for (uint32_t y = y0; y < y1; y++) {
         uint8_t *dst = buf + (size_t)y * stride;
         const uint32_t *pos = t->pos + (size_t)y * p->w;
 
@@ -360,15 +360,13 @@ bool ingenic_hldc_stalls(IngenicIspHldc *h, uint32_t w, uint32_t ht)
     return h->stuck;
 }
 
-void ingenic_hldc_remap(IngenicIspHldc *h, uint8_t *luma, uint8_t *uv,
-                        uint32_t w, uint32_t ht)
+const HldcTable *ingenic_hldc_table(IngenicIspHldc *h, unsigned c, uint32_t w,
+                                    uint32_t ht)
 {
     HldcPlane p;
 
-    hldc_plane(h, 0, w, ht, &p);
-    hldc_plane_remap(hldc_table(h, &p), luma, w, 1);
-    hldc_plane(h, 1, w / 2, ht / 2, &p);
-    hldc_plane_remap(hldc_table(h, &p), uv, w, 2);
+    hldc_plane(h, c, w >> c, ht >> c, &p);
+    return hldc_table(h, &p);
 }
 
 const VMStateDescription vmstate_ingenic_isp_hldc = {
