@@ -4,7 +4,8 @@
  * A 227-byte payload (a repeating 16-byte pattern then a ramp, both
  * generated in the test) packed in the engine's own bit-packed format.
  * The T32's driver starts a run, sees CTRL bit 0 clear, then waits for
- * the interrupt: CTRL bit 3, acknowledged by writing CTRL with it clear.
+ * the interrupt: CTRL bit 3, acknowledged by writing CTRL with it clear
+ * and kept from setting by bit 2, as on a T32LQ.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -70,7 +71,27 @@ static void run_engine(QTestState *qts, uint32_t base, int irq)
     /* The driver's acknowledge: CTRL written with bit 3 clear */
     qtest_writel(qts, base + CTRL, 0);
     g_assert_false(qtest_get_irq(qts, irq));
-    g_assert_cmphex(qtest_readl(qts, base + CTRL) & (1 << 3), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, base + CTRL) & 0xc, ==, 0);
+
+    /* Bit 2 set masks it: the run ends without bit 3 */
+    qtest_memset(qts, DST, 0xa5, sizeof(got));
+    qtest_writel(qts, base + CTRL, 5);
+    g_assert_cmphex(qtest_readl(qts, base + CTRL) & 0x400f, ==, 4);
+    g_assert_false(qtest_get_irq(qts, irq));
+    qtest_memread(qts, DST, got, sizeof(got));
+    g_assert_cmpmem(got, sizeof(got), want, sizeof(want));
+
+    /* Bit 3 written 1 raises the line, masked or not */
+    qtest_writel(qts, base + CTRL, 0xc);
+    g_assert_cmphex(qtest_readl(qts, base + CTRL) & 0xf, ==, 0xc);
+    g_assert_true(qtest_get_irq(qts, irq));
+    qtest_writel(qts, base + CTRL, 4);
+    g_assert_cmphex(qtest_readl(qts, base + CTRL) & 0xf, ==, 4);
+    g_assert_false(qtest_get_irq(qts, irq));
+    qtest_writel(qts, base + CTRL, 8);
+    g_assert_cmphex(qtest_readl(qts, base + CTRL) & 0xf, ==, 8);
+    g_assert_true(qtest_get_irq(qts, irq));
+    qtest_writel(qts, base + CTRL, 0);
 }
 
 static void test_irq(void)

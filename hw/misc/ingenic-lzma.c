@@ -16,8 +16,9 @@
  *
  * Each chip has its own register map ("model"):
  *   t32  CTRL (0xc000 from reset) keeps bits 31 and 7 once written 1,
- *        bit 0 starts a run, which clears bit 14 and sets bit 3, and bit
- *        1 resets the engine: CTRL to 0xc000 but bits 31 and 7, the
+ *        bits 3 and 2 hold what is written, bit 0 starts a run, which
+ *        clears bit 14 and, with bit 2 clear, sets bit 3, and bit 1
+ *        resets the engine: CTRL to 0xc000 but bits 31 and 7, the
  *        timeout (0x10) to all ones and the out length (0x14, read-only)
  *        to 0. SRC 0x04, LEN 0x08, DST 0x0c, version 0x58. As both of a
  *        T32LQ's engines do, the second at 0x131f8000.
@@ -51,9 +52,11 @@
  *        has not flushed stalls it at the end (out length complete, never
  *        done). QEMU has no cache to be behind.
  * A run finishes within the write that starts it. The T32's interrupt is
- * CTRL bit 3, which the run sets and a CTRL write with bit 3 clear
- * acknowledges (its vendor driver writes 0 for that); the T32 board's
- * engine 0 raises INTC 58 and engine 1 INTC 53. The T40 and T41 drivers
+ * CTRL bit 3, whoever sets it: a run that ends with bit 2, its mask,
+ * clear, or a CTRL write with bit 3 set, whatever bit 2 is. A write with
+ * it clear acknowledges (the vendor driver writes 0 for that). Engine 0
+ * raises INTC 58 and engine 1 INTC 53. Measured on both of a T32LQ's
+ * engines with each value of bit 2. The T40 and T41 drivers
  * poll, so their interrupt is not modelled, nor is the BSCALER side.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -87,6 +90,7 @@ enum { LZMA_T32, LZMA_T40, LZMA_T41, LZMA_T23 };
 
 #define CTRL_START          (1u << 0)
 #define T32_CTRL_RESET      (1u << 1)
+#define T32_CTRL_MASK       (1u << 2)
 #define T32_CTRL_DONE       (1u << 3)
 #define T32_CTRL_KEEP       ((1u << 31) | (1u << 7))
 #define T32_CTRL_IDLE       0xc000
@@ -336,13 +340,14 @@ static void lzma_ctrl_write(IngenicLzmaState *s, uint32_t v)
             s->regs[T32_TIMEOUT >> 2] = UINT32_MAX;
             s->regs[T32_OUT_LEN >> 2] = 0;
         }
-        *ctrl |= v & T32_CTRL_KEEP;
-        if (!(v & T32_CTRL_DONE)) {
-            *ctrl &= ~T32_CTRL_DONE;
-        }
+        *ctrl = (*ctrl & ~(T32_CTRL_DONE | T32_CTRL_MASK)) |
+                (v & (T32_CTRL_KEEP | T32_CTRL_DONE | T32_CTRL_MASK));
         if (v & CTRL_START) {
             s->regs[T32_OUT_LEN >> 2] = lzma_run(s);
-            *ctrl = (*ctrl & ~T32_CTRL_READY) | T32_CTRL_DONE;
+            *ctrl &= ~T32_CTRL_READY;
+            if (!(v & T32_CTRL_MASK)) {
+                *ctrl |= T32_CTRL_DONE;
+            }
         }
         return;
     case LZMA_T40:
