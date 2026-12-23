@@ -40,6 +40,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/ingenic-gcc-o3.h"
 #include <math.h>
 #include "qemu/atomic.h"
 #include "qemu/host-utils.h"

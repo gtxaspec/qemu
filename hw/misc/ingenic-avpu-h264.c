@@ -30,6 +30,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/ingenic-gcc-o3.h"
 #include <math.h>
 /*
  * CONFIG_AVX2_OPT: an x86-64 host, so SSE2 is there for the kernels that use
@@ -2369,7 +2370,7 @@ static void cand_i8(H264Enc *e, int mbx, int mby, int qp, int lam,
         int mpm = most_probable(e, mbx, mby, grid, bx, by), best = INT_MAX;
         int flat, sat = 0;
         uint8_t p[64], bp[64];
-        H264Refs r, f;
+        H264Refs r = { 0 }, f;
         QEMU_UNINITIALIZED H264Edge g;
 
         luma_refs(e, mbx, mby, bx, by, 8, b, &r);
