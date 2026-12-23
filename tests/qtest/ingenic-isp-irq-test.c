@@ -568,11 +568,13 @@ static void test_t41_stop(void)
  * A T40's, as polled on a T40XP (imx307, 30 fps); the driver's frame start is
  * 13. The second pipeline's (here with no channel) come together
  */
-#define T40_ARGS        "-machine ingenic-t40 -device image-sensor," \
-                        "model=gc4653,bus=i2c0,fps=20"
+#define T40_ARGS_FPS(n) "-machine ingenic-t40 -device image-sensor," \
+                        "model=gc4653,bus=i2c0,fps=" #n
+#define T40_ARGS        T40_ARGS_FPS(20)
 #define T40_CH0         0x16100
 #define T40_AE          (1u << 4 | 1u << 5)
 #define T40_START       (1u << 13)
+#define T40_RAM         (1u << 7 | 1u << 8)     /* GSM, LCE */
 #define T40_MODULES     (1u << 25 | 1u << 27 | 1u << 29)
 
 static void t40_ae(QTestState *qts)
@@ -587,6 +589,24 @@ static void t40_ae(QTestState *qts)
     qtest_writel(qts, ISP + 0x19000, 1);
 }
 
+/* Blocks for the LCE of the frame's whole size, and the GSM */
+static void t40_ram(QTestState *qts)
+{
+    qtest_writel(qts, ISP + 0xe000, (T41_SIZE & 0xffff) / 5 << 16 |
+                                    (T41_SIZE >> 16) / 9);
+    qtest_writel(qts, ISP + 0x1b020, 0x4080);
+    qtest_writel(qts, ISP + 0x1b060, 0x4080);
+}
+
+/* As the handler takes them: the banks and histograms given back */
+static void t40_ram_ack(QTestState *qts)
+{
+    qtest_writel(qts, ISP + 0xe010, 1);
+    qtest_writel(qts, ISP + 0xe010, 1 << 16);
+    qtest_writel(qts, ISP + 0x1b000, 1);
+    qtest_writel(qts, ISP + 0x1b040, 1);
+}
+
 static void t40_push(QTestState *qts)
 {
     qtest_readl(qts, ISP + T40_CH0 + 0x74);
@@ -595,14 +615,15 @@ static void t40_push(QTestState *qts)
     qtest_writel(qts, ISP + T40_CH0 + 0x84, BUF + 0x1000);
 }
 
-static QTestState *t40_start(const char *args)
+static QTestState *t40_start_all(const char *args)
 {
-    QTestState *qts = qtest_initf(T40_ARGS " %s", args);
+    QTestState *qts = qtest_init(args);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, ISP + 0x80, T41_SIZE);
     qtest_writel(qts, ISP + T41_VIC + 0x4, T41_SIZE);
     t40_ae(qts);
+    t40_ram(qts);
     qtest_writel(qts, ISP + T40_CH0, 64 << 16 | 64);
     qtest_writel(qts, ISP + T40_CH0 + 0x80, 64);
     qtest_writel(qts, ISP + T40_CH0 + 0x98, 64);
@@ -616,12 +637,19 @@ static QTestState *t40_start(const char *args)
     return qts;
 }
 
+static QTestState *t40_start(const char *args)
+{
+    g_autofree char *all = g_strdup_printf(T40_ARGS " %s", args);
+
+    return t40_start_all(all);
+}
+
 static void t40_check(const T41Step *st, unsigned n)
 {
     static const T41Step want[] = {
         { .vic = 1 },
         { .a = T40_AE, .b = 1u << 29 },
-        { .a = CH0_DONE, .b = 1u << 25 | 1u << 27 },
+        { .a = CH0_DONE | T40_RAM, .b = 1u << 25 | 1u << 27 },
         { .vic = 1 << 4 },
         { .a = T40_START },
         { .a = 1u << 14 },
@@ -679,6 +707,7 @@ static void test_t40_migrate(void)
     g_autofree char *uri = g_strdup_printf("file:%s", path);
     QTestState *src = t40_start(""), *dst;
     T41Step st[16];
+    uint32_t sum = 0;
 
     t41_run(src, T41_FRAME - 20 * US, st, ARRAY_SIZE(st));
     t40_push(src);
@@ -695,9 +724,83 @@ static void test_t40_migrate(void)
     /* qtest's clock starts at 0 again */
     qtest_clock_step(dst, T41_FRAME);
     t40_check(st, t41_run(dst, 25 * MS, st, ARRAY_SIZE(st)));
+    /* the statistics came along: a bank and both histograms, unread */
+    g_assert_cmphex(qtest_readl(dst, ISP + 0xe014) & 0x101, !=, 0);
+    g_assert_cmpuint(qtest_readl(dst, ISP + 0x1b004), ==, 1);
+    qtest_writel(dst, ISP + 0x501a0, 0x201);
+    for (int i = 0; i < 256; i++) {
+        sum += qtest_readl(dst, ISP + 0x501a8);
+    }
+    g_assert_cmpuint(sum, ==, (T41_SIZE >> 16) * (T41_SIZE & 0xffff) / 2);
     qtest_quit(dst);
     qtest_quit(src);
     unlink(path);
+}
+
+/* A T40XP's: both GSM flags and one of the LCE's banks rise with their bits */
+static void test_t40_ram(void)
+{
+    QTestState *qts = t40_start("");
+    T41Step run[16], st;
+
+    t41_run(qts, T41_FRAME - 20 * US, run, ARRAY_SIZE(run));
+    t40_ram_ack(qts);
+    t40_push(qts);
+    qtest_clock_step(qts, 20 * US);
+    for (int f = 0; f < 4; f++) {
+        uint32_t gone = 0;
+        unsigned i;
+
+        for (i = 0; i < 1000; i++) {
+            uint32_t flags = qtest_readl(qts, ISP + 0x1b004) |
+                             qtest_readl(qts, ISP + 0x1b044) |
+                             (qtest_readl(qts, ISP + 0xe014) & 0x101);
+
+            t41_serve(qts, &st);
+            gone |= st.a;
+            if (st.a & T40_RAM) {
+                g_assert_cmphex(st.a & T40_RAM, ==, T40_RAM);
+                break;
+            }
+            g_assert_cmphex(flags, ==, 0);
+            qtest_clock_step(qts, 10 * US);
+        }
+        g_assert_cmpuint(i, <, 1000);
+        g_assert_cmphex(gone & T40_AE, ==, T40_AE);
+        g_assert_cmpuint(qtest_readl(qts, ISP + 0x1b004), ==, 1);
+        g_assert_cmpuint(qtest_readl(qts, ISP + 0x1b044), ==, 1);
+        /* the banks in turn: the first frame's was 0, this one's 1 */
+        g_assert_cmphex(qtest_readl(qts, ISP + 0xe014), ==,
+                        f & 1 ? 0x00001 : 0x10100);
+        t40_ram_ack(qts);
+        t40_push(qts);
+        t41_run(qts, T41_FRAME - i * 10 * US, run, ARRAY_SIZE(run));
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A handler so late that frames overtake each other's steps: the LCE's bit
+ * never comes without a bank to take
+ */
+static void test_t40_lce_late(void)
+{
+    QTestState *qts = t40_start_all(T40_ARGS_FPS(200));
+    unsigned served = 0;
+    T41Step st;
+
+    for (int i = 0; i < 2000; i++) {
+        t41_serve(qts, &st);
+        if (st.a & (1u << 8)) {
+            g_assert_cmphex(qtest_readl(qts, ISP + 0xe014) & 0x101, !=, 0);
+            t40_ram_ack(qts);
+            served++;
+        }
+        /* two frames late, then quick */
+        qtest_clock_step(qts, i % 100 ? 100 * US : 12 * MS);
+    }
+    g_assert_cmpuint(served, >, 20);
+    qtest_quit(qts);
 }
 
 /* Two sensors: pipeline 1's frames neither step nor touch pipeline 0's */
@@ -840,6 +943,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-irq/t31/steps-migrate", test_steps_migrate);
     qtest_add_func("/ingenic-isp-irq/t40/steps", test_t40_steps);
     qtest_add_func("/ingenic-isp-irq/t40/migrate", test_t40_migrate);
+    qtest_add_func("/ingenic-isp-irq/t40/ram", test_t40_ram);
+    qtest_add_func("/ingenic-isp-irq/t40/lce-late", test_t40_lce_late);
     qtest_add_func("/ingenic-isp-irq/t40/second", test_t40_second);
     qtest_add_func("/ingenic-isp-irq/t41/steps", test_t41_steps);
     qtest_add_func("/ingenic-isp-irq/t41/unserved", test_t41_unserved);

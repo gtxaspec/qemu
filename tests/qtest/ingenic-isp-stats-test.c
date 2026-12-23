@@ -2176,6 +2176,146 @@ static void test_t41_gsm(void)
     qtest_quit(qts);
 }
 
+/*
+ * A T40 streaming 1280x720 at 1 fps with the GSM and the LCE as its driver
+ * sets them (tisp_gsm_main_init, tisp_lce_init), in the core's mode @mode
+ * (tisp_stream_on)
+ */
+static QTestState *t40_ram_start(uint32_t mode, const char *args)
+{
+    QTestState *qts = qtest_initf("-machine ingenic-t40 -device image-sensor,"
+                                  "mclk-gate=off,"
+                                  "model=gc4653,bus=i2c0,fps=1,motion=off %s",
+                                  args);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    t41_wr(qts, 0x80, T41_W << 16 | T41_H);
+    t41_wr(qts, 0x40020, ~0u);
+    t41_wr(qts, 0x40030, ~0u);
+    t41_wr(qts, 0x1b020, 0x4080);
+    t41_wr(qts, 0x1b060, 0x4080);
+    for (int p = 0; p < 2; p++) {
+        t41_wr(qts, 0xe000 + p * 0x100, 144 << 16 | 142);
+        t41_wr(qts, 0xe004 + p * 0x100, 2 << 20 | 1 << 16 | 1);
+    }
+    t41_wr(qts, 0x1008, mode);
+    /* the VIC's start brings a frame at once */
+    t41_wr(qts, 0x80000, 1);
+    qtest_clock_step(qts, T41_IRQ_NS);
+    return qts;
+}
+
+/* Histogram @h of the GSM through its port, as tisp_gsm_single_get_hist */
+static uint32_t t40_gsm_hist(QTestState *qts, int h)
+{
+    uint32_t sum = 0;
+
+    t41_wr(qts, 0x501a0 + h * 0x10, 0x201);
+    for (int i = 0; i < 256; i++) {
+        uint32_t v = t41_rd(qts, 0x501a8 + h * 0x10);
+
+        g_assert_cmpuint(v, <, BIT(22));
+        sum += v;
+    }
+    t41_wr(qts, 0x501a0 + h * 0x10, 0xff0202);
+    t41_wr(qts, 0x1b000 + h * 0x40, 1);
+    return sum;
+}
+
+#define T40_LCE_COUNT   (142 * 9 * 144 * 5 / 2 + 2 * 144 * 5 / 2)
+
+/* One sensor: both histograms, and the two banks in turn */
+static void test_t40_ram(void)
+{
+    QTestState *qts = t40_ram_start(0x11e, "");
+    uint32_t n[45], sum;
+
+    for (int f = 0; f < 4; f++) {
+        bool odd = f & 1;
+
+        g_assert_cmphex(t41_rd(qts, T41_INT) & 0x180, ==, 0x180);
+        /* the GSM goes on by itself once it is read */
+        for (int h = 0; h < 2; h++) {
+            g_assert_cmpuint(t41_rd(qts, 0x1b004 + h * 0x40), ==, 1);
+            g_assert_cmpuint(t40_gsm_hist(qts, h), ==, T41_W * T41_H / 2);
+            g_assert_cmpuint(t41_rd(qts, 0x1b004 + h * 0x40), ==, 0);
+        }
+        g_assert_cmphex(t41_rd(qts, 0xe014) & 0x101, ==, odd ? BIT(8) : BIT(0));
+        g_assert_cmpuint(t41_lce_hist(qts, odd ? 0x501d0 : 0x501c0, n), ==,
+                         T40_LCE_COUNT);
+        g_assert_cmpuint(n[0], ==, 144 * 144 / 2);
+        g_assert_cmpuint(n[44], ==, 142 * 144 / 2);
+        t41_wr(qts, odd ? 0x50210 : 0x50200, 0x201);
+        sum = 0;
+        for (int b = 0; b < 45; b++) {
+            sum += t41_rd(qts, odd ? 0x50218 : 0x50208) / n[b];
+        }
+        g_assert_cmpuint(sum / 45, >=, 16);
+        g_assert_cmpuint(sum / 45, <=, 235);
+        t41_wr(qts, 0xe010, odd ? BIT(16) : 1);
+        /* as a T40XP reads both, the last bank's number left */
+        g_assert_cmphex(t41_rd(qts, 0xe014), ==, odd ? BIT(16) : 0);
+        g_assert_cmphex(t41_rd(qts, 0xe114), ==, odd ? BIT(16) : 0);
+        t41_frame(qts);
+    }
+    /* unread: both banks fill, and the bits still come */
+    t41_frame(qts);
+    g_assert_cmphex(t41_rd(qts, 0xe014) & 0x101, ==, 0x101);
+    t41_frame(qts);
+    g_assert_cmphex(t41_rd(qts, T41_INT) & BIT(8), ==, BIT(8));
+    /* a reset of the core leaves neither */
+    t41_wr(qts, 0x24, 1);
+    g_assert_cmphex(t41_rd(qts, 0xe014) & 0x101, ==, 0);
+    g_assert_cmpuint(t41_rd(qts, 0x1b004) | t41_rd(qts, 0x1b044), ==, 0);
+    t41_wr(qts, 0x80, T41_W << 16 | T41_H);
+    t41_wr(qts, 0x40020, ~0u);
+    t41_frame(qts);
+    /* set up no more: no bit without the statistics */
+    g_assert_cmphex(t41_rd(qts, T41_INT) & 0x180, ==, 0);
+    t41_wr(qts, 0xe000, 144 << 16 | 142);
+    t41_frame(qts);
+    g_assert_cmphex(t41_rd(qts, 0xe014) & 0x101, ==, BIT(0));
+    qtest_quit(qts);
+}
+
+/* Two sensors: a histogram and a bank each */
+static void test_t40_ram_two(void)
+{
+    QTestState *qts = t40_ram_start(0x13e, "-device image-sensor,mclk-gate=off,"
+                                    "model=gc4653,bus=i2c1,input=1,fps=1");
+    uint32_t n[45];
+
+    for (int f = 0; f < 3; f++) {
+        g_assert_cmphex(t41_rd(qts, 0xe014) & 0x101, ==, BIT(0));
+        g_assert_cmpuint(t41_rd(qts, 0x1b004), ==, 1);
+        g_assert_cmpuint(t41_rd(qts, 0x1b044), ==, 0);
+        g_assert_cmpuint(t41_lce_hist(qts, 0x501c0, n), ==, T40_LCE_COUNT);
+        g_assert_cmpuint(t40_gsm_hist(qts, 0), ==, T41_W * T41_H / 2);
+        t41_wr(qts, 0xe010, 1);
+        t41_frame(qts);
+    }
+    t41_wr(qts, 0x80000, 1 << 1);               /* VIC 0 reset */
+    t41_wr(qts, 0x40024, ~0u);
+    t41_wr(qts, 0x40034, ~0u);
+    t41_wr(qts, 0xe010, 1);
+    t41_wr(qts, 0x1b000, 1);
+    t41_wr(qts, 0x90000, 1);                    /* VIC 1 start */
+    for (int f = 0; f < 2; f++) {
+        qtest_clock_step(qts, f ? T41_SEC : T41_IRQ_NS);
+        g_assert_cmphex(t41_rd(qts, 0x40038) & 0x180, ==, BIT(8));
+        g_assert_cmphex(t41_rd(qts, 0x40028) & 0x180, ==, BIT(7));
+        g_assert_cmphex(t41_rd(qts, 0xe114) & 0x101, ==, BIT(8));
+        g_assert_cmpuint(t41_rd(qts, 0x1b004), ==, 0);
+        g_assert_cmpuint(t41_rd(qts, 0x1b044), ==, 1);
+        g_assert_cmpuint(t41_lce_hist(qts, 0x501d0, n), ==, T40_LCE_COUNT);
+        g_assert_cmpuint(t40_gsm_hist(qts, 1), ==, T41_W * T41_H / 2);
+        t41_wr(qts, 0xe110, BIT(16));
+        t41_wr(qts, 0x40024, ~0u);
+        t41_wr(qts, 0x40034, ~0u);
+    }
+    qtest_quit(qts);
+}
+
 #define T31_WDR         0x01040000      /* 4 buffers of 8 KiB */
 #define T31_AE1         0x01060000
 #define I2C0            0x10050000
@@ -2982,6 +3122,8 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-stats/t41/tmo", test_t41_tmo);
     qtest_add_func("/ingenic-isp-stats/t41/lce", test_t41_lce);
     qtest_add_func("/ingenic-isp-stats/t41/gsm", test_t41_gsm);
+    qtest_add_func("/ingenic-isp-stats/t40/ram", test_t40_ram);
+    qtest_add_func("/ingenic-isp-stats/t40/ram-two", test_t40_ram_two);
     qtest_add_func("/ingenic-isp-stats/t41/wdr", test_t41_wdr);
     qtest_add_func("/ingenic-isp-stats/t41/wdr-gc5603", test_t41_wdr_gc5603);
     qtest_add_data_func("/ingenic-isp-stats/t33/awb", &flat_t33,

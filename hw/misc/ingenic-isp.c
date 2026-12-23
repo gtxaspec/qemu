@@ -621,8 +621,8 @@ typedef struct IngenicIspStats {
     bool t41;                       /* T41: its AF, GSM, LCE, ADR, defog */
                                     /* and TMO blocks */
     bool t33_defog;                 /* T33 / T32 Pro: defog sums, bit 10 */
-    bool t40;                       /* T40: the T41's AF, ADR and defog, and */
-                                    /* zones written row by row */
+    bool t40;                       /* T40: the T41's bar TMO, and zones */
+                                    /* written row by row */
 } IngenicIspStats;
 
 static const IngenicIspStats ingenic_isp_stats = {
@@ -1869,6 +1869,10 @@ static const IngenicIspResetVal ingenic_t31_isp_reset[] = {
  * is not known, and the driver takes no notice of them. 28 and 29 (AE1's)
  * come in WDR only and are placed with AE0's.
  */
+/* s->ram_new: the GSM's two histograms and the LCE's bank */
+#define RAM_GSM             (BIT(1) | BIT(0))
+#define RAM_LCE             BIT(2)
+
 #define ISP_STEP_WAIT       (2 * SCALE_MS)      /* see isp_step_timer() */
 #define ISP_STEP_GAP        (50 * SCALE_US)
 
@@ -3080,6 +3084,41 @@ static bool isp_step_chans_due(IngenicIspState *s)
     return false;
 }
 
+/*
+ * Two sensors on a T40 split the GSM's histograms and the LCE's banks: the
+ * mode its driver starts the core in (0x11e for one, 0x13e to 0x1fe for two)
+ */
+static bool isp_t40_two(IngenicIspState *s)
+{
+    return isp_layout(s)->stats->t40 && (R(0x1008) & BIT(5));
+}
+
+/* The LCE's bank @n is full: the other's turn, bar with two sensors */
+static void isp_lce_full(IngenicIspState *s, unsigned n)
+{
+    if (n) {
+        R(0xe014) |= BIT(16) | BIT(8);
+    } else {
+        R(0xe014) = (R(0xe014) & ~BIT(16)) | BIT(0);
+    }
+    s->lce_bank = isp_t40_two(s) ? 0 : !n;
+}
+
+/* The flags of what @what has of the statistics RAMs a frame filled rise */
+static void isp_ram_show(IngenicIspState *s, unsigned what)
+{
+    what &= s->ram_new;
+    s->ram_new &= ~what;
+    for (unsigned h = 0; h < 2; h++) {
+        if (what & RAM_GSM & BIT(h)) {
+            R(0x1b004 + h * 0x40) = 1;
+        }
+    }
+    if (what & RAM_LCE) {
+        isp_lce_full(s, s->lce_bank);
+    }
+}
+
 /* The step a frame is at: its bits rise, and it goes on to the next */
 static void isp_step(IngenicIspState *s)
 {
@@ -3092,6 +3131,15 @@ static void isp_step(IngenicIspState *s)
     };
 
     s->step_bits[0] &= ~chans;
+    if (l->stats->t40) {
+        /* a T40XP's rise with the bits */
+        isp_ram_show(s, (bits[0] & BIT(7) ? RAM_GSM : 0) |
+                        (bits[0] & BIT(8) ? RAM_LCE : 0));
+        if (!(R(0xe014) & (BIT(8) | BIT(0)))) {
+            /* a late handler took this frame's bank with the last's */
+            bits[0] &= ~BIT(8);
+        }
+    }
     s->core_started |= (bits[0] & l->step_start) != 0;
     s->vic_started |= (bits[3] & l->vic_frame_start) != 0;
     isp_step_raise(s, bits);
@@ -3156,6 +3204,7 @@ static void isp_step_poll(IngenicIspState *s)
 static void isp_steps_stop(IngenicIspState *s, bool vic)
 {
     memset(s->step_bits, 0, sizeof(s->step_bits[0]) * (vic ? 4 : 3));
+    s->ram_new = 0;
     s->core_started = false;
     if (vic) {
         memset(s->step_new, 0, sizeof(s->step_new));
@@ -8934,13 +8983,14 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
  * streaming 2560x1440 writes them, each block raising its bit in 0x40028
  * once it wrote a frame's. The tag is the frame's number, AF's low byte.
  *
- * The T40's AF, ADR and defog are taken to be the same: its tx-isp unpacks
- * them alike from the same registers, a T40XP's buffers have their sizes, and
- * what is in them was not compared. Its 0x1a120 reads 0.
- * Its driver takes them on the same bits, which a T40XP (gc4653, 25 fps)
- * raises each frame, 250 in 250. It raises 7 (GSM) and 8 (LCE) too: not here,
- * as the statistics they announce are not modelled, and the driver would
- * work on what is not there.
+ * The T40's AF, GSM, LCE, ADR and defog are taken to be the same: its tx-isp
+ * unpacks them alike from the same registers, a T40XP's buffers have their
+ * sizes, and what is in them was not compared. Its 0x1a120 reads 0. Its
+ * driver takes them on the same bits, which a T40XP (gc4653, 25 fps) raises
+ * each frame, 250 in 250. It has no TMO. Of its GSM and LCE those bits, their
+ * place in the frame, the GSM's flags and the LCE's banks are measured, in
+ * registers alone: what the RAMs hold is as its driver reads them and the
+ * T41's.
  *
  * - AF (bit 6): buffers from 0x1a0cc (count 0x1a0dc bits 1:0), the index of
  *   the last written at 0x1a0e0 and the frame's number (16 bits) at 0x1a120.
@@ -8956,7 +9006,13 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
  *   with bit 0 set starts a read at bin 0, each read of +8 the next bin); a
  *   write of 1 to 0x1b000 or 0x1b040 clears the flags. A T41NQ's wrote none,
  *   armed so or not; the model writes the even and odd columns' linear luma
- *   once armed, which its driver never does first.
+ *   once armed, which its driver never does first. A T40's driver does not
+ *   either, and there the block runs by itself: on a T40XP both flags rise
+ *   with the bit each frame, for the 135 us its driver takes to read and
+ *   clear them. That it wants 0x1b020 set, as the driver leaves it, is
+ *   the model's.
+ *   With two sensors its driver takes the first's from one histogram and the
+ *   second's from the other, both on this bit, and doubles the counts.
  *
  * - LCE (bit 8): the 5 x 9 blocks of 0xe000 (height << 16 | width, pixels;
  *   the first 0xe004 bits 3:0 columns 2 wider, bits 10:8 rows 1 taller),
@@ -8966,7 +9022,14 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
  *   until bank 0 is next), a write of 0xe010 bit 0 or 16 clears bit 0 or 8.
  *   Bank 0's ports are 0x501c0 (the histograms) and 0x50200 (the sums), bank
  *   1's 0x501d0 and 0x50210; reading a histogram clears it. A T41NQ's luma
- *   is that before the LCE's curve; the model's, the output's.
+ *   is that before the LCE's curve; the model's, the output's. The T40's
+ *   driver scales a block's counts to a sum that every other pixel gives,
+ *   and with two sensors looks for the first in bank 0 alone and for the
+ *   second in bank 1, this one by a grid, acknowledge and status 0x100
+ *   further on and pipeline 1's bit 8. 0xe014 and 0xe114 are one register: a
+ *   T40XP with one sensor reads 0x10000 or 0 in both between frames. The
+ *   curves both drivers work out of these (the ports at 0x501e0 and 0x501f0)
+ *   do not touch the picture here.
  *
  * - ADR (bit 9): buffers from 0x9514 (count 0x9510), the address of the last
  *   written at 0x9540, the tag at 0x9544. The tag, a word of 0, then 4 x 6
@@ -9026,6 +9089,11 @@ static uint16_t isp_log13[256];
  * below 3072 of 4095, none above (fitted to a T41NQ's)
  */
 static uint8_t isp_t41_adr_bin[256];
+
+static bool isp_ram_stats(const IngenicIspLayout *l)
+{
+    return l->stats && (l->stats->t41 || l->stats->t40);
+}
 
 /* The statistics RAM port at @off (its control word), or -1 */
 static int isp_t41_ram_port(hwaddr off)
@@ -9226,45 +9294,42 @@ static void isp_t41_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
     }
 }
 
-static void isp_t41_lce_tmo_write(IngenicIspState *s, const IspT41Sums *sum,
-                                  bool lce, bool tmo)
+/* The bank @n takes a frame's sums, unless it is still unread */
+static bool isp_t41_lce_write(IngenicIspState *s, const IspT41Sums *sum,
+                              unsigned n)
 {
-    /* a bank still unread is not written again */
-    if (lce && !(R(0xe014) & (s->lce_bank ? BIT(8) : BIT(0)))) {
-        uint32_t *bank = s->lce[s->lce_bank];
+    uint32_t *bank = s->lce[n];
 
-        for (unsigned b = 0; b < INGENIC_ISP_LCE_BLOCKS; b++) {
-            for (unsigned i = 0; i < INGENIC_ISP_LCE_BINS; i++) {
-                bank[b * INGENIC_ISP_LCE_BINS + i] = sum->lce[b][i];
-            }
-            bank[INGENIC_ISP_LCE_BLOCKS * INGENIC_ISP_LCE_BINS + b] =
-                MIN(sum->lce[b][INGENIC_ISP_LCE_BINS], UINT32_MAX);
-        }
-        if (s->lce_bank) {
-            R(0xe014) |= BIT(16) | BIT(8);
-        } else {
-            R(0xe014) = (R(0xe014) & ~BIT(16)) | BIT(0);
-        }
-        s->lce_bank ^= 1;
+    if (R(0xe014) & (n ? BIT(8) : BIT(0))) {
+        return false;
     }
-    if (tmo) {
-        g_autofree uint32_t *w = g_new0(uint32_t, T41_TMO_BUF / 4);
-        unsigned i = (R(0x1e028) + 1) & 1;
-
-        for (unsigned z = 0; z < T41_TMO_ROWS * T41_TMO_COLS; z++) {
-            for (unsigned b = 0; b < T41_TMO_BINS; b++) {
-                uint64_t y = sum->tmo[z][b][0] >> 9;
-
-                w[z * T41_TMO_BINS + b] = MIN(y, 0xffff) |
-                                          MIN(sum->tmo[z][b][1], 0xffff) << 16;
-            }
+    for (unsigned b = 0; b < INGENIC_ISP_LCE_BLOCKS; b++) {
+        for (unsigned i = 0; i < INGENIC_ISP_LCE_BINS; i++) {
+            bank[b * INGENIC_ISP_LCE_BINS + i] = sum->lce[b][i];
         }
-        R(0x1e028) = i;
-        R(0x1e02c) = R(0x1e010 + i * 4);
-        if (R(0x1e02c)) {
-            isp_t31_dma(R(0x1e02c), w, T41_TMO_ROWS * T41_TMO_COLS *
-                                       T41_TMO_BINS);
+        bank[INGENIC_ISP_LCE_BLOCKS * INGENIC_ISP_LCE_BINS + b] =
+            MIN(sum->lce[b][INGENIC_ISP_LCE_BINS], UINT32_MAX);
+    }
+    return true;
+}
+
+static void isp_t41_tmo_write(IngenicIspState *s, const IspT41Sums *sum)
+{
+    g_autofree uint32_t *w = g_new0(uint32_t, T41_TMO_BUF / 4);
+    unsigned i = (R(0x1e028) + 1) & 1;
+
+    for (unsigned z = 0; z < T41_TMO_ROWS * T41_TMO_COLS; z++) {
+        for (unsigned b = 0; b < T41_TMO_BINS; b++) {
+            uint64_t y = sum->tmo[z][b][0] >> 9;
+
+            w[z * T41_TMO_BINS + b] = MIN(y, 0xffff) |
+                                      MIN(sum->tmo[z][b][1], 0xffff) << 16;
         }
+    }
+    R(0x1e028) = i;
+    R(0x1e02c) = R(0x1e010 + i * 4);
+    if (R(0x1e02c)) {
+        isp_t31_dma(R(0x1e02c), w, T41_TMO_ROWS * T41_TMO_COLS * T41_TMO_BINS);
     }
 }
 
@@ -9435,15 +9500,15 @@ static void isp_t41_wdr(IngenicIspState *s, ImageSensorState *sensor,
 }
 
 /*
- * A frame's T41 sums of AF, defog, LCE, TMO and, if @gsm, GSM, in the zones
- * the maps give (-1: none), added to @sum
+ * A frame's T41 sums of AF, defog, LCE, TMO and the GSM histograms @gsm has
+ * the bits of, in the zones the maps give (-1: none), added to @sum
  */
 static void isp_t41_sum(const uint8_t *ref, uint32_t fw, uint32_t fh,
                         const int8_t *afc, const int8_t *afr,
                         const int8_t *dfc, const int8_t *dfr,
                         const int8_t *lcc, const int8_t *lcr,
                         const int8_t *tmc, const int8_t *tmr,
-                        unsigned af_cols, uint32_t af_bright, bool gsm,
+                        unsigned af_cols, uint32_t af_bright, unsigned gsm,
                         bool lce, bool tmo, IspT41Sums *sum)
 {
     g_autofree IspT31Span *afs = g_new(IspT31Span, fw);
@@ -9479,8 +9544,13 @@ static void isp_t41_sum(const uint8_t *ref, uint32_t fw, uint32_t fh,
                 break;
             }
         }
-        for (unsigned i = 0; gsm && i < 2; i++) {
-            isp_t41_hist(gsmh + 256 * i, l, i, fw, 2, m);
+        if (gsm & 1) {
+            /* the LCE's blocks, side by side from 0, count these too */
+            isp_t41_hist(gsmh, l, lr >= 0 && nlc ? (lcs[nlc - 1].x1 + 1) & ~1u
+                                                 : 0, fw, 2, m);
+        }
+        if (gsm & 2) {
+            isp_t41_hist(gsmh + 256, l, 1, fw, 2, m);
         }
         for (unsigned i = 0; ar >= 0 && i < naf; i++) {
             uint64_t o[4] = { 0 }, *z = sum->af[ar * af_cols + afs[i].zone];
@@ -9527,6 +9597,10 @@ static void isp_t41_sum(const uint8_t *ref, uint32_t fw, uint32_t fh,
             }
         }
     }
+    for (unsigned i = 0; (gsm & 1) && lce &&
+                         i < T41_LCE_ROWS * T41_LCE_COLS * 256; i++) {
+        gsmh[i % 256] += lceh[i];
+    }
     for (unsigned h = 0; gsm && h < 2; h++) {
         for (unsigned v = 0; v < 256; v++) {
             sum->gsm[h][isp_linear[v]] += gsmh[h * 256 + v];
@@ -9551,11 +9625,27 @@ static void isp_t41_sum(const uint8_t *ref, uint32_t fw, uint32_t fh,
     }
 }
 
-/* A T41's, or a T40's, of which only AF, ADR and defog are modelled */
+/* The GSM histograms (bits 1:0) a frame of pipeline @pipe fills */
+static unsigned isp_t41_gsm(IngenicIspState *s, unsigned pipe)
+{
+    unsigned want = isp_t40_two(s) ? BIT(pipe) : 3;
+
+    if (isp_layout(s)->stats->t41) {
+        return s->gsm_armed ? 3 : 0;
+    }
+    /* a T40's go on by themselves; one still unread is taken to be kept */
+    return R(0x1b020) ? want & ~((R(0x1b004) & 1) | (R(0x1b044) & 1) << 1) : 0;
+}
+
+/*
+ * A T41's, or a T40's, which has no TMO; of a T40's second pipeline only the
+ * GSM's and the LCE's are modelled
+ */
 static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
-                          uint32_t frame)
+                          uint32_t frame, unsigned pipe)
 {
     bool t41 = isp_layout(s)->stats->t41;
+    hwaddr lc = 0xe000 + pipe * 0x100;
     uint32_t af_grid = R(0x1a004);
     unsigned af_cols = MIN(af_grid >> 28, STATS_GRID_MAX);
     unsigned af_rows = MIN(extract32(af_grid, 12, 4), STATS_GRID_MAX);
@@ -9564,11 +9654,13 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     uint32_t df_x[T41_DEFOG_COLS + 1], df_y[T41_DEFOG_ROWS + 1];
     uint32_t lc_x[T41_LCE_COLS + 1], lc_y[T41_LCE_ROWS + 1];
     uint32_t tm_x[T41_TMO_COLS + 1], tm_y[T41_TMO_ROWS + 1];
-    bool af = R(0x1a0cc), defog = R(0xc290), adr = R(0x9514);
-    bool gsm = t41 && s->gsm_armed, lce = t41 && R(0xe000);
+    bool af = !pipe && R(0x1a0cc), defog = !pipe && R(0xc290);
+    bool adr = !pipe && R(0x9514);
+    unsigned gsm;
+    bool lce = !s->cut && R(lc);
     bool tmo = t41 && (R(0x1e020) & 1) && R(0x1e010);
     uint32_t tag = frame & 0xff;
-    uint32_t fw, fh, bits = 0;
+    uint32_t fw, fh, bits = 0, lce_bit = 0;
     g_autofree uint8_t *pic = NULL;
     g_autofree int8_t *afc = NULL, *afr = NULL, *dfc = NULL, *dfr = NULL;
     g_autofree int8_t *lcc = NULL, *lcr = NULL, *tmc = NULL, *tmr = NULL;
@@ -9576,9 +9668,15 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     const uint8_t *ref;
 
     isp_frame_size(s, &fw, &fh);
-    if (!fw || !fh) {
+    if (!fw || !fh || (pipe && !isp_t40_two(s))) {
         return;
     }
+    if (!pipe) {
+        /* the last frame's, if this one has overtaken their step */
+        isp_ram_show(s, RAM_GSM | RAM_LCE);
+    }
+    /* those in RAMs are whole frames' only */
+    gsm = s->cut ? 0 : isp_t41_gsm(s, pipe);
     if (t41 && R(0x6010) && image_sensor_wdr(sensor) && !s->raw_in_bpp) {
         isp_t41_wdr(s, sensor, frame, fw, fh);
     }
@@ -9598,6 +9696,10 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         g_free(g_steal_pointer(&pic));
         bits |= BIT(9);
     }
+    if (!t41 && !s->cut && R(0x1b020)) {
+        /* of either pipeline; the second's rises at once, enabled or not */
+        bits |= pipe ? BIT(7) & R(isp_layout(s)->pipe[0].int_en) : BIT(7);
+    }
     if (!af && !defog && !gsm && !lce && !tmo) {
         isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
         return;
@@ -9613,10 +9715,10 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
     }
     isp_t41_even(df_x, T41_DEFOG_COLS, extract32(R(0xc008), 0, 8), fw);
     isp_t41_even(df_y, T41_DEFOG_ROWS, extract32(R(0xc008), 16, 8), fh);
-    isp_t41_lce_edges(lc_x, T41_LCE_COLS, extract32(R(0xe000), 0, 16),
-                      extract32(R(0xe004), 0, 4), 2, fw);
-    isp_t41_lce_edges(lc_y, T41_LCE_ROWS, extract32(R(0xe000), 16, 16),
-                      extract32(R(0xe004), 8, 3), 1, fh);
+    isp_t41_lce_edges(lc_x, T41_LCE_COLS, extract32(R(lc), 0, 16),
+                      extract32(R(lc + 4), 0, 4), 2, fw);
+    isp_t41_lce_edges(lc_y, T41_LCE_ROWS, extract32(R(lc), 16, 16),
+                      extract32(R(lc + 4), 8, 3), 1, fh);
     isp_t41_even(tm_x, T41_TMO_COLS, extract32(R(0x1e080), 8, 8), fw);
     isp_t41_even(tm_y, T41_TMO_ROWS, extract32(R(0x1e080), 0, 8), fh);
     /* the last column and row take the rest */
@@ -9645,7 +9747,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         if (!isp_stats_raw_pic(s, fw, fh, pic)) {
             image_sensor_render(sensor, frame, fw, fh, pic);
         }
-        isp_wb_gains(s, sensor, 0, fw, fh, pic, pic + (size_t)fw * fh);
+        isp_wb_gains(s, sensor, pipe, fw, fh, pic, pic + (size_t)fw * fh);
         ref = pic;
     }
     sum = g_new0(IspT41Sums, 1);
@@ -9655,22 +9757,39 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         isp_t41_af_write(s, sum, af_cols, af_rows, frame, afr, fh);
         bits |= BIT(6);
     }
-    if (gsm) {
-        memcpy(s->gsm, sum->gsm, sizeof(s->gsm));
-        s->gsm_armed = false;
-        R(0x1b004) = 1;
-        R(0x1b044) = 1;
-        bits |= BIT(7);
+    for (unsigned h = 0; h < 2; h++) {
+        if (gsm & BIT(h)) {
+            memcpy(s->gsm[h], sum->gsm[h], sizeof(s->gsm[h]));
+            s->ram_new |= BIT(h);
+            s->gsm_armed = false;
+        }
     }
-    if (lce || tmo) {
-        isp_t41_lce_tmo_write(s, sum, lce, tmo);
-        bits |= (lce ? BIT(8) : 0) | (tmo ? BIT(17) : 0);
+    bits |= gsm && t41 ? BIT(7) : 0;
+    if (lce) {
+        if (pipe) {
+            if (isp_t41_lce_write(s, sum, 1)) {
+                isp_lce_full(s, 1);
+            }
+        } else if (isp_t41_lce_write(s, sum, s->lce_bank)) {
+            s->ram_new |= RAM_LCE;
+        }
+        lce_bit = BIT(8);
+    }
+    if (t41 || pipe) {
+        /* the T40's first pipeline's wait for the bits' step */
+        isp_ram_show(s, t41 ? RAM_GSM | RAM_LCE : BIT(1));
+    }
+    if (tmo) {
+        isp_t41_tmo_write(s, sum);
+        bits |= BIT(17);
     }
     if (defog) {
         isp_t41_defog_write(s, sum, tag, dfr, fh);
         bits |= BIT(10);
     }
+    /* the second pipeline's LCE has a bit of its own, its GSM not */
     isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
+    isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, lce_bit);
 }
 
 /*
@@ -10227,8 +10346,8 @@ static void isp_stats(IngenicIspState *s, ImageSensorState *sensor,
     if (isp_layout(s)->stats->t31) {
         isp_stats_t31(s, sensor, frame);
     }
-    if (isp_layout(s)->stats->t41 || (isp_layout(s)->stats->t40 && !pipe)) {
-        isp_stats_t41(s, sensor, frame);
+    if (isp_layout(s)->stats->t41 || isp_layout(s)->stats->t40) {
+        isp_stats_t41(s, sensor, frame, pipe);
     }
     if (isp_layout(s)->stats->t33_defog) {
         isp_stats_t33_defog(s, sensor, frame);
@@ -12252,9 +12371,12 @@ static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
             return ch->done_n << 8 | !ch->done_n;
         }
     }
-    if (l->stats && l->stats->t41 && (off & 0xf) == 8 &&
+    if (isp_ram_stats(l) && (off & 0xf) == 8 &&
         isp_t41_ram_port(off & ~0xf) >= 0) {
         return isp_t41_ram_read(s, isp_t41_ram_port(off & ~0xf));
+    }
+    if (l->stats && l->stats->t40 && off == 0xe114) {
+        return R(0xe014);
     }
     if (l->ldc && off >= l->ldc && off < l->ldc + INGENIC_ISP_LDC_SIZE) {
         return ingenic_isp_ldc_read(&s->ldc, off - l->ldc);
@@ -12750,6 +12872,9 @@ static void isp_core_reset(IngenicIspState *s)
     isp_raw_reset(s);
     isp_hldc_reset(s);
     s->hldc_stalled = false;
+    /* no statistics bank holds a frame any more */
+    s->lce_bank = 0;
+    s->gsm_armed = false;
     isp_update(s);
 }
 
@@ -12898,7 +13023,7 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         isp_raw32_write(s, off - l->raw32, v)) {
         return;
     }
-    if (l->stats && l->stats->t41) {
+    if (isp_ram_stats(l)) {
         int port = isp_t41_ram_port(off);
 
         if (port >= 0 && (v & 1)) {
@@ -12913,6 +13038,10 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
             }
             return;
         case 0xe010:
+        case 0xe110:
+            if (off == 0xe110 && l->pipes < 2) {
+                break;
+            }
             R(0xe014) &= ~((v & 1) | (v & BIT(16) ? BIT(8) : 0));
             return;
         }
@@ -13305,8 +13434,8 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
  * The registers that only drive the interrupt lines: written at once while a
  * pass runs, as no pass reads them, since a handler that acknowledges or
  * masks a level would be run again for as long as it were held. So are a
- * T41's statistics RAM ports, which its handler rewinds and then reads, and
- * the LCE bank it hands back.
+ * T40's and T41's statistics RAM ports, which the handler rewinds and then
+ * reads, and the LCE bank and the GSM's histograms it hands back.
  */
 static bool isp_irq_reg(IngenicIspState *s, hwaddr off)
 {
@@ -13323,8 +13452,9 @@ static bool isp_irq_reg(IngenicIspState *s, hwaddr off)
             return true;
         }
     }
-    if (l->stats && l->stats->t41 &&
-        (isp_t41_ram_port(off) >= 0 || off == 0xe010)) {
+    if (isp_ram_stats(l) &&
+        (isp_t41_ram_port(off) >= 0 || off == 0xe010 || off == 0xe110 ||
+         off == 0x1b000 || off == 0x1b040)) {
         return true;
     }
     if (off == l->tick.en || off == l->tick.clr || off == l->dma.en ||
@@ -14010,15 +14140,12 @@ static const VMStateDescription vmstate_ingenic_isp_push_latch_sub = {
 
 static bool isp_t41_stats_needed(void *opaque)
 {
-    IngenicIspState *s = opaque;
-    const IngenicIspStats *st = isp_layout(s)->stats;
-
-    return st && st->t41;
+    return isp_ram_stats(isp_layout(opaque));
 }
 
 static const VMStateDescription vmstate_ingenic_isp_t41_stats_sub = {
     .name = TYPE_INGENIC_ISP "/t41-stats",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .needed = isp_t41_stats_needed,
     .fields = (const VMStateField[]) {
@@ -14029,6 +14156,7 @@ static const VMStateDescription vmstate_ingenic_isp_t41_stats_sub = {
         VMSTATE_UINT32_ARRAY(ram_at, IngenicIspState, INGENIC_ISP_RAM_PORTS),
         VMSTATE_UINT32(lce_bank, IngenicIspState),
         VMSTATE_BOOL(gsm_armed, IngenicIspState),
+        VMSTATE_UINT8_V(ram_new, IngenicIspState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
