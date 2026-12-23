@@ -42,6 +42,8 @@ void do_raise_exception(CPUMIPSState *env,
 
 void mips_cpu_do_interrupt(CPUState *cpu);
 bool mips_cpu_exec_interrupt(CPUState *cpu, int int_req);
+bool mips_cpu_exception_needs_bql(CPUState *cpu);
+bool mips_cpu_hard_interrupt_due(CPUState *cpu);
 
 void mmu_init(CPUMIPSState *env, const mips_def_t *def);
 

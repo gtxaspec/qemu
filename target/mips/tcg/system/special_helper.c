@@ -121,8 +121,7 @@ uint32_t HELPER(interrupt_due)(CPUMIPSState *env)
 {
     return (qatomic_read(&env_cpu(env)->interrupt_request) &
             ~CPU_INTERRUPT_HARD) ||
-           (cpu_mips_hw_interrupts_enabled(env) &&
-            cpu_mips_hw_interrupts_pending(env));
+           mips_cpu_hard_interrupt_due(env_cpu(env));
 }
 
 void HELPER(eret)(CPUMIPSState *env)

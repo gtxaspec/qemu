@@ -59,7 +59,7 @@ static bool watch_hit(CPUMIPSState *env, int n, uint32_t status)
     if (env->CP0_Status & ((1 << CP0St_EXL) | (1 << CP0St_ERL))) {
         BQL_LOCK_GUARD();
 
-        env->CP0_Cause |= 1 << CP0Ca_WP;
+        mips_cause_update(env, 0, 1 << CP0Ca_WP);
         cpu_interrupt(env_cpu(env), CPU_INTERRUPT_WATCH);
         return false;
     }

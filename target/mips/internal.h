@@ -267,6 +267,21 @@ void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val);
 
 extern const VMStateDescription vmstate_mips_cpu;
 
+/*
+ * Devices change Cause (IP, TI) while the CPU changes it for an exception,
+ * which it takes without the BQL
+ */
+static inline void mips_cause_update(CPUMIPSState *env, uint32_t clear,
+                                     uint32_t set)
+{
+    int32_t old = qatomic_read(&env->CP0_Cause), was;
+
+    while ((was = qatomic_cmpxchg(&env->CP0_Cause, old,
+                                  (old & ~clear) | set)) != old) {
+        old = was;
+    }
+}
+
 static inline bool cpu_mips_hw_interrupts_enabled(const CPUMIPSState *env)
 {
     return (env->CP0_Status & (1 << CP0St_IE)) &&

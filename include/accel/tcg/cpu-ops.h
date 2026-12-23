@@ -193,6 +193,22 @@ struct TCGCPUOps {
     void (*do_interrupt)(CPUState *cpu);
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
+    /**
+     * @hard_interrupt_due: Whether @cpu_exec_interrupt would now take a
+     *                      pending CPU_INTERRUPT_HARD
+     *
+     * Optional, and called without the BQL. An interrupt that stays pending
+     * while the guest has it masked then costs no trip through the BQL each
+     * time the vCPU comes back to its main loop.
+     */
+    bool (*hard_interrupt_due)(CPUState *cpu);
+    /**
+     * @exception_needs_bql: Whether @do_interrupt needs the BQL for the
+     *                       exception in @cpu->exception_index
+     *
+     * Optional: without it, @do_interrupt is always called with the BQL.
+     */
+    bool (*exception_needs_bql)(CPUState *cpu);
     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */
     void (*cpu_exec_reset)(CPUState *cpu);
     /**

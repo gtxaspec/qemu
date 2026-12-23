@@ -736,9 +736,14 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
     if (replay_exception()) {
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
 
-        bql_lock();
-        tcg_ops->do_interrupt(cpu);
-        bql_unlock();
+        if (tcg_ops->exception_needs_bql &&
+            !tcg_ops->exception_needs_bql(cpu)) {
+            tcg_ops->do_interrupt(cpu);
+        } else {
+            bql_lock();
+            tcg_ops->do_interrupt(cpu);
+            bql_unlock();
+        }
         cpu->exception_index = -1;
 
         if (unlikely(cpu_single_stepping(cpu))) {
@@ -786,6 +791,17 @@ static inline bool icount_exit_request(CPUState *cpu)
     return cpu->neg.icount_decr.u16.low + cpu->icount_extra == 0;
 }
 
+#ifndef CONFIG_USER_ONLY
+/* Whether all that is pending is an interrupt the guest has masked */
+static bool cpu_only_masked_interrupt(CPUState *cpu)
+{
+    const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+
+    return !cpu_test_interrupt(cpu, ~CPU_INTERRUPT_HARD) &&
+           tcg_ops->hard_interrupt_due && !tcg_ops->hard_interrupt_due(cpu);
+}
+#endif
+
 static inline bool cpu_handle_interrupt(CPUState *cpu,
                                         TranslationBlock **last_tb)
 {
@@ -809,7 +825,8 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 #ifdef CONFIG_USER_ONLY
     assert(!cpu_test_interrupt(cpu, ~0));
 #else
-    if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+    if (unlikely(cpu_test_interrupt(cpu, ~0)) &&
+        !cpu_only_masked_interrupt(cpu)) {
         bql_lock();
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);

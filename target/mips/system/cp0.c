@@ -107,7 +107,7 @@ void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val)
         mask &= ~((1 << CP0Ca_WP) & val);
     }
 
-    env->CP0_Cause = (env->CP0_Cause & ~mask) | (val & mask);
+    mips_cause_update(env, mask, val & mask);
     if (env->cpu_model->watch_pairs && (env->CP0_Cause & (1 << CP0Ca_WP))) {
         BQL_LOCK_GUARD();
 
