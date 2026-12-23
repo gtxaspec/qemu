@@ -1470,6 +1470,7 @@ static const ImageSensorModel image_sensor_models[] = {
       0x0100, 0x01,
       .lines = 1632, .lines_fps = 25,
       .t23 = { 1620, 25 },
+      .line_time = &image_sensor_sc3335_line,
       .exposure = &image_sensor_sc3335_exposure,
       .bayer = IMAGE_SENSOR_BGGR },
     /* sc3338 answers as sc3336 does */

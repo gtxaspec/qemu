@@ -138,17 +138,33 @@ static const ImageSensorLineTime image_sensor_sc2336p_line = {
     .n = ARRAY_SIZE(image_sensor_sc2336p_line_modes),
 };
 
+/*
+ * SC4336P: 126 MHz over 2800 (the T31 driver's table writes neither the line
+ * length nor the frame length and runs the chip's own, 0x36e9 0x44): 45000
+ * lines a second, 1500 lines at 30 fps; the T41's 2736 x 1535 (30 fps), the
+ * T32 and T33's 720p tables 2837 x 740 at the driver's sclk of 60 fps, and
+ * the T41's 1800-line 25 fps all scale from it. The driver's numbers, not
+ * measured.
+ */
 static const ImageSensorLineMode image_sensor_sc4336p_line_modes[] = {
+    { IMAGE_SENSOR_PART_T31, 0, 45000, { 0x44 } },
     { IMAGE_SENSOR_PART_NONE, 2800, 45000, { 0x53 } },
 };
 
 static const ImageSensorLineTime image_sensor_sc4336p_line = {
-    .hts = { 0x320c, 0x320d },
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
     .sig = { 0x36e9 }, .nsig = 1,
     .modes = image_sensor_sc4336p_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc4336p_line_modes),
 };
 
+/*
+ * SC3338: the frame length 0x320e:0x320f counts whole lines. The T31 and T40
+ * tables leave the line length at the chip's, so their rows hold 102 MHz and
+ * 99 MHz over 2500 (1632 lines at 25 fps, 1320 at 30, 408 at 100); the T41's
+ * writes 1250 (two pixels a count) at 101.25 MHz, 1350 lines at 30 fps. The
+ * driver's numbers, not measured.
+ */
 static const ImageSensorLineMode image_sensor_sc3338_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 0, 40800, { 0x54, 0x11, 0x0d, 0x1c, 0x26 } },
     { IMAGE_SENSOR_PART_NONE, 0, 39600, { 0x53, 0x0b, 0x0d, 0x1c, 0x26 } },
@@ -157,12 +173,20 @@ static const ImageSensorLineMode image_sensor_sc3338_line_modes[] = {
 };
 
 static const ImageSensorLineTime image_sensor_sc3338_line = {
-    .hts = { 0x320c, 0x320d },
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
     .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec, 0x36ed }, .nsig = 5,
     .modes = image_sensor_sc3338_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc3338_line_modes),
 };
 
+/*
+ * SC401AI: 126 MHz over the line length 2800 the T31, T32, T40 and T41 tables
+ * leave at the chip's: 45000 lines a second, 1800 lines at 25 fps (T31, T40),
+ * 1500 at 30 (T32, T41); the T41's 15 and 20 fps tables run 84 MHz, 30000
+ * lines a second. The T41 ZRT driver's two tables write 1500 (3000 pixels)
+ * at 237.6 MHz: 79200 lines a second, 2640 lines at 30 fps. The driver's
+ * numbers, not measured.
+ */
 static const ImageSensorLineMode image_sensor_sc401ai_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 0, 45000,
       { 0x23, 0x39, 0x0d, 0x1c, 0x24, 0x23, 0x39, 0x33, 0x10 } },
@@ -170,16 +194,28 @@ static const ImageSensorLineMode image_sensor_sc401ai_line_modes[] = {
       { 0x23, 0x39, 0x0d, 0x2c, 0x24, 0x23, 0x39, 0x33, 0x10 } },
     { IMAGE_SENSOR_PART_NONE, 0, 30000,
       { 0x43, 0x39, 0x0d, 0x1c, 0x24, 0x44, 0x39, 0x33, 0x10 } },
+    { IMAGE_SENSOR_PART_T41, 1500, 79200,
+      { 0x53, 0x35, 0x0c, 0x0c, 0x34, 0x53, 0xf5, 0x04, 0x00 } },
+    { IMAGE_SENSOR_PART_T41, 1500, 79200,
+      { 0x44, 0x35, 0x0c, 0x0c, 0x34, 0x40, 0x35, 0x04, 0x00 } },
 };
 
 static const ImageSensorLineTime image_sensor_sc401ai_line = {
-    .hts = { 0x320c, 0x320d },
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
     .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec, 0x36ed, 0x36f9, 0x36fa, 0x36fb,
       0x36fc }, .nsig = 9,
     .modes = image_sensor_sc401ai_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc401ai_line_modes),
 };
 
+/*
+ * SC830AI: the line length counts two pixels; rates are the drivers' sclk
+ * over it (141.75 MHz / 2100 = 67500 and 182.25 MHz / 2025 = 90000 on the T41,
+ * 71.946 MHz / 2100 = 34260 and 143.892 MHz / 2100 = 68520 on the T40): 2250
+ * lines at 30 fps, 1500 and 1125 at 60, 2284 at 15 and 30. The 2-lane 15 and
+ * 20 fps tables write no frame length: it stays at the property's rate until
+ * set_fps writes one. The driver's numbers, not measured.
+ */
 static const ImageSensorLineMode image_sensor_sc830ai_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 2100, 67500, { 0x24, 0x0a, 0x05, 0x03, 0x22 } },
     { IMAGE_SENSOR_PART_NONE, 2025, 90000, { 0x00, 0x09, 0x05, 0x03, 0x22 } },
@@ -192,10 +228,32 @@ static const ImageSensorLineMode image_sensor_sc830ai_line_modes[] = {
 };
 
 static const ImageSensorLineTime image_sensor_sc830ai_line = {
-    .hts = { 0x320c, 0x320d },
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
     .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec, 0x36ed }, .nsig = 5,
     .modes = image_sensor_sc830ai_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc830ai_line_modes),
+};
+
+/*
+ * SC3335 (the T23, T31 and T40 drivers): the line length 0x04e2 (2 pixels a
+ * count) is the chip's unless the table writes it. 102 MHz / 2500 = 40800
+ * lines a second, 1632 lines at 25 fps (the T31's and T40's default; the
+ * table's name says 30); the T31's second table 86.375 MHz, 1382 lines at
+ * 25; the T40's 20 fps table 72 MHz, 1440 lines; the T23's 101.25 MHz, 1620
+ * lines at 25. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_sc3335_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 1250, 40800, { 0x50, 0x1e, 0x0d, 0x1c, 0x24 } },
+    { IMAGE_SENSOR_PART_NONE, 1250, 34550, { 0x20, 0x2e, 0x0d, 0x1c, 0x14 } },
+    { IMAGE_SENSOR_PART_T40, 0, 28800, { 0x20, 0x34, 0x0d, 0x1c, 0x24 } },
+    { IMAGE_SENSOR_PART_T23, 1250, 40500, { 0x29, 0x71, 0x00, 0x00, 0x24 } },
+};
+
+static const ImageSensorLineTime image_sensor_sc3335_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec, 0x36ed }, .nsig = 5,
+    .modes = image_sensor_sc3335_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc3335_line_modes),
 };
 
 static const ImageSensorLineMode image_sensor_sc4236_line_modes[] = {
@@ -213,13 +271,19 @@ static const ImageSensorLineTime image_sensor_sc4236_line = {
     .n = ARRAY_SIZE(image_sensor_sc4236_line_modes),
 };
 
+/*
+ * SC2232H: 78 MHz over 2080 (the T21 and T30 DVP table at 1488 lines, 25
+ * fps, set_fps writes 1500; the T23, T31 and T40 table 3024) and, the
+ * drivers' default sensor_max_fps of 15, 54 MHz over 2400 with 1500 lines.
+ * The driver's numbers, not measured.
+ */
 static const ImageSensorLineMode image_sensor_sc2232h_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 2080, 37500, { 0x08, 0x20 } },
     { IMAGE_SENSOR_PART_NONE, 2400, 22500, { 0x09, 0x60 } },
 };
 
 static const ImageSensorLineTime image_sensor_sc2232h_line = {
-    .hts = { 0x320c, 0x320d },
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
     .sig = { 0x320c, 0x320d }, .nsig = 2,
     .modes = image_sensor_sc2232h_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc2232h_line_modes),
