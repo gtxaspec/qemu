@@ -2329,9 +2329,11 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     },
     /*
      * A T40N raises bit 13 only while channel 0 takes the frame; its driver
-     * counts each pipeline's frames on it
+     * counts each pipeline's frames on it. 14, which nothing takes, comes
+     * with each frame on a T40XP, on a T40N not with every one and not
+     * without channel 0
      */
-    .int_ch0 = T40_CORE_START,
+    .int_ch0 = T40_CORE_START | BIT(14),
     .steps = ingenic_t40_isp_steps,
     .nsteps = ARRAY_SIZE(ingenic_t40_isp_steps),
     .step_start = T40_CORE_START,
@@ -8936,9 +8938,10 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
  * The T40's AF, ADR and defog are taken to be the same: its tx-isp unpacks
  * them alike from the same registers, a T40XP's buffers have their sizes, and
  * what is in them was not compared. Its 0x1a120 reads 0.
- * Its driver takes them on the same bits, which are not raised here: no T40
- * was looked at for them, and the driver's ADR and defog work on each frame
- * then triples its thread's load.
+ * Its driver takes them on the same bits, which a T40XP (gc4653, 25 fps)
+ * raises each frame, 250 in 250. It raises 7 (GSM) and 8 (LCE) too: not here,
+ * as the statistics they announce are not modelled, and the driver would
+ * work on what is not there.
  *
  * - AF (bit 6): buffers from 0x1a0cc (count 0x1a0dc bits 1:0), the index of
  *   the last written at 0x1a0e0 and the frame's number (16 bits) at 0x1a120.
@@ -9597,7 +9600,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         bits |= BIT(9);
     }
     if (!af && !defog && !gsm && !lce && !tmo) {
-        isp_raise(s, isp_layout(s)->pipe[0].int_sta, t41 ? bits : 0);
+        isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
         return;
     }
 
@@ -9668,7 +9671,7 @@ static void isp_stats_t41(IngenicIspState *s, ImageSensorState *sensor,
         isp_t41_defog_write(s, sum, tag, dfr, fh);
         bits |= BIT(10);
     }
-    isp_raise(s, isp_layout(s)->pipe[0].int_sta, t41 ? bits : 0);
+    isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
 }
 
 /*

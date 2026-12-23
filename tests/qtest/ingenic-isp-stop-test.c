@@ -181,7 +181,7 @@ static void test_frame(void)
 
     /* a whole frame's sizes, in the first of the buffers or the second */
     qtest_clock_step(qts, STEPS_NS);
-    g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
+    g_assert_cmphex(rd(qts, INT_STA) & 0x678, ==, 0x678);
     g_assert_cmpuint(written(qts, &stats[AE], rd(qts, 0x19050) >> 4 & 3, true),
                      ==, stats[AE].full);
     g_assert_cmpuint(written(qts, &stats[HIST], ae, true), ==,
@@ -249,12 +249,12 @@ static void test_stop(void)
     for (int s = 0; s < NSTATS; s++) {
         g_assert_cmpuint(written(qts, &stats[s], 0, true), ==, 0);
     }
-    g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0);
+    g_assert_cmphex(rd(qts, INT_STA) & 0x678, ==, 0);
 
     /* set up again, it goes on */
     setup(qts);
     qtest_clock_step(qts, FRAME_NS + STEPS_NS);
-    g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
+    g_assert_cmphex(rd(qts, INT_STA) & 0x678, ==, 0x678);
     qtest_quit(qts);
 }
 

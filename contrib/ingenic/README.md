@@ -531,8 +531,9 @@ A T40's frame leaves its AF, ADR and defog statistics in memory beside
 AE's and AWB's (pipeline 0's only; the T40's LCE and GSM are not
 modelled), in the T41's layout: its driver unpacks them the same way and
 a T40XP's buffers have those sizes, but what is in them was not compared.
-Their interrupts (bits 6, 9 and 10) are not raised: they are not measured,
-and the driver's work on them slows a guest on a busy host.
+The driver works on all three each frame, as it does on the part, which
+takes a guest more of the host's time than AE and AWB alone. The LCE's and
+GSM's interrupts (bits 8 and 7) are not raised.
 When its driver stops the ISP with the sensor still sending, as the
 gc4653's does, the rows of zones that had come of the last frame are in
 memory and nothing follows: 0x24 bit 0 puts every register but the VICs'
@@ -618,7 +619,7 @@ core interrupts a frame; the guest counts 7.0. They wait for the guest in
 the same way, but the channels' done come at their time whatever it has
 served, as the driver has only until the next frame to queue a buffer. A
 T40's first pipeline takes the steps of a T40XP, six of the core and two of
-the VIC; that part counts 6.4 to 7.0 of the core. The other
+the VIC; that part counts 6.4 to 7.0 of the core, the guest 6.8. The other
 parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
 
 The encoders behind them:

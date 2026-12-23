@@ -624,6 +624,7 @@ static void t40_check(const T41Step *st, unsigned n)
         { .a = CH0_DONE, .b = 1u << 25 | 1u << 27 },
         { .vic = 1 << 4 },
         { .a = T40_START },
+        { .a = 1u << 14 },
     };
 
     g_assert_cmpuint(n, ==, ARRAY_SIZE(want));
