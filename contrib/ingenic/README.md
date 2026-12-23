@@ -1832,6 +1832,13 @@ drivers' pins:
 (The T32 and T41 drivers put their table's bit 0 on the first pin where
 the others put bit 3, so their coils are given last to first.)
 
+The T40's `sample_motor2` as the SDK ships it gets no interrupt from PC13,
+PC14 and PC18: after it has requested them it asks for their pull-ups with
+`jzgpio_set_func(GPIO_PORT_C, GPIO_PULL_UP, ...)`, which that kernel does
+not know as a pull and answers by clearing the pads' PxINT. With those
+bits set again (`devmem 0x10012014 32 0x46000`) all four switches
+interrupt and the sample calibrates and stops at both ends.
+
 ```bash
 -device gpio-stepper,id=h,phase0=54,phase1=53,phase2=52,phase3=51,range=4300 \
 -device gpio-stepper,id=v,phase0=75,phase1=76,phase2=79,phase3=80,range=300
@@ -2181,6 +2188,14 @@ the VPU clock above 400 MHz`. The model's own choices, not measured: any
 rate above 400 MHz counts as too fast, a shut gate reads 1 and drops
 writes as the IVDC around it does, and a start with 0x5c bit 0 clear does
 nothing, which is logged too (`ingenic-lzma-t23-test`).
+
+A T32's two engines (0x131f0000, 0x131f8000) run on the TNPU's clock. A
+T32LQ writes the right bytes only with TNPUCDR (CPM 0x98) dividing by 2 and
+its bit 4 set, the vendor loader's 0x20000011; at other settings 8-byte
+words land in their neighbours' places. A kernel module that sets the rate
+alone leaves bit 4 as it finds it. The model writes the right bytes and
+`-d guest_errors` says so. The window is 32 KiB: a stream packed for a T41
+(128 KiB) comes out wrong on both (`ingenic-lzma-irq-test`).
 
 The VPU divider also decides whether a T23's ISP runs. A T23N whose first
 frame reaches the ISP core with the divider at the bare MPLL (0x60000000,

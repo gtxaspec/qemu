@@ -23,6 +23,10 @@
 #define PAT1            0x30
 #define PAT0            0x40
 #define PXPIN           0x00
+#define INT             0x10
+#define FLGC            0x58
+#define SHADOW          (GPIO + 0x7000)
+#define GID2LD          0xf0
 
 #define PB(n)           (32 + (n))
 #define PC(n)           (64 + (n))
@@ -157,6 +161,50 @@ static void test_stops_and_switches(void)
     qtest_quit(qts);
 }
 
+static void step_to_switch(QTestState *qts)
+{
+    step_idx(qts, 0);
+    qtest_qmp_assert_success(qts, "{'execute': 'qom-set', 'arguments': "
+                             "{'path': '/machine/peripheral/h', "
+                             "'property': 'position', 'value': 20}}");
+    qtest_writel(qts, PORT(PC(14)) + FLGC, BIT_OF(PC(14)));
+    for (int i = 1; i <= 18; i++) {
+        step_idx(qts, i);
+    }
+    g_assert_cmpint(prop(qts, "h", "position"), ==, 38);
+}
+
+/*
+ * A T40's limit switch interrupt, port C's INTC 15, through the shadow page
+ * as the kernel's falling edge set-up writes it. The SDK's sample_motor2
+ * then asks for the pad's pull-up with jzgpio_set_func(), which on the T40
+ * writes PxINTC and nothing else: no interrupt after that.
+ */
+static void test_t40_switch_irq(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t40 "
+                                 "-device gpio-stepper,id=h,phase0=54,"
+                                 "phase1=53,phase2=52,phase3=51,range=40,"
+                                 "min-pin=77,max-pin=78,limit-margin=2");
+    uint32_t bit = BIT_OF(PC(14));
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    qtest_writel(qts, SHADOW + INT + 4, bit);
+    qtest_writel(qts, SHADOW + MSK + 8, bit);
+    qtest_writel(qts, SHADOW + PAT1 + 4, bit);
+    qtest_writel(qts, SHADOW + PAT0 + 8, bit);
+    qtest_writel(qts, SHADOW + GID2LD, 2);
+    g_assert_false(qtest_get_irq(qts, 15));
+    step_to_switch(qts);
+    g_assert_true(qtest_get_irq(qts, 15));
+
+    qtest_writel(qts, PORT(PC(14)) + INT + 8, bit);
+    qtest_writel(qts, SHADOW + GID2LD, 2);
+    step_to_switch(qts);
+    g_assert_false(qtest_get_irq(qts, 15));
+    qtest_quit(qts);
+}
+
 static void test_glitch(void)
 {
     QTestState *qts = init("");
@@ -208,6 +256,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("gpio-stepper/half-steps", test_half_steps);
     qtest_add_func("gpio-stepper/stops-and-switches", test_stops_and_switches);
+    qtest_add_func("gpio-stepper/t40-switch-irq", test_t40_switch_irq);
     qtest_add_func("gpio-stepper/glitch", test_glitch);
     qtest_add_func("gpio-stepper/quadrature", test_quadrature);
     qtest_add_func("gpio-stepper/bad-pins", test_bad_pins);
