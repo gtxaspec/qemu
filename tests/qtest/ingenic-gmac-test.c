@@ -1007,6 +1007,28 @@ static void test_status(void)
     qtest_quit(qts);
 }
 
+/*
+ * A frame's descriptor is closed before an answer to the frame can arrive.
+ * Here the receive ring is the transmit descriptor itself, so the looped
+ * frame finds a descriptor to go to only if the DMA has not let go of it.
+ */
+static void test_close_first(void)
+{
+    QTestState *qts = new_gmac();
+    Setup su = { 0 };
+    Frame f;
+
+    frame_eth(&f, ME, SRC, 0x88b5, 60);
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, DMA + DMA_RX_BASE, TXD);
+    tx_desc(qts, 0, f.d, f.len, TD_FS | TD_LS | TD_TER | TD_IC);
+    gmac_poll(qts);
+    g_assert_cmphex(tx_status(qts, 0), ==, TD_FS | TD_LS | TD_TER | TD_IC);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) &
+                    (ST_TI | ST_RI | ST_RU), ==, ST_TI | ST_RU);
+    qtest_quit(qts);
+}
+
 /* frames from the wire: padded to 60, FCS appended, filtered the same */
 static int wire_open(struct sockaddr_in *peer, int *qemu_port)
 {
@@ -1255,6 +1277,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-gmac/csum/tx", test_csum_tx);
     qtest_add_func("ingenic-gmac/csum/rx", test_csum_rx);
     qtest_add_func("ingenic-gmac/status", test_status);
+    qtest_add_func("ingenic-gmac/close-first", test_close_first);
     qtest_add_func("ingenic-gmac/wire", test_wire);
     qtest_add_func("ingenic-gmac/riwt", test_riwt);
     qtest_add_func("ingenic-gmac/nic-id", test_nic_id);

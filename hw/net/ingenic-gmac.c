@@ -560,11 +560,13 @@ static uint32_t gmac_next_desc(IngenicGmacState *s, uint32_t base,
 }
 
 /*
- * One frame leaves the MAC. Short frames are padded to 60 bytes unless DP;
- * the FCS is appended unless DC says the driver supplied it, which the MAC
- * honours only above the 60 bytes it would pad to.
+ * Make the gathered buffers the frame that leaves the MAC, and return its
+ * length on the wire. Short frames are padded to 60 bytes unless DP; the FCS
+ * is appended unless DC says the driver supplied it, which the MAC honours
+ * only above the 60 bytes it would pad to.
  */
-static void gmac_tx_frame(IngenicGmacState *s, uint32_t flags, uint32_t *tdes0)
+static size_t gmac_tx_build(IngenicGmacState *s, uint32_t flags,
+                            uint32_t *tdes0)
 {
     uint32_t cfg = s->mac_regs[MAC_IDX(MAC_CONFIG)];
     int cic = (flags >> TDES0_CIC_SHIFT) & 3;
@@ -595,7 +597,13 @@ static void gmac_tx_frame(IngenicGmacState *s, uint32_t flags, uint32_t *tdes0)
         stl_le_p(f + len, crc32(0, f, len));
         len += ETH_FCS_LEN;
     }
-    s->dma_regs[DMA_IDX(DMA_STATUS)] |= DMA_STATUS_ETI;
+    *tdes0 = status;
+    return len;
+}
+
+static void gmac_tx_send(IngenicGmacState *s, size_t len)
+{
+    uint8_t *f = s->tx_buf;
 
     if (s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_LM) {
         bool crc_ok = len >= ETH_FCS_LEN &&
@@ -606,7 +614,6 @@ static void gmac_tx_frame(IngenicGmacState *s, uint32_t flags, uint32_t *tdes0)
     } else if (s->nic && len > ETH_FCS_LEN) {
         qemu_send_packet(qemu_get_queue(s->nic), f, len - ETH_FCS_LEN);
     }
-    *tdes0 = status;
 }
 
 static void ingenic_gmac_do_tx(IngenicGmacState *s)
@@ -623,6 +630,7 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
         uint32_t desc_addr = s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)];
         uint32_t des[4];
         uint32_t size1, size2, status = 0;
+        size_t frame_len = 0;
         bool chain, end;
 
         if (!desc_addr) {
@@ -659,13 +667,10 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
         s->dma_regs[DMA_IDX(DMA_CUR_TX_BUF)] = des[2];
 
         if (des[0] & TDES0_LS) {
-            gmac_tx_frame(s, s->tx_flags, &status);
+            frame_len = gmac_tx_build(s, s->tx_flags, &status);
             s->tx_len = 0;
             if (status & TDES0_JT) {
                 s->tx_stopped = true;
-            }
-            if (des[0] & TDES0_IC) {
-                gmac_raise(s, DMA_STATUS_TI);
             }
         }
 
@@ -674,6 +679,17 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
 
         s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)] =
             gmac_next_desc(s, base, desc_addr, chain, end, des[3]);
+
+        if (des[0] & TDES0_LS) {
+            /*
+             * The backend may answer from within the send. No answer can
+             * reach the ring before the frame's descriptor is closed, or a
+             * second core sees the answer to a frame still owned by the DMA.
+             */
+            gmac_raise(s, DMA_STATUS_ETI |
+                          (des[0] & TDES0_IC ? DMA_STATUS_TI : 0));
+            gmac_tx_send(s, frame_len);
+        }
         if (s->tx_stopped) {
             gmac_raise(s, DMA_STATUS_TPS | DMA_STATUS_TJT);
             break;
