@@ -907,6 +907,49 @@ static void test_job_time(void)
 }
 
 /*
+ * A user that dies mid-job leaves the job running: the next user's first
+ * wait ends with the job's own done (STATUS 3, once), not at once. On an
+ * A1N that wait returned 3.8 to 5 ms after the 1080p job it found running.
+ */
+static void test_stale_job(void)
+{
+    QTestState *qts = ipu_init();
+    uint32_t sc[6] = { 0x10011, (128 << 14) / 256, (64 << 14) / 128, 0, 0, 0 };
+    uint32_t fg[7] = { 128 << 16 | 64, SRC, 0, 128 * 4, INFO(T_ARGB8888, 0),
+                       0, 0 };
+    uint32_t ot[5] = { 256 << 16 | 128, DST, 0, 256 * 4, INFO(T_ARGB8888, 0) };
+    Desc d;
+
+    put_bilinear_table(qts, TAB_H);
+    put_bilinear_table(qts, TAB_V);
+    desc_begin(&d, 4 | 0x30);
+    d.words[2] = TAB_H;
+    d.words[3] = TAB_V;
+    desc_regs(&d, REG_FG, 7, fg);
+    desc_regs(&d, REG_OT, 5, ot);
+    desc_regs(&d, 0x1110, 6, sc);
+    desc_kick(&d);
+    desc_put(&d, qts, DESC);
+    ipu_go(qts, DESC);
+    /* the new user finds it busy, and a GO of its own changes nothing */
+    qtest_clock_step(qts, 20000);
+    g_assert_cmphex(qtest_readl(qts, IPU + IDLE), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    ipu_go(qts, DESC);
+    qtest_clock_step(qts, 20000);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    qtest_clock_step(qts, 20000);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, IPU + IIP_RAW), ==, 1);
+    qtest_writel(qts, IPU + STATUS_CLR, 3);
+    qtest_writel(qts, IPU + IIP_CLR, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    qtest_clock_step(qts, 100000);
+    g_assert_cmphex(qtest_readl(qts, IPU + STATUS), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * With the guest's clock the host's (TCG), a host that takes 300 ms over a
  * job of 55 us, in the guest's write of GO: the write takes the guest no
  * time to speak of, and the job is done in its own. The guest times both by
@@ -1026,6 +1069,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/a1-ipu/chain", test_chain);
     qtest_add_func("ingenic/a1-ipu/done-bits", test_done_bits);
     qtest_add_func("ingenic/a1-ipu/job-time", test_job_time);
+    qtest_add_func("ingenic/a1-ipu/stale-job", test_stale_job);
     qtest_add_func("ingenic/a1-ipu/slow-host", test_slow_host);
     qtest_add_func("ingenic/a1-ipu/bad-job", test_bad_job);
     return g_test_run();
