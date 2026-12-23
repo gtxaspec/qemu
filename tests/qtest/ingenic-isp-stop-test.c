@@ -167,6 +167,9 @@ static QTestState *start(void)
     return start_on("gc4653");
 }
 
+/* Time for all of a frame's bits, the VIC's of it unserved */
+#define STEPS_NS        15000000
+
 static void test_frame(void)
 {
     static const uint32_t last[NSTATS] = {
@@ -177,6 +180,7 @@ static void test_frame(void)
     unsigned ae = rd(qts, 0x19050) & 3;
 
     /* a whole frame's sizes, in the first of the buffers or the second */
+    qtest_clock_step(qts, STEPS_NS);
     g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
     g_assert_cmpuint(written(qts, &stats[AE], rd(qts, 0x19050) >> 4 & 3, true),
                      ==, stats[AE].full);
@@ -207,11 +211,12 @@ static void test_stop(void)
     QTestState *qts = start();
     int64_t span;
 
+    qtest_clock_step(qts, STEPS_NS);
     wr(qts, 0x40024, ~0u);
     poison(qts);
     /* the sensor's 1440 lines come at the end of the frame's time */
     span = H * NANOSECONDS_PER_SECOND / LINE_RATE;
-    qtest_clock_step(qts, FRAME_NS - span + span * 69 / 100);
+    qtest_clock_step(qts, FRAME_NS - STEPS_NS - span + span * 69 / 100);
     csi(qts, false);
     for (int s = 0; s < NSTATS; s++) {
         uint32_t most = 0;
@@ -248,7 +253,7 @@ static void test_stop(void)
 
     /* set up again, it goes on */
     setup(qts);
-    qtest_clock_step(qts, FRAME_NS);
+    qtest_clock_step(qts, FRAME_NS + STEPS_NS);
     g_assert_cmphex(rd(qts, INT_STA) & 0x38, ==, 0x38);
     qtest_quit(qts);
 }

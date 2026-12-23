@@ -616,8 +616,10 @@ A T31's core raises the end of a frame in six steps within 0.33 ms, and its
 start 0.7 ms after the VIC's interrupt, as a T31X does, which counts 6.99
 core interrupts a frame; the guest counts 7.0. They wait for the guest in
 the same way, but the channels' done come at their time whatever it has
-served, as the driver has only until the next frame to queue a buffer. The
-other parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
+served, as the driver has only until the next frame to queue a buffer. A
+T40's first pipeline takes the steps of a T40XP, six of the core and two of
+the VIC; that part counts 6.4 to 7.0 of the core. The other
+parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
 
 The encoders behind them:
 

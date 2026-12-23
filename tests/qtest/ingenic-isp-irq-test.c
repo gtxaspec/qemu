@@ -565,6 +565,159 @@ static void test_t41_stop(void)
 }
 
 /*
+ * A T40's, as polled on a T40XP (imx307, 30 fps); the driver's frame start is
+ * 13. The second pipeline's (here with no channel) come together
+ */
+#define T40_ARGS        "-machine ingenic-t40 -device image-sensor," \
+                        "model=gc4653,bus=i2c0,fps=20"
+#define T40_CH0         0x16100
+#define T40_AE          (1u << 4 | 1u << 5)
+#define T40_START       (1u << 13)
+#define T40_MODULES     (1u << 25 | 1u << 27 | 1u << 29)
+
+static void t40_ae(QTestState *qts)
+{
+    qtest_writel(qts, ISP + 0x19004, 0xf001f001);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, ISP + 0x19008 + i * 4, 0x40404040);
+        qtest_writel(qts, ISP + 0x19018 + i * 4, 0x24242424);
+    }
+    qtest_writel(qts, ISP + 0x1902c, AE_BUF);
+    qtest_writel(qts, ISP + 0x1903c, AE_BUF + 0x1000);
+    qtest_writel(qts, ISP + 0x19000, 1);
+}
+
+static void t40_push(QTestState *qts)
+{
+    qtest_readl(qts, ISP + T40_CH0 + 0x74);
+    qtest_readl(qts, ISP + T40_CH0 + 0x8c);
+    qtest_writel(qts, ISP + T40_CH0 + 0x6c, BUF);
+    qtest_writel(qts, ISP + T40_CH0 + 0x84, BUF + 0x1000);
+}
+
+static QTestState *t40_start(const char *args)
+{
+    QTestState *qts = qtest_initf(T40_ARGS " %s", args);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, ISP + 0x80, T41_SIZE);
+    qtest_writel(qts, ISP + T41_VIC + 0x4, T41_SIZE);
+    t40_ae(qts);
+    qtest_writel(qts, ISP + T40_CH0, 64 << 16 | 64);
+    qtest_writel(qts, ISP + T40_CH0 + 0x80, 64);
+    qtest_writel(qts, ISP + T40_CH0 + 0x98, 64);
+    t40_push(qts);
+    qtest_writel(qts, ISP + 0x16008, 1);
+    /* as tx-isp enables them */
+    qtest_writel(qts, ISP + T41_VIC + 0x1e8, 0);
+    qtest_writel(qts, ISP + T41_A, ~0u);
+    qtest_writel(qts, ISP + T41_B, T40_MODULES);
+    qtest_writel(qts, ISP + T41_VIC, 1);
+    return qts;
+}
+
+static void t40_check(const T41Step *st, unsigned n)
+{
+    static const T41Step want[] = {
+        { .vic = 1 },
+        { .a = T40_AE, .b = 1u << 29 },
+        { .a = CH0_DONE, .b = 1u << 25 | 1u << 27 },
+        { .vic = 1 << 4 },
+        { .a = T40_START },
+    };
+
+    g_assert_cmpuint(n, ==, ARRAY_SIZE(want));
+    for (unsigned i = 0; i < n; i++) {
+        g_assert_cmphex(st[i].a, ==, want[i].a);
+        g_assert_cmphex(st[i].b, ==, want[i].b);
+        g_assert_cmphex(st[i].vic, ==, want[i].vic);
+    }
+}
+
+static void test_t40_steps(void)
+{
+    QTestState *qts = t40_start("");
+    T41Step st[16], all;
+
+    /* the first frame's starts come with it */
+    g_assert_true(t41_serve(qts, &st[0]));
+    g_assert_cmphex(st[0].a, ==, T40_START);
+    g_assert_cmphex(st[0].vic, ==, 1 << 4);
+    t41_run(qts, T41_FRAME - 20 * US, st, ARRAY_SIZE(st));
+    t40_push(qts);
+    qtest_clock_step(qts, 20 * US);
+    for (int f = 0; f < 2; f++) {
+        t40_check(st, t41_run(qts, T41_FRAME - 20 * US, st, ARRAY_SIZE(st)));
+        t40_push(qts);
+        qtest_clock_step(qts, 20 * US);
+    }
+    /* its interrupts switched off, a frame's bits do not wait in the status */
+    qtest_writel(qts, ISP + T41_A, 0);
+    all = t41_all(st, t41_run(qts, T41_FRAME, st, ARRAY_SIZE(st)));
+    g_assert_cmphex(all.a, ==, 0);
+    g_assert_cmphex(all.b, ==, T40_MODULES);
+    g_assert_cmphex(all.vic, ==, 0x11);
+    qtest_writel(qts, ISP + T41_A, ~0u);
+    /* a reset of the core in a frame: the VIC's bits still come */
+    qtest_writel(qts, ISP + 0x24, 1);
+    g_assert_cmpuint(t41_run(qts, 20 * MS, st, ARRAY_SIZE(st)), ==, 2);
+    g_assert_cmphex(st[0].a | st[1].a | st[0].b | st[1].b, ==, 0);
+    g_assert_cmphex(st[0].vic, ==, 1);
+    g_assert_cmphex(st[1].vic, ==, 1 << 4);
+    /* and a stop of the VIC: nothing */
+    qtest_clock_step(qts, T41_FRAME - 20 * MS);
+    qtest_writel(qts, ISP + T41_VIC, 1 << 1);           /* reset */
+    g_assert_cmpuint(t41_run(qts, 20 * MS, st, ARRAY_SIZE(st)), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_t40_migrate(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/ingenic-isp-irq-t40-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *src = t40_start(""), *dst;
+    T41Step st[16];
+
+    t41_run(src, T41_FRAME - 20 * US, st, ARRAY_SIZE(st));
+    t40_push(src);
+    qtest_clock_step(src, 20 * US);
+    g_assert_false(t41_serve(src, st));
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+
+    dst = qtest_initf(T40_ARGS " -incoming %s", uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    /* qtest's clock starts at 0 again */
+    qtest_clock_step(dst, T41_FRAME);
+    t40_check(st, t41_run(dst, 25 * MS, st, ARRAY_SIZE(st)));
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
+/* Two sensors: pipeline 1's frames neither step nor touch pipeline 0's */
+static void test_t40_second(void)
+{
+    QTestState *qts = t40_start("-device image-sensor,model=gc4653,bus=i2c1,"
+                                "input=1,fps=20");
+    T41Step st[16];
+
+    t41_run(qts, 2 * MS, st, ARRAY_SIZE(st));
+    qtest_writel(qts, ISP + 0x90000 + 0x4, T41_SIZE);
+    qtest_writel(qts, ISP + 0x90000, 1);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x901e0) & 0x11, ==, 0x11);
+    /* its frame's module bits, and none of pipeline 0's with them */
+    t41_serve(qts, &st[0]);
+    g_assert_cmphex(st[0].b, ==, T40_MODULES);
+    g_assert_cmphex(st[0].a, ==, 0);
+    qtest_quit(qts);
+}
+
+/*
  * The handler of one frame still at work in the next's passes, when the
  * BQL is out: its acknowledgements of the modules' and DMAs' words take
  * effect at once, and none of them is made again after the frame's own bits
@@ -597,8 +750,8 @@ static void test_ack_in_pass(const void *data)
         qtest_writel(qts, ISP + T41_B, ~0u);
         qtest_writel(qts, ISP + T41_VIC, 1);
     }
-    /* unserved until the next frame's passes */
-    qtest_clock_step(qts, T41_FRAME - (t41 ? 4 * MS : 0));
+    /* unserved until the next frame's passes, and on a T40 its frame done */
+    qtest_clock_step(qts, T41_FRAME + (t41 ? -4 : 12) * MS);
     rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {'path': "
                     "'/machine/soc/isp', 'property': 'x-poke-passes'}}");
     g_assert_cmpint(qdict_get_int(rsp, "return"), >, 0);
@@ -684,6 +837,9 @@ int main(int argc, char **argv)
                         test_stopped);
     qtest_add_data_func("/ingenic-isp-irq/t31/stop", NULL, test_stopped);
     qtest_add_func("/ingenic-isp-irq/t31/steps-migrate", test_steps_migrate);
+    qtest_add_func("/ingenic-isp-irq/t40/steps", test_t40_steps);
+    qtest_add_func("/ingenic-isp-irq/t40/migrate", test_t40_migrate);
+    qtest_add_func("/ingenic-isp-irq/t40/second", test_t40_second);
     qtest_add_func("/ingenic-isp-irq/t41/steps", test_t41_steps);
     qtest_add_func("/ingenic-isp-irq/t41/unserved", test_t41_unserved);
     qtest_add_func("/ingenic-isp-irq/t41/stop", test_t41_stop);

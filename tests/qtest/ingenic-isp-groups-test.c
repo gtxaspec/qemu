@@ -113,6 +113,7 @@ static void test_core_a(const void *data)
     uint32_t ch_en = t40 ? 0x16008 : 0xf0008;
     QTestState *qts = start(p);
 
+    qtest_writel(qts, ISP + 0x40020, ~0u);
     qtest_writel(qts, ISP + p->vic_ctrl, 1);
     qtest_writel(qts, ISP + ch_en, 1);
     qtest_clock_step(qts, two_frames(p));
