@@ -1261,6 +1261,216 @@ static void test_engine_f_line_keeps_program(void)
 }
 
 /*
+ * A port's 8 WFCW words and its length: the lines a T41LQ writes with them.
+ * The whole of a line carries its number in turn + 1 in base 4 in channels
+ * 0-3, which keeps it in one F slice; the reads look for it where silicon
+ * has it.
+ */
+static NnProg *nn_wfcw_start(const uint16_t *prog)
+{
+    NnProg *g = nn_pairs_start(0, prog, 16, 4);
+
+    add_word(g, NN_RWR, 0x37, 0x1fc);
+    return g;
+}
+
+static void nn_wfcw_go(NnProg *g, unsigned len)
+{
+    add_word(g, NN_RWR, 0x5a, len);
+    add(g, NN_CMD, 0x60);
+    add_word(g, NN_RWR, 0x50, 0);
+    add_word(g, NN_RWR, 0x51, 0);
+}
+
+static void nn_wfcw_lines(NnProg *g, unsigned port, unsigned first, unsigned n)
+{
+    for (unsigned i = 2 * first; i < 2 * (first + n); i++) {
+        NnRec *r = add(g, NN_DWR, 0x20 + port);
+
+        for (unsigned ch = 0; ch < 4; ch++) {
+            r->data[ch] = r->data[32 + ch] = (i / 2 + 1) >> (2 * ch) & 3;
+        }
+    }
+}
+
+static void nn_wfcw_check(NnProg *g, const uint16_t *want, unsigned n)
+{
+    g_autofree uint8_t *out = NULL;
+
+    for (unsigned i = 0; i < n; i++) {
+        add_word(g, NN_RWR, 0x29, 0);
+        add_word(g, NN_RWR, 0x2b, 0);
+        add_word(g, NN_RWR, 0x30, 0);
+        add_word(g, NN_MAC, 0, want[i] * 4);
+        add(g, NN_CMD, 0x83);
+        add(g, NN_DRD, 0);
+    }
+    out = nn_read_on("ingenic-t41", g, n * 64);
+    for (unsigned i = 0; i < n; i++) {
+        unsigned id = 0;
+
+        for (unsigned ch = 0; ch < 4; ch++) {
+            id |= (ldl_le_p(&out[i * 64 + ch * 4]) & 3) << (2 * ch);
+        }
+        g_assert_cmpuint(id, ==, i + 1);
+    }
+    g_free(g);
+}
+
+/* 0x5a = 0 runs all 8 words of the port's own (issue 63), 7 all but the last */
+static void test_engine_f_wfcw_len0(void)
+{
+    static const uint16_t p0[] = {
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x880,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t p1[] = {
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x880,
+    };
+    static const uint16_t last[] = {
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x1003,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t all8[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 57, 89, 153, 217, 281, 409, 410, 412,
+    };
+    static const uint16_t all8_last[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 57, 89, 153, 217, 281, 284, 287, 288,
+    };
+    static const uint16_t seven[] = {
+        13, 17, 25, 41, 57, 89, 153, 217, 281, 282, 284, 286, 290,
+    };
+    static const uint16_t *const len0[] = { p0, last };
+    static const uint16_t *const want[] = { all8, all8_last };
+    NnProg *g;
+
+    for (unsigned i = 0; i < 2; i++) {
+        g = nn_wfcw_start(len0[i]);
+        nn_wfcw_go(g, 0);
+        nn_wfcw_lines(g, 0, 0, 17);
+        nn_wfcw_check(g, want[i], 17);
+    }
+    g = nn_wfcw_start(p1);
+    nn_wfcw_go(g, 0x01);
+    nn_wfcw_lines(g, 1, 0, 17);
+    nn_wfcw_check(g, all8, 17);
+
+    /* 5 lines with no mark first: one of them is covered later on */
+    g = nn_wfcw_start(p0);
+    nn_wfcw_go(g, 0x07);
+    for (unsigned i = 0; i < 10; i++) {
+        add(g, NN_DWR, 0x20);
+    }
+    nn_wfcw_lines(g, 0, 0, 13);
+    nn_wfcw_check(g, seven, 13);
+}
+
+/* a loop's end of 0 is 8 too, and an inner loop drops the outer one */
+static void test_engine_f_wfcw_loops(void)
+{
+    static const uint16_t end0[] = {
+        0x801, 0x7802, 0x1002, 0x1804, 0x808, 0x810, 0x820, 0x840,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t nested[] = {
+        0x801, 0x7f01, 0x1002, 0x7e02, 0x808, 0x810, 0x820, 0x840,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t end0_lines[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 73, 137, 139, 141, 145, 149, 153, 161,
+        177, 209, 273, 275, 277, 281, 285, 289, 297, 313, 345, 409, 410,
+    };
+    static const uint16_t nested_lines[] = {
+        0, 1, 3, 5, 13, 29, 37, 53, 61, 77, 109, 173, 174, 176, 178, 186,
+    };
+    NnProg *g = nn_wfcw_start(end0);
+
+    nn_wfcw_go(g, 0);
+    nn_wfcw_lines(g, 0, 0, 30);
+    nn_wfcw_check(g, end0_lines, 30);
+
+    g = nn_wfcw_start(nested);
+    nn_wfcw_go(g, 0);
+    nn_wfcw_lines(g, 0, 0, 16);
+    nn_wfcw_check(g, nested_lines, 16);
+}
+
+/*
+ * What holds both ports on one step: a word written with no NNCMD 0x60 after
+ * it, or a program of jumps on either port. NNCMD 0 makes jumps of 0 into
+ * counts of 1, which don't.
+ */
+static void test_engine_f_wfcw_stuck(void)
+{
+    static const uint16_t steps[] = {
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x880,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t jumps1[] = {
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x880,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    };
+    static const uint16_t rewritten[] = { 0, 1, 3, 5, 9, 13, 17, 21 };
+    static const uint16_t ones[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    static const uint16_t counts1[] = { 0, 1, 3, 7, 15, 31, 63, 127, 255, 256 };
+    NnProg *g = nn_wfcw_start(steps);
+
+    nn_wfcw_go(g, 0);
+    nn_wfcw_lines(g, 0, 0, 4);
+    add_word(g, NN_RWR, 0x58, 0);
+    add_word(g, NN_RWR, 0x59, 0x801);
+    nn_wfcw_lines(g, 0, 4, 4);
+    nn_wfcw_check(g, rewritten, 8);
+
+    g = nn_wfcw_start(jumps1);
+    nn_wfcw_go(g, 0);
+    nn_wfcw_lines(g, 0, 0, 10);
+    nn_wfcw_check(g, ones, 10);
+
+    g = nn_wfcw_start(jumps1);
+    add(g, NN_CMD, 0);
+    add_word(g, NN_RWR, 0x28, 2);
+    add_word(g, NN_RWR, 0x3b, 0x33);
+    add_word(g, NN_RWR, 0x55, 2);
+    add_word(g, NN_RWR, 0x3e, 1);
+    add_word(g, NN_RWR, 0x39, 4);
+    add_word(g, NN_RWR, 0x37, 0x1fc);
+    nn_wfcw_go(g, 0);
+    nn_wfcw_lines(g, 0, 0, 10);
+    nn_wfcw_check(g, counts1, 10);
+}
+
+/* bit 10 of a word inverts the top bit of the values written with it */
+static void test_engine_f_wfcw_invert(void)
+{
+    static const uint16_t prog[] = {
+        0xc01, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint8_t want[3] = { 0x91, 0x11, 0x91 };
+    g_autofree NnProg *g = nn_wfcw_start(prog);
+    g_autofree uint8_t *out = NULL;
+
+    nn_wfcw_go(g, 2);
+    for (unsigned i = 0; i < 6; i++) {
+        memset(add(g, NN_DWR, 0x20)->data, 0x11, 64);
+    }
+    add_word(g, NN_RWR, 0x29, 0);
+    add_word(g, NN_RWR, 0x2b, 0);
+    for (unsigned i = 0; i < 3; i++) {
+        add_word(g, NN_RWR, 0x30, 0);
+        add_word(g, NN_MAC, 0, i * 4);
+        add(g, NN_CMD, 0x83);
+        add(g, NN_DRD, 0);
+    }
+    out = nn_read_on("ingenic-t41", g, 3 * 64);
+    for (unsigned i = 0; i < 3; i++) {
+        g_assert_cmphex(ldl_le_p(&out[i * 64]), ==, want[i]);
+    }
+}
+
+/*
  * 0x48 and 0x49 order QSUM's output: nibble k names the pixel that place k
  * of the 8 takes. Venus 0.1.2.5 sets 0x5410 and 0x7632 for a layer with
  * 8-bit outputs and no table (the 3x3 convolution before a residual add of
@@ -1406,6 +1616,13 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic/nna/engine/f-pairs", test_engine_f_pairs);
     qtest_add_func("ingenic/nna/engine/f-line-keeps-program",
                    test_engine_f_line_keeps_program);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-len0", test_engine_f_wfcw_len0);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-loops",
+                   test_engine_f_wfcw_loops);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-stuck",
+                   test_engine_f_wfcw_stuck);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-invert",
+                   test_engine_f_wfcw_invert);
     qtest_add_func("ingenic/nna/engine/out-order", test_engine_out_order);
     return g_test_run();
 }

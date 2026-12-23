@@ -24,7 +24,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicNnaState, INGENIC_NNA)
 #define INGENIC_NNA_BTRAM       (16 * KiB)
 #define INGENIC_NNA_FRAM        (128 * KiB) /* 1024 lines of 128 bytes */
 #define INGENIC_NNA_OUT         1024
-#define INGENIC_NNA_SLOTS       1024        /* a WFCW program, unrolled */
 
 struct IngenicNnaState {
     SysBusDevice parent_obj;
@@ -50,8 +49,18 @@ struct IngenicNnaState {
     uint32_t wr_base;
     uint32_t port_line[2];      /* F write line, per port */
     uint32_t port_half[2];      /* 64-byte halves written into the slot */
-    uint32_t port_slot[2];      /* slot of the WFCW program */
-    uint32_t port_phase[2];     /* 0x5b bit 0: first or second slot of a pair */
+    uint32_t port_phase[2];     /* 1: the slot is the line after it (0x5b) */
+    bool port_first[2];         /* at the first slot of a pair */
+    bool port_odd[2];           /* an odd number of NNDWRs so far */
+    bool port_invert[2];        /* top bits inverted, for two NNDWRs */
+    uint32_t port_pc[2];        /* the port's WFCW word */
+    uint32_t port_count[2];     /* steps that word has made */
+    uint32_t loop_start[2];     /* the port's LC loop: its first word, */
+    uint32_t loop_end[2];       /* the word after its last */
+    uint32_t loop_left[2];      /* and the passes to come */
+    bool wfcw_pairs;            /* 0x5b bit 0 at the last NNCMD 0x60 */
+    bool wfcw_stuck;            /* both ports stay on their words */
+    bool stuck_logged;
     uint32_t fline;             /* T40: the F write line */
     int64_t sums[8 * 32];       /* [pixel][output channel] */
     int64_t ocb[8 * 32];        /* the sums CPOC copied */
@@ -62,12 +71,6 @@ struct IngenicNnaState {
     uint8_t wram[INGENIC_NNA_WRAM];
     uint8_t btram[INGENIC_NNA_BTRAM];
     uint8_t fram[INGENIC_NNA_FRAM];
-
-    /* the WFCW programs unrolled into slots (not migrated: rebuilt) */
-    bool slots_dirty;
-    uint32_t nslots[2];
-    int16_t slot_inc[2][INGENIC_NNA_SLOTS];
-    bool slot_jump[2][INGENIC_NNA_SLOTS];
 };
 
 /* MXU3's NN instructions land here (wired to MIPSCPU's nna_op) */
