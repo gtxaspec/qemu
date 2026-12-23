@@ -244,20 +244,21 @@ static void test_empty_stream(void)
  * A junk slice that no decoder accepts completes as a mid-grey picture;
  * the post-processor's unit 1 is programmed as libimp does for a table-less
  * downscale and its output buffers are checked for what it writes and, from
- * the sentinels, for what it leaves alone.
+ * the sentinels, for what it leaves alone. inv is the ratios, out / in in
+ * 16 bits rounded up, across then down.
  */
 #define PP1             (DEC + 4 * 0x156)
 #define PP_LUMA_BUF     (RAM + 0x10000)
 #define PP_CHROMA_BUF   (RAM + 0x20000)
 #define PP_SENTINEL     0xee
 
-static void pp_job(QTestState *qts, uint32_t crop, uint32_t src,
-                   uint32_t out, uint32_t pitch, bool nv21)
+static void pp_job(QTestState *qts, uint32_t pic, uint32_t crop, uint32_t src,
+                   uint32_t out, uint32_t pitch, uint32_t inv, bool nv21)
 {
     const uint8_t strm[] = { 0, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 0, 0, 0 };
     const uint32_t buf[] = {
         OP_WREG(1, 0x100c), 0x7800000f,
-        OP_WREG(1, 0x1010), (8 << 19) | (8 << 6),
+        OP_WREG(1, 0x1010), pic,
         OP_WREG(1, 0x1018), sizeof(strm),
         OP_WREG(1, 0x12a4), RAM + 0x2000,
         OP_WREG(1, 0x1104), RAM + 0x30000,
@@ -273,6 +274,7 @@ static void pp_job(QTestState *qts, uint32_t crop, uint32_t src,
     qtest_memset(qts, PP_CHROMA_BUF, PP_SENTINEL, 0x4000);
     qtest_writel(qts, PP1 + 0, 1 | (nv21 ? 2 : 0));
     qtest_writel(qts, PP1 + 4 * 2, (2 << 25) | (2 << 23));
+    qtest_writel(qts, PP1 + 4 * 4, inv);
     qtest_writel(qts, PP1 + 4 * 6, PP_LUMA_BUF);
     qtest_writel(qts, PP1 + 4 * 8, PP_CHROMA_BUF);
     qtest_writel(qts, PP1 + 4 * 9, pitch);
@@ -307,7 +309,8 @@ static void test_pp_downscale(void)
     QTestState *qts = qtest_init("-machine ingenic-a1");
 
     /* 64x64 to 24x16 whole picture, a non-integer ratio in x */
-    pp_job(qts, 0, (32 << 16) | 32, (24 << 16) | 16, (64 << 16) | 64, false);
+    pp_job(qts, (8 << 19) | (8 << 6), 0, (32 << 16) | 32, (24 << 16) | 16,
+           (64 << 16) | 64, 0x60004000, false);
     pp_check(qts, PP_LUMA_BUF, 24, 16, 64, 0x80);
     pp_check(qts, PP_CHROMA_BUF, 24, 8, 64, 0x80);
     qtest_quit(qts);
@@ -318,10 +321,63 @@ static void test_pp_crop(void)
     QTestState *qts = qtest_init("-machine ingenic-a1");
 
     /* the 32x32 window at 16,16 to 16x16, NV21 order */
-    pp_job(qts, (8 << 16) | 8, (16 << 16) | 16, (16 << 16) | 16,
-           (32 << 16) | 32, true);
+    pp_job(qts, (8 << 19) | (8 << 6), (8 << 16) | 8, (16 << 16) | 16,
+           (16 << 16) | 16, (32 << 16) | 32, 0x80008000, true);
     pp_check(qts, PP_LUMA_BUF, 16, 16, 32, 0x80);
     pp_check(qts, PP_CHROMA_BUF, 16, 8, 32, 0x80);
+    qtest_quit(qts);
+}
+
+/*
+ * An A1N's output for a 640x360 picture of 128, 20:1: the products' cut
+ * bits show, and so do the columns of 64 samples the unit works in. The
+ * digits are the bytes less 120.
+ */
+static void test_pp_box(void)
+{
+    static const char *const silicon[] = {
+        "88868868878878888886886887888888",
+        "88868868878878888886886887887888",
+        "88868868878878888886886887887888",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777778777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777778777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777777777",
+        "77767767777777777776776777778777",
+        "88868868878878888886886887887888",
+        "88868868878878888886886887887888",
+        "88778866778866888877886677886688",
+        "88778866778866888877886677886688",
+        "88778866778866888877886677886688",
+        "77777766777766777777776677776677",
+        "77777766777766777777776677776677",
+        "77777766777766777777776677776677",
+        "77777766777766777777776677776677",
+        "77777766777766777777776677776677",
+        "77777766777766777777776677776677",
+    };
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    uint8_t row[32];
+
+    G_STATIC_ASSERT(ARRAY_SIZE(silicon) == 18 + 9);
+    pp_job(qts, (80 << 19) | (45 << 6), 0, (320 << 16) | 180,
+           (32 << 16) | 18, (32 << 16) | 32, 0x0ccd0ccd, false);
+    for (unsigned y = 0; y < ARRAY_SIZE(silicon); y++) {
+        qtest_memread(qts, y < 18 ? PP_LUMA_BUF + y * 32 :
+                      PP_CHROMA_BUF + (y - 18) * 32, row, sizeof(row));
+        for (unsigned x = 0; x < sizeof(row); x++) {
+            row[x] -= 120 - '0';
+        }
+        g_assert_cmpmem(row, sizeof(row), silicon[y], sizeof(row));
+    }
     qtest_quit(qts);
 }
 
@@ -681,6 +737,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/empty-stream", test_empty_stream);
     qtest_add_func("ingenic-a1-vc8000d/pp-downscale", test_pp_downscale);
     qtest_add_func("ingenic-a1-vc8000d/pp-crop", test_pp_crop);
+    qtest_add_func("ingenic-a1-vc8000d/pp-box", test_pp_box);
     qtest_add_func("ingenic-a1-vc8000d/job-time", test_job_time);
     qtest_add_func("ingenic-a1-vc8000d/halt", test_halt);
     qtest_add_func("ingenic-a1-vc8000d/cache-stall", test_cache_stall);

@@ -1021,10 +1021,10 @@ percent of bytes equal to the hardware's from 1.09x to 3x. Both are fitted
 to the bench's output, not read from documentation. A downscale whose
 unit has no tap count or table (libimp's second channel, unit 0, as
 sample-pip's 640x360 window of a 1080p stream programs it: ratio words in
-the step register, nothing at 0x1b5-0x1bc) is modelled as the mean of the
-source samples each output sample spans: assumed, not measured; it agrees
-with FFmpeg's area scaler to one level in a 3:1 case. The units' tiled, planar and RGB
-outputs are logged as unimplemented. HEVC pictures are written at the job
+the step register, nothing at 0x1b5-0x1bc) is a box filter in fixed point,
+taken in columns of 64 source samples as the hardware does: every byte
+equals an A1N's, at ratios from 1.001:1 to 80:1. The units' tiled, planar
+and RGB outputs are logged as unimplemented. HEVC pictures are written at the job
 that decodes them (the SPS libavcodec sees asks for no reordering).
 
 The bitstream decoding is libavcodec's, linked only when QEMU is

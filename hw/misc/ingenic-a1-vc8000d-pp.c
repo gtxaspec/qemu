@@ -71,6 +71,58 @@ static uint8_t clamp8(int64_t v)
 }
 
 /*
+ * A downscale without a table is a box filter: every source sample carries
+ * the weight inv (out / in in 16 bits, rounded up by libimp), an output
+ * takes samples until it has 65536, and the sample that goes past is split
+ * between two outputs. A span is n samples from i: w0 for the first, w1 for
+ * the last, inv for those between.
+ */
+typedef struct PpSpan {
+    unsigned i, n;
+    uint32_t w0, w1;
+} PpSpan;
+
+static PpSpan *pp_box(unsigned inv, unsigned n_in, unsigned n_out)
+{
+    PpSpan *s = g_new0(PpSpan, n_out);
+    unsigned x;
+
+    for (x = 0; inv && x < n_out; x++) {
+        uint64_t lo = (uint64_t)x << 16, hi = lo + 65536;
+        uint64_t i = lo / inv, j = (hi - 1) / inv;
+
+        if (i >= n_in) {
+            break;
+        }
+        s[x].i = i;
+        s[x].w0 = (i + 1) * inv - lo;
+        s[x].w1 = hi - j * inv;
+        if (j >= n_in) {
+            j = n_in - 1;
+            s[x].w1 = inv;
+        }
+        s[x].n = j - i + 1;
+    }
+    return s;
+}
+
+static inline uint32_t pp_span_sum(const PpSpan *s, uint32_t inv,
+                                   const uint8_t *in, size_t step)
+{
+    const uint8_t *p = in + s->i * step;
+    uint32_t mid = 0;
+    unsigned k;
+
+    if (s->n < 2) {
+        return s->n ? s->w0 * p[0] : 0;
+    }
+    for (k = 1; k < s->n - 1; k++) {
+        mid += p[k * step];
+    }
+    return s->w0 * p[0] + inv * mid + s->w1 * p[k * step];
+}
+
+/*
  * Resample n_in samples to n_out, reading in(i) and writing out(x).
  * Upscale: source position x * inv (16.16, inv the register's (in-1) /
  * (out-1)), phase in 32nds; horizontally Catmull-Rom, vertically a
@@ -83,6 +135,8 @@ static uint8_t clamp8(int64_t v)
  * whole part), the fraction of the
  * position in 32nds picks the phase and the table holds 17 of them, used
  * as stored for the upper half of the fraction and reversed for the lower.
+ * Without a table see pp_plane_box; next to an upscaled axis the box is
+ * taken here in one part, which is not measured.
  */
 static void pp_line(const PpAxis *a, unsigned n_in, unsigned n_out,
                     const uint8_t *in, size_t in_step, uint8_t *out,
@@ -120,20 +174,13 @@ static void pp_line(const PpAxis *a, unsigned n_in, unsigned n_out,
             out[x * out_step] = clamp8(v + 0.5);
         }
     } else if (!a->taps) {
-        /* a downscale without a table: the mean of the source it spans */
-        double step = (double)n_in / n_out;
+        PpSpan *box = pp_box(a->inv, n_in, n_out);
 
         for (x = 0; x < n_out; x++) {
-            double lo = x * step, hi = lo + step, acc = 0;
-            unsigned i = lo;
-
-            for (; i < n_in && i < hi; i++) {
-                double w = MIN(hi, i + 1.0) - MAX(lo, (double)i);
-
-                acc += w * in[i * in_step];
-            }
-            out[x * out_step] = clamp8(acc / step + 0.5);
+            out[x * out_step] = (pp_span_sum(&box[x], a->inv, in, in_step) +
+                                 32768) >> 16;
         }
+        g_free(box);
     } else {
         unsigned n = a->taps - 1;
         uint64_t step = a->k ? ((uint64_t)a->k << 16) + a->inv :
@@ -282,12 +329,154 @@ static void pp_plane_taps(const PpAxis *h, const PpAxis *v, const PpPlane *p,
     g_free(acc);
 }
 
+/*
+ * The unit works through the picture in columns of 64 luma samples. An
+ * output whose box crosses into the next column is made of separate parts,
+ * one from each column, and the parts are added at the end.
+ */
+#define PP_COLUMN       64
+
+typedef struct PpPart {
+    unsigned x;                 /* the output it belongs to */
+    PpSpan s;
+} PpPart;
+
+/* Leave in the spans what each output takes from its last column */
+static PpPart *pp_split(PpSpan *s, unsigned n_out, uint32_t inv,
+                        unsigned column, unsigned origin, unsigned *n_parts)
+{
+    GArray *parts = g_array_new(false, false, sizeof(PpPart));
+    unsigned x;
+
+    for (x = 0; x < n_out; x++) {
+        while (s[x].n) {
+            unsigned next = column - (s[x].i + origin) % column;
+            PpPart p = { .x = x, .s = s[x] };
+
+            if (next >= s[x].n) {
+                break;
+            }
+            p.s.n = next;
+            p.s.w1 = inv;
+            g_array_append_val(parts, p);
+            s[x].i += next;
+            s[x].n -= next;
+            s[x].w0 = s[x].n > 1 ? inv : s[x].w1;
+        }
+    }
+    *n_parts = parts->len;
+    return (PpPart *)g_array_free(parts, false);
+}
+
+static bool pp_boxed(const PpAxis *a)
+{
+    return a->mode == SCALE_DOWN && !a->taps;
+}
+
+/*
+ * A plane with a table-less downscale in one axis or both and nothing else.
+ * The arithmetic is an A1N's, every byte of 160 million at 40 sizes up to
+ * 80:1, H.264 and HEVC: rows first. An output's last (mostly only) part
+ * leaves the row pass rounded to 8 bits, and the column pass sums its
+ * products cut to 3 fraction bits and rounds. An earlier part leaves the
+ * row pass cut to 8 fraction bits, and the column pass sums its products
+ * cut to 6, over all earlier parts, and rounds that sum by itself. Without
+ * a column pass the earlier parts' sum is cut to 8 bits. The first column
+ * begins at the picture's left edge; no crop was measured (libimp gives
+ * the unit without a table none).
+ */
+static void pp_plane_box(const PpAxis *h, const PpAxis *v, const PpPlane *p,
+                         unsigned ow, unsigned oh, uint8_t *dst,
+                         size_t dst_stride, size_t dst_step,
+                         unsigned column, unsigned origin)
+{
+    PpSpan *hs = NULL, *vs = NULL;
+    PpPart *parts = NULL;
+    uint8_t *row = g_malloc(ow);
+    uint32_t *acc = g_new(uint32_t, ow), *early_acc;
+    uint16_t *early;
+    unsigned n_parts = 0, have = UINT_MAX, x, y, k, e;
+
+    if (pp_boxed(h)) {
+        hs = pp_box(h->inv, p->w, ow);
+        parts = pp_split(hs, ow, h->inv, column, origin, &n_parts);
+    }
+    if (pp_boxed(v)) {
+        vs = pp_box(v->inv, p->h, oh);
+    }
+    early = g_new(uint16_t, n_parts);
+    early_acc = g_new(uint32_t, n_parts);
+
+    for (y = 0; y < oh; y++) {
+        const PpSpan one = { .i = MIN(y, p->h - 1), .n = 1 };
+        const PpSpan *s = vs ? &vs[y] : &one;
+        uint8_t *out = dst + y * dst_stride;
+
+        memset(acc, 0, ow * sizeof(*acc));
+        memset(early_acc, 0, n_parts * sizeof(*early_acc));
+        for (k = 0; k < s->n; k++) {
+            uint32_t w = k == 0 ? s->w0 : k == s->n - 1 ? s->w1 : v->inv;
+
+            /* two outputs can share a source row */
+            if (have != s->i + k) {
+                const uint8_t *in = p->d + (size_t)(s->i + k) * p->stride;
+
+                have = s->i + k;
+                for (x = 0; x < ow; x++) {
+                    row[x] = hs ? (pp_span_sum(&hs[x], h->inv, in, p->step) +
+                                   32768) >> 16 :
+                             in[MIN(x, p->w - 1) * p->step];
+                }
+                for (e = 0; e < n_parts; e++) {
+                    early[e] = pp_span_sum(&parts[e].s, h->inv, in,
+                                           p->step) >> 8;
+                }
+            }
+            if (!vs) {
+                break;
+            }
+            for (x = 0; x < ow; x++) {
+                acc[x] += (w * row[x]) >> 13;
+            }
+            for (e = 0; e < n_parts; e++) {
+                early_acc[e] += (w * early[e]) >> 18;
+            }
+        }
+
+        for (x = 0; x < ow; x++) {
+            out[x * dst_step] = vs ? (acc[x] + 4) >> 3 : row[x];
+        }
+        for (e = 0; e < n_parts; ) {
+            uint32_t sum = vs ? 32 : 0;
+
+            x = parts[e].x;
+            for (; e < n_parts && parts[e].x == x; e++) {
+                sum += vs ? early_acc[e] : early[e] >> 2;
+            }
+            out[x * dst_step] = MIN(out[x * dst_step] + (sum >> 6), 255);
+        }
+    }
+    g_free(hs);
+    g_free(vs);
+    g_free(parts);
+    g_free(row);
+    g_free(acc);
+    g_free(early);
+    g_free(early_acc);
+}
+
+/* column and origin: the unit's columns in the plane's samples */
 static void pp_plane(const PpAxis *h, const PpAxis *v, const PpPlane *p,
                      unsigned ow, unsigned oh, uint8_t *dst,
-                     size_t dst_stride, size_t dst_step)
+                     size_t dst_stride, size_t dst_step,
+                     unsigned column, unsigned origin)
 {
     if (pp_tapped(h) && pp_tapped(v)) {
         pp_plane_taps(h, v, p, ow, oh, dst, dst_stride, dst_step);
+    } else if ((pp_boxed(h) && (pp_boxed(v) || v->mode == SCALE_NONE)) ||
+               (pp_boxed(v) && h->mode == SCALE_NONE)) {
+        pp_plane_box(h, v, p, ow, oh, dst, dst_stride, dst_step, column,
+                     origin);
     } else {
         pp_plane_generic(h, v, p, ow, oh, dst, dst_stride, dst_step);
     }
@@ -444,12 +633,13 @@ void vc8000d_pp_compute(Vc8000dPp *pp, const uint8_t *nv12)
                             p->cx, p->sw / 2, p->sh / 2, w, 2 };
         p->y = g_malloc0((size_t)p->oh * MAX(p->lpitch, p->ow));
         p->uv = g_malloc0((size_t)(p->oh / 2) * MAX(p->cpitch, p->ow));
-        pp_plane(&p->ah, &p->av, &luma, p->ow, p->oh, p->y, p->lpitch, 1);
+        pp_plane(&p->ah, &p->av, &luma, p->ow, p->oh, p->y, p->lpitch, 1,
+                 PP_COLUMN, p->cx);
         pp_plane(&p->ah, &p->av, &chroma, p->ow / 2, p->oh / 2,
-                 p->uv + p->cr_first, p->cpitch, 2);
+                 p->uv + p->cr_first, p->cpitch, 2, PP_COLUMN / 2, p->cx / 2);
         chroma.d++;
         pp_plane(&p->ah, &p->av, &chroma, p->ow / 2, p->oh / 2,
-                 p->uv + !p->cr_first, p->cpitch, 2);
+                 p->uv + !p->cr_first, p->cpitch, 2, PP_COLUMN / 2, p->cx / 2);
     }
 }
 
