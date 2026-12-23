@@ -26,6 +26,7 @@
 #include "net/checksum.h"
 #include "system/dma.h"
 #include "system/physmem.h"
+#include "system/runstate.h"
 #include "qemu/main-loop.h"
 
 #define MAC_CONFIG          0x0000
@@ -701,7 +702,9 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
 static bool ingenic_gmac_can_receive(NetClientState *nc)
 {
     IngenicGmacState *s = qemu_get_nic_opaque(nc);
-    return (s->dma_regs[DMA_IDX(DMA_CONTROL)] & DMA_CONTROL_SR) != 0;
+
+    return (s->dma_regs[DMA_IDX(DMA_CONTROL)] & DMA_CONTROL_SR) &&
+           !timer_pending(s->rx_wire);
 }
 
 static void ingenic_gmac_set_link_status(NetClientState *nc)
@@ -996,6 +999,77 @@ static bool gmac_rx_frame(IngenicGmacState *s, const uint8_t *buf,
     return true;
 }
 
+/*
+ * Frames follow each other by their time on the wire, 123 us for a full one
+ * at 100 Mbit/s: a T41LQ receives 94 Mbit/s of TCP at most. A backend hands
+ * over a whole TCP window at once. Stored at once too, the window gets one RI
+ * for all its frames where the wire gives one after another, and a driver
+ * that loses an RI to a racing TI (Linux's stmmac does) has no next one.
+ *
+ * The first frame on a quiet wire lands at once, its time behind it. Ingenic's
+ * 3.10 and 4.4 drivers unmask inside their poll and can lose a TI or RI there.
+ * Late by its 7 us, the ACK a sent frame gets at once from the user network
+ * is an interrupt of its own, and a guest that sends lost most of them, with
+ * no later frame to wake it: seconds of silence.
+ *
+ * The others wait in the net layer's queue: receive refuses one and starts
+ * the timer, whose flush hands it over again. Frames that follow at once,
+ * within what a backend needs to hand over its next, are accounted from the
+ * last one's due time, so a late timer costs no throughput. No SoC's MAC has
+ * GMII (DMA_HW_FEATURE), so the rate is 10 or 100 Mbit/s.
+ */
+#define GMAC_RX_FOLLOW_NS   (50 * 1000)
+
+static int64_t gmac_wire_ns(IngenicGmacState *s, size_t len)
+{
+    bool fast = s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_FES;
+
+    /* with the preamble, SFD and the gap between frames */
+    return (int64_t)(8 + len + ETH_FCS_LEN + 12) * 8 * (fast ? 10 : 100);
+}
+
+static void gmac_rx_wire_done(void *opaque)
+{
+    IngenicGmacState *s = opaque;
+
+    /* with receive stopped meanwhile, its start flushes the queue */
+    if (s->dma_regs[DMA_IDX(DMA_CONTROL)] & DMA_CONTROL_SR) {
+        s->rx_landed = true;
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        s->rx_landed = false;
+    }
+}
+
+/* whether the frame the net layer offers has arrived */
+static bool gmac_rx_wire(IngenicGmacState *s, size_t len)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t wire = gmac_wire_ns(s, len);
+
+    if (!runstate_is_running()) {
+        /* the net layer empties its queue as the machine stops */
+        timer_del(s->rx_wire);
+        s->rx_wire_end = now;
+        return true;
+    }
+    if (timer_pending(s->rx_wire)) {
+        return false;
+    }
+    if (!s->rx_landed) {
+        if (now - s->rx_landed_at > GMAC_RX_FOLLOW_NS) {
+            s->rx_wire_end = MAX(s->rx_wire_end, now - wire);
+        }
+        s->rx_wire_end += wire;
+        if (s->rx_wire_end > now) {
+            timer_mod(s->rx_wire, s->rx_wire_end);
+            return false;
+        }
+    }
+    s->rx_landed = false;
+    s->rx_landed_at = now;
+    return true;
+}
+
 static ssize_t ingenic_gmac_receive(NetClientState *nc,
                                     const uint8_t *buf, size_t len)
 {
@@ -1006,11 +1080,14 @@ static ssize_t ingenic_gmac_receive(NetClientState *nc,
     if (!gmac_phy_ready(s)) {
         return len;
     }
+    if (!gmac_rx_wire(s, plen)) {
+        return 0;
+    }
 
     /*
      * The wire carries the padding and the FCS the backend left out. A
      * frame the ring has no room for is dropped, flagged as RU, as the MAC
-     * does; returning 0 would stop delivery until a flush nothing
+     * does; returning 0 for it would stop delivery until a flush nothing
      * guarantees.
      */
     f = g_malloc(plen + ETH_FCS_LEN);
@@ -1128,6 +1205,9 @@ static void gmac_dma_reset(IngenicGmacState *s)
     s->tx_stopped = false;
     s->tx_len = 0;
     timer_del(s->rx_wd);
+    timer_del(s->rx_wire);
+    s->rx_wire_end = 0;
+    s->rx_landed_at = 0;
     gmac_update_irq(s);
 }
 
@@ -1313,6 +1393,7 @@ static void ingenic_gmac_realize(DeviceState *dev, Error **errp)
     s->nic = qemu_new_nic(&net_info, &s->conf, TYPE_INGENIC_GMAC,
                            dev->id, &dev->mem_reentrancy_guard, s);
     s->rx_wd = timer_new_ns(QEMU_CLOCK_VIRTUAL, gmac_rx_wd_expire, s);
+    s->rx_wire = timer_new_ns(QEMU_CLOCK_VIRTUAL, gmac_rx_wire_done, s);
 }
 
 static void ingenic_gmac_init(Object *obj)

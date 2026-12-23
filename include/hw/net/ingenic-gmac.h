@@ -39,6 +39,10 @@ struct IngenicGmacState {
     bool rx_suspended;          /* RU: the DMA waits for a poll demand */
     bool tx_stopped;            /* jabber timeout: ST must be cycled */
     QEMUTimer *rx_wd;           /* RIWT: RI for frames received with DIC */
+    QEMUTimer *rx_wire;         /* the end of a received frame on the wire */
+    int64_t rx_wire_end;        /* when it is due */
+    int64_t rx_landed_at;       /* when the last one was stored */
+    bool rx_landed;             /* the frame on the wire has arrived */
     bool ephy;                  /* the PHY is the SoC's, gated by its CPM */
     bool ephy_up;               /* the CPM's "ephy-up" line */
 

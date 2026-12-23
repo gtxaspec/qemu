@@ -54,6 +54,7 @@
 #define CFG_IPC         (1 << 10)
 #define CFG_DM          (1 << 11)
 #define CFG_LM          (1 << 12)
+#define CFG_FES         (1 << 14)
 #define CFG_JE          (1 << 20)
 #define CFG_JD          (1 << 22)
 #define CFG_WD          (1 << 23)
@@ -1121,9 +1122,9 @@ static bool wire_rx_at(QTestState *qts, int sk, struct sockaddr_in *to,
     frame_eth(&f, ME, SRC, 0x0806, 60);
     g_assert_cmpint(sendto(sk, f.d, 60, 0, (struct sockaddr *)to,
                            sizeof(*to)), ==, 60);
-    for (int i = 0; i < 20 && qtest_readl(qts, RXD + idx * STRIDE) >> 31;
+    for (int i = 0; i < 100 && qtest_readl(qts, RXD + idx * STRIDE) >> 31;
          i++) {
-        qtest_clock_step(qts, 1000000);
+        qtest_clock_step(qts, 100000);
         g_usleep(10000);
     }
     return !(qtest_readl(qts, RXD + idx * STRIDE) >> 31);
@@ -1167,6 +1168,135 @@ static void test_riwt(void)
     qtest_writel(qts, DMA + DMA_STATUS, ST_RI);
     g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) & ST_RI, ==, 0);
     g_assert_true(wire_rx_at(qts, sk, &to, 1));
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) & ST_RI, ==, ST_RI);
+    close(sk);
+    qtest_quit(qts);
+}
+
+/* n full frames from the wire, handed to QEMU together */
+static void wire_burst(int sk, struct sockaddr_in *to, unsigned n)
+{
+    Frame f;
+
+    for (unsigned i = 0; i < n; i++) {
+        frame_eth(&f, ME, SRC, 0x88b5, 1514);
+        f.d[14] = i;
+        g_assert_cmpint(sendto(sk, f.d, 1514, 0, (struct sockaddr *)to,
+                               sizeof(*to)), ==, 1514);
+    }
+}
+
+/* let the main loop take what the socket holds, the clock standing */
+static void wire_settle(QTestState *qts)
+{
+    for (int i = 0; i < 10; i++) {
+        qtest_readl(qts, RXD);
+        g_usleep(5000);
+    }
+}
+
+static unsigned rx_done(QTestState *qts, unsigned n)
+{
+    unsigned i = 0;
+
+    while (i < n && !(qtest_readl(qts, RXD + i * STRIDE) >> 31)) {
+        /* in the order they were sent */
+        g_assert_cmpint(qtest_readb(qts, RXB + i * 0x2800 + 14), ==, i);
+        i++;
+    }
+    return i;
+}
+
+/*
+ * A full frame takes 1538 byte times on the wire, 123.04 us at 100 Mbit/s,
+ * whatever the backend hands over at once; the first on a quiet wire has that
+ * time behind it and lands as it comes. The last case is the one a T41 on
+ * Linux 7.4 hangs on without it: RIWT raises RI for the first frames, the
+ * driver clears it while its poll ends, and RI must come again for the rest.
+ */
+static void test_rx_wire(void)
+{
+    struct sockaddr_in me;
+    int qp, sk = wire_open(&me, &qp);
+    QTestState *qts = qtest_initf("-machine ingenic-t31 -nic socket,"
+                                  "udp=127.0.0.1:%d,localaddr=127.0.0.1:%d",
+                                  ntohs(me.sin_port), qp);
+    Setup su = { .rx_n = 8, .rx_size = 2048, .cfg = CFG_FES };
+    struct sockaddr_in to = me;
+    uint32_t cfg;
+
+    to.sin_port = htons(qp);
+    gmac_prepare(qts, &su);
+    cfg = qtest_readl(qts, GMAC + MAC_CONFIG) & ~CFG_LM;
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg);
+    qtest_clock_step(qts, 1000000);
+
+    /* one frame after another; a poll demand does not hurry them */
+    wire_burst(sk, &to, 7);
+    wire_settle(qts);
+    g_assert_cmpint(rx_done(qts, 8), ==, 1);
+    qtest_clock_step(qts, 123000);
+    qtest_writel(qts, DMA + DMA_RX_POLL, 1);
+    g_assert_cmpint(rx_done(qts, 8), ==, 1);
+    qtest_clock_step(qts, 40);
+    wire_settle(qts);
+    g_assert_cmpint(rx_done(qts, 8), ==, 2);
+
+    for (unsigned i = 3; i <= 5; i++) {
+        qtest_clock_step(qts, 123040);
+        wire_settle(qts);
+        g_assert_cmpint(rx_done(qts, 8), ==, i);
+    }
+
+    /* a machine that stops takes the frame on the wire along */
+    qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    wire_settle(qts);
+    g_assert_cmpint(rx_done(qts, 8), ==, 6);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    wire_settle(qts);
+    qtest_clock_step(qts, 130000);
+    g_assert_cmpint(rx_done(qts, 8), ==, 7);
+
+    /* 10 Mbit/s; a frame handed over 60 us behind another waits its rest */
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg & ~CFG_FES);
+    qtest_clock_step(qts, 2000000);
+    wire_burst(sk, &to, 1);
+    wire_settle(qts);
+    g_assert_cmpint(rx_done(qts, 8), ==, 1);
+    qtest_clock_step(qts, 60000);
+    wire_burst(sk, &to, 1);
+    wire_settle(qts);
+    qtest_clock_step(qts, 1170000);
+    g_assert_cmphex(qtest_readl(qts, RXD + STRIDE) >> 31, ==, 1);
+    qtest_clock_step(qts, 400);
+    g_assert_cmphex(qtest_readl(qts, RXD + STRIDE) >> 31, ==, 0);
+
+    /* an RI lost by the driver is followed by the next frame's */
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg);
+    for (unsigned i = 0; i < 8; i++) {
+        qtest_writel(qts, RXD + i * STRIDE + 4,
+                     2048 | 1u << 31 | (i == 7 ? 1 << 15 : 0));
+    }
+    qtest_writel(qts, DMA + DMA_RIWT, 0xa0);
+    qtest_clock_step(qts, 1000000);
+    wire_burst(sk, &to, 4);
+    wire_settle(qts);
+    for (unsigned i = 0; i < 40 &&
+         !(qtest_readl(qts, DMA + DMA_STATUS) & ST_RI); i++) {
+        qtest_clock_step(qts, 10000);
+        wire_settle(qts);
+    }
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) & ST_RI, ==, ST_RI);
+    g_assert_cmpint(rx_done(qts, 8), <, 4);
+    qtest_writel(qts, DMA + DMA_STATUS, ST_RI | ST_NIS);
+    for (unsigned i = 0; i < 100; i++) {
+        qtest_clock_step(qts, 10000);
+        qtest_readl(qts, RXD);
+        g_usleep(1000);
+    }
+    g_assert_cmpint(rx_done(qts, 8), ==, 4);
     g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) & ST_RI, ==, ST_RI);
     close(sk);
     qtest_quit(qts);
@@ -1280,6 +1410,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-gmac/close-first", test_close_first);
     qtest_add_func("ingenic-gmac/wire", test_wire);
     qtest_add_func("ingenic-gmac/riwt", test_riwt);
+    qtest_add_func("ingenic-gmac/rx-wire", test_rx_wire);
     qtest_add_func("ingenic-gmac/nic-id", test_nic_id);
     qtest_add_func("ingenic-gmac/ephy", test_ephy);
     return g_test_run();
