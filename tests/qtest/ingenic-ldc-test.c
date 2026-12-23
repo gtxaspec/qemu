@@ -1331,6 +1331,27 @@ static void test_isp_ldc(const void *data)
     g_assert_cmpuint(out[5 * TW + 10], ==, 3 * 10 + 5 + 1);
     qtest_writel(qts, base + 0x84, 1);
 
+    /* The table covers the output: half its size takes the middle here */
+    for (int r = 0; r <= TH / 32; r++) {
+        for (int c = 0; c <= TW / 32; c++) {
+            qtest_writew(qts, LUT + r * 16 + c * 4,
+                         (TW / 4 + MIN(c * 16, TW / 2 - 1)) * 16);
+            qtest_writew(qts, LUT + r * 16 + c * 4 + 2,
+                         (TH / 4 + MIN(r * 16, TH / 2 - 1)) * 16);
+        }
+    }
+    qtest_writel(qts, base + 0x48, TH / 2 << 16 | TW / 2);
+    qtest_writel(qts, base + 0x40, 0);
+    qtest_writel(qts, base + 0x70, 16);
+    qtest_writel(qts, base + 0x24, 1);
+    g_assert_cmphex(qtest_readl(qts, base + 0x80), ==, 1);
+    qtest_memread(qts, DST, out, TLEN);
+    for (int y = 0; y < TH / 2; y++) {
+        g_assert_cmpmem(out + y * TW, TW / 2,
+                        in + (TH / 4 + y) * TW + TW / 4, TW / 2);
+    }
+    qtest_writel(qts, base + 0x84, 1);
+
     /* A 90 degree turn: row 0 of the output is column 0 bottom up */
     isp_ldc_job(qts, base, 1 << 16 | 2);
     qtest_memread(qts, DST, out, TW * TH);

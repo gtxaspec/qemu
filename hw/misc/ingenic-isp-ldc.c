@@ -17,13 +17,19 @@
  *   it, and the interrupt (IRQ_LDC, the line the T32's own LDC uses) is
  *   status & ~mask. The other words keep what is written.
  *
- * - The table: a node per block corner, the last column and row at w - 1
- *   and h - 1, each the x and y it takes the input from as two 16-bit Q4
+ * - The table: a node per block corner of the output (the drivers work its
+ *   row stride out from the output's width), the last column and row at
+ *   w - 1 and h - 1, each the x and y it takes the input from as two 16-bit Q4
  *   values. The model interpolates the four nodes around a pixel to
  *   1/1024 pixel and the input there as the 0x13040000 engine does; the
  *   chroma plane takes the luma position of its top-left pixel, halved.
  *   These precisions, the rotation's direction and the mirror and flip
  *   axes are the model's own choice.
+ *
+ * This is not the T32's engine at 0x13040000: no radial terms, no row shift
+ * tables and no burst lengths are programmed here, so what a T32LQ's line
+ * buffer does (see ingenic-ldc.c) is not carried over. Both parts' drivers
+ * program the same words in the same order and handle the interrupt alike.
  *
  * Not modelled: online jobs (the ISP's own frames; type 1 always is one),
  * the register lists tx-isp also programs the block through, and the
@@ -159,8 +165,10 @@ static void ldc_mesh_pos(const uint8_t *lut, uint32_t stride, uint32_t bs,
 
 static bool ldc_correct(IngenicIspLdc *l)
 {
-    uint32_t w = extract32(R(LDC_IN_SIZE), 0, 16);
-    uint32_t h = extract32(R(LDC_IN_SIZE), 16, 16);
+    uint32_t iw = extract32(R(LDC_IN_SIZE), 0, 16);
+    uint32_t ih = extract32(R(LDC_IN_SIZE), 16, 16);
+    uint32_t w = extract32(R(LDC_OUT_SIZE), 0, 16);
+    uint32_t h = extract32(R(LDC_OUT_SIZE), 16, 16);
     uint32_t bs = 8 << (R(LDC_BLOCK) & 3);
     uint32_t stride = R(LDC_LUT_STRIDE);
     uint32_t rows = DIV_ROUND_UP(h, bs) + 1, cols = DIV_ROUND_UP(w, bs) + 1;
@@ -176,8 +184,8 @@ static bool ldc_correct(IngenicIspLdc *l)
     lut = g_malloc((size_t)rows * stride);
     address_space_read(&address_space_memory, R(LDC_LUT),
                        MEMTXATTRS_UNSPECIFIED, lut, (size_t)rows * stride);
-    if (!ldc_load(l, &py, Y_IN, w, h, 1) ||
-        !ldc_load(l, &puv, UV_IN, w / 2, h / 2, 2)) {
+    if (!ldc_load(l, &py, Y_IN, iw, ih, 1) ||
+        !ldc_load(l, &puv, UV_IN, iw / 2, ih / 2, 2)) {
         goto out;
     }
     row = g_malloc(w);
