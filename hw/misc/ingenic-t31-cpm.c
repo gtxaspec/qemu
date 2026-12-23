@@ -285,8 +285,9 @@ static uint64_t ingenic_t31_cpm_src_hz(IngenicT31CpmState *s, uint32_t v)
 
 /*
  * A T32 or T33 divider clock (the PWM block's, the TNPU's): SCLK_A, MPLL or
- * VPLL by bits 31:30 over bits 7:0 plus one, none while its CLKGR1 bit
- * gates it
+ * VPLL by bits 31:30 over bits 7:0 (the TNPU's 3:0) plus one, none while its
+ * CLKGR1 bit gates it. On a T32LQ TNPUCDR 0x20000011, the vendor loader's,
+ * runs the LZMA engines as fast as 0x20000001.
  */
 static uint64_t ingenic_t31_cpm_div_hz(IngenicT31CpmState *s, hwaddr cdr,
                                        uint32_t gate)
@@ -296,7 +297,13 @@ static uint64_t ingenic_t31_cpm_div_hz(IngenicT31CpmState *s, hwaddr cdr,
     if ((s->regs[REG_INDEX(CPM_CLKGR1)] & gate) || (v & CGU_STOP)) {
         return 0;
     }
-    return ingenic_t31_cpm_src_hz(s, v) / (extract32(v, 0, 8) + 1);
+    return ingenic_t31_cpm_src_hz(s, v) /
+           (extract32(v, 0, cdr == CPM_TNPUCDR ? 4 : 8) + 1);
+}
+
+uint32_t ingenic_t31_cpm_tnpucdr(IngenicT31CpmState *s)
+{
+    return ingenic_t31_cpm_cdr(s, CPM_TNPUCDR);
 }
 
 /* The LCD pixel clock: SCLK_A, MPLL or VPLL over LPCDR's 7:0 plus one */

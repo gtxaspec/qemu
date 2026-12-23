@@ -151,4 +151,7 @@ Clock *ingenic_t31_cpm_cpu_clock(IngenicT31CpmState *s);
 /* The rate of the clock divider at @cdr (MPLL-sourced only), 0 if unset */
 uint64_t ingenic_t31_cpm_cgu_hz(IngenicT31CpmState *s, hwaddr cdr);
 
+/* TNPUCDR as the divider runs, less a write CE has not taken */
+uint32_t ingenic_t31_cpm_tnpucdr(IngenicT31CpmState *s);
+
 #endif /* HW_MISC_INGENIC_T31_CPM_H */

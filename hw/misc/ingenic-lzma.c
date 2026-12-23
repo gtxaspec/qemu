@@ -28,7 +28,17 @@
  *        that wraps to within some 20 bytes still finds the window's
  *        old bytes there, TIMEOUT counts down during a run, and
  *        a stream with 64 bytes after its end comes out whole but never
- *        ends (CTRL 0x8000a081). The T33's are taken to be the same.
+ *        ends (CTRL 0x8000a081). Both run on the TNPU's clock, and write
+ *        the right bytes only with its divider (CPM 0x98) at 2 and bit 4
+ *        of that register set, as the vendor loader has it (0x20000011):
+ *        so with the APLL's 900 MHz and with the MPLL's 1200. With bit 4
+ *        clear, or at 4 and 6 with it set, 8-byte words of each 128-byte
+ *        burst come out in their neighbours' places, at every rate from
+ *        56 to 600 MHz; at 3 with bit 4 set a run stalls. A kernel
+ *        driver that leaves bit 4 clear gets such output. The model logs
+ *        a guest error and writes the right bytes, since a guest started
+ *        without a loader has not set the clock up. The T33's engines
+ *        are taken to be the same.
  *   t40  CTRL bit 31 picks LZMA over BSCALER and flips when written 1
  *        (writing 0 leaves it), bit 2 reset and bit 1 RAM init clear
  *        themselves, bit 3 masks the interrupt, bit 0 starts. BS_BASE
@@ -71,6 +81,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -106,6 +117,7 @@ enum { LZMA_T32, LZMA_T40, LZMA_T41, LZMA_T23 };
 #define CTRL_LZMA_MODE      (1u << 31)
 #define T32_VERSION_VALUE   0x20231219
 #define T32_WINDOW          (32 * KiB)
+#define T32_TNPUCDR_BIT4    (1u << 4)
 #define T41_CTRL_DONE       0x4008
 #define T23_CTRL_DONE_BIT   (1u << 3)
 #define T23_CTRL_FAST       0x7881      /* a run on too fast a clock */
@@ -322,6 +334,21 @@ static bool lzma_fast(IngenicLzmaState *s)
                      INGENIC_T23_VPU_MAX_HZ;
 }
 
+/* Whether a T32's engine would write the right bytes on its clock */
+static bool lzma_t32_clock_ok(IngenicLzmaState *s)
+{
+    uint32_t cdr;
+
+    if (!s->cpm) {
+        s->cpm = object_resolve_path_type("", TYPE_INGENIC_T31_CPM, NULL);
+    }
+    if (!s->cpm) {
+        return true;
+    }
+    cdr = ingenic_t31_cpm_tnpucdr(INGENIC_T31_CPM(s->cpm));
+    return (cdr & T32_TNPUCDR_BIT4) && extract32(cdr, 0, 4) == 1;
+}
+
 static bool lzma_ivdc_on(IngenicLzmaState *s)
 {
     if (!s->ivdc) {
@@ -362,6 +389,11 @@ static void lzma_ctrl_write(IngenicLzmaState *s, uint32_t v)
         *ctrl = (*ctrl & ~(T32_CTRL_DONE | T32_CTRL_MASK)) |
                 (v & (T32_CTRL_KEEP | T32_CTRL_DONE | T32_CTRL_MASK));
         if (v & CTRL_START) {
+            if (!lzma_t32_clock_ok(s)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ingenic-lzma: started with "
+                              "the TNPU's clock not at half its PLL and "
+                              "TNPUCDR bit 4 set: a T32 writes wrong bytes\n");
+            }
             s->regs[T32_OUT_LEN >> 2] = lzma_run(s);
             *ctrl &= ~T32_CTRL_READY;
             if (!(v & T32_CTRL_MASK)) {

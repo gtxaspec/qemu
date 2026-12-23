@@ -103,15 +103,18 @@ static void test_irq_and_release(void)
     qtest_quit(qts);
 }
 
-/* TIME at SCLK_A (the APLL's 900 MHz, as U-Boot sets them) over TNPUCDR's 2 */
-static void test_time(void)
+/*
+ * TIME at SCLK_A (the APLL's 900 MHz, as U-Boot sets them) over TNPUCDR's 2,
+ * with bit 4 set too, which the vendor loader does and the divider ignores
+ */
+static void test_time(const void *data)
 {
     QTestState *qts = qtest_init("-machine ingenic-t32");
     uint32_t t;
 
     qtest_writel(qts, CPM + CPM_CPAPCR, 0x04b0510d);
     qtest_writel(qts, CPM + CPM_CPCCR, 0x9a7b5510);
-    qtest_writel(qts, CPM + CPM_TNPUCDR, 1u << 29 | 1);
+    qtest_writel(qts, CPM + CPM_TNPUCDR, GPOINTER_TO_UINT(data));
     qtest_writel(qts, CPM + CPM_CLKGR1,
                  qtest_readl(qts, CPM + CPM_CLKGR1) & ~(1u << 11));
     wr(qts, 0x10, 0);
@@ -333,7 +336,10 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-tnpu/regs", test_regs);
     qtest_add_func("ingenic-tnpu/irq-and-release", test_irq_and_release);
-    qtest_add_func("ingenic-tnpu/time", test_time);
+    qtest_add_data_func("ingenic-tnpu/time", GUINT_TO_POINTER(0x20000001),
+                        test_time);
+    qtest_add_data_func("ingenic-tnpu/time-loader",
+                        GUINT_TO_POINTER(0x20000011), test_time);
     qtest_add_func("ingenic-tnpu/pro", test_pro);
     qtest_add_func("ingenic-tnpu/pro-link", test_pro_link);
     qtest_add_func("ingenic-tnpu/window", test_window);

@@ -24,7 +24,7 @@ struct IngenicLzmaState {
     int kind;
     uint32_t regs[64];
     bool gated;             /* T23: its clock gates are shut */
-    Object *cpm, *ivdc;     /* T23: found as the engine is first used */
+    Object *cpm, *ivdc;     /* found as the engine is first used */
 };
 
 #endif
