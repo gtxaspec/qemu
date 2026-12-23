@@ -172,15 +172,20 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qemu/cutils.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/thread.h"
 #include "hw/core/cpu.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "exec/icount.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
 #include "hw/misc/ingenic-t20-isp.h"
 #include "hw/misc/ingenic-cgu.h"
 #include "hw/misc/ingenic-bus-hang.h"
@@ -1272,8 +1277,7 @@ static uint32_t t20_temper_pixel(const T20TemperTables *tb,
 
 /*
  * A frame of the size a sensor gives takes the core a frame time to
- * process, and Temper and the statistics here take as long on the main
- * loop, which holds the guest's CPU off every access while they run. Their
+ * process, and Temper and the statistics here take as long. Their
  * rows are independent, so a frame large enough is split into bands that
  * threads work at once, the caller taking the first; the integers come out
  * the same however many there are. The threads live as long as the device,
@@ -2057,9 +2061,127 @@ static bool t20_isp_keeps(IngenicT20IspState *s, ImageSensorState *sensor)
     return true;
 }
 
-static void t20_isp_frame(void *opaque)
+static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
+                                  unsigned size);
+
+/* In a test, writes as a guest's would land while a frame's work goes on */
+static void t20_isp_poke(IngenicT20IspState *s)
 {
-    IngenicT20IspState *s = opaque;
+    g_auto(GStrv) w = g_strsplit(s->poke, ",", -1);
+
+    bql_lock();
+    for (unsigned i = 0; w[i]; i++) {
+        uint64_t off, val;
+        const char *eq;
+
+        if (qemu_strtou64(w[i], &eq, 0, &off) || *eq != '=' ||
+            qemu_strtou64(eq + 1, NULL, 0, &val)) {
+            continue;
+        }
+        ingenic_t20_isp_write(s, off, val, 4);
+    }
+    bql_unlock();
+}
+
+typedef struct T20IspHeld {
+    hwaddr off;
+    uint32_t val;
+} T20IspHeld;
+
+/*
+ * A frame's work, the pictures and the statistics, without the BQL, which
+ * would keep the guest's CPU from every device while it runs: a T20X's
+ * waited two thirds of its time for it with a 1080p sensor. It reads the
+ * settings throughout, so one written meanwhile is held until its end, and
+ * so are the sensor's, which the drawing reads (image_sensor_hold()). An
+ * access to what the frame itself writes (t20_isp_setting() is false) or a
+ * reset waits for its end. What the guest does to its buffers in that time
+ * it can do on the part, too. The parts with this ISP have one CPU, so no
+ * other access finds the device busy with one that waits, which QEMU would
+ * refuse (mem_reentrancy_guard).
+ */
+static void t20_isp_frame_out(IngenicT20IspState *s, ImageSensorState *sensor,
+                              bool unlock)
+{
+    if (unlock) {
+        image_sensor_hold(sensor);
+        s->out = true;
+        bql_unlock();
+        if (s->pass_delay_ms) {
+            g_usleep(s->pass_delay_ms * 1000);
+        }
+        if (s->poke) {
+            t20_isp_poke(s);
+        }
+    }
+    t20_isp_input(s, sensor);
+    t20_isp_tap_raw(s, sensor);
+    for (unsigned n = 0; n < INGENIC_T20_ISP_WRITERS; n += 2) {
+        t20_isp_channel(s, sensor, n);
+    }
+    t20_isp_event(s, EV_FRAME_END);
+    t20_isp_event(s, output_end[0]);
+    t20_isp_event(s, output_end[1]);
+    t20_isp_stats(s, sensor);
+    if (unlock) {
+        bql_lock();
+        s->out = false;
+        for (unsigned i = 0; i < s->held->len; i++) {
+            T20IspHeld *h = &g_array_index(s->held, T20IspHeld, i);
+
+            R(h->off) = h->val;
+        }
+        g_array_set_size(s->held, 0);
+        image_sensor_release(sensor);
+        qemu_cond_broadcast(&s->idle);
+    }
+}
+
+/* The frame's own thread, whose DMA the guest may aim here, does not wait */
+static void t20_isp_wait(IngenicT20IspState *s)
+{
+    while (s->out && current_cpu) {
+        qemu_cond_wait_bql(&s->idle);
+    }
+}
+
+/* A word of the core that only the guest writes, and that only holds it */
+static bool t20_isp_setting(hwaddr off)
+{
+    switch (off) {
+    case CORE_INT_STA:
+    case CORE_INT_CLR:
+    case CORE_PORT_STA:
+    case CORE_WRITER ... CORE_WRITER_END - 4:
+    case MET_HIST ... MET_HIST + 0xc:
+    case MET_AWB_RG:
+    case MET_AWB_BG:
+    case MET_AWB_SUM:
+    case MET_AF_METRIC:
+    case MET_AF_READ:
+    case MET_AF_INTENSITY:
+    case MET_TOTAL:
+    case MET_COUNTED:
+        return false;
+    }
+    return off >= CORE && off < MET_AE_ZONES;
+}
+
+/* What a setting reads: as last written, held or not */
+static uint32_t t20_isp_setting_read(IngenicT20IspState *s, hwaddr off)
+{
+    for (unsigned i = s->held->len; i--;) {
+        T20IspHeld *h = &g_array_index(s->held, T20IspHeld, i);
+
+        if (h->off == off) {
+            return h->val;
+        }
+    }
+    return R(off);
+}
+
+static void t20_isp_frame(IngenicT20IspState *s, bool unlock)
+{
     ImageSensorState *sensor = image_sensor_find(0);
     int64_t half, began, now, next;
 
@@ -2089,15 +2211,7 @@ static void t20_isp_frame(void *opaque)
     } else {
         trace_ingenic_t20_isp_frame(s->frame, "out");
         qemu_irq_pulse(s->frame_out);
-        t20_isp_input(s, sensor);
-        t20_isp_tap_raw(s, sensor);
-        for (unsigned n = 0; n < INGENIC_T20_ISP_WRITERS; n += 2) {
-            t20_isp_channel(s, sensor, n);
-        }
-        t20_isp_event(s, EV_FRAME_END);
-        t20_isp_event(s, output_end[0]);
-        t20_isp_event(s, output_end[1]);
-        t20_isp_stats(s, sensor);
+        t20_isp_frame_out(s, sensor, unlock);
         t20_isp_event(s, EV_AE);
         t20_isp_event(s, EV_AWB);
         s->vic_status |= TOP_VIC_DONE;
@@ -2109,14 +2223,64 @@ static void t20_isp_frame(void *opaque)
      * ended, which would add the work to the sensor's period (20 ms to a
      * 33 ms one is 19 frames a second). One that takes longer than a half
      * leaves the main loop a half before the next, no more: waiting as long
-     * as it took cut an Arm host's T30X demo from 42 frames to 26.
+     * as it took cut an Arm host's T30X demo from 42 frames to 26. One that
+     * did it without the BQL has kept nothing from it: the next is due but
+     * for a blanking (an 8th of a half, chosen), in which the guest serves
+     * the frame's end before the next one's start.
      */
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     next = began + half;
     if (now >= next) {
-        next = now + half;
+        next = now + (unlock ? half / 8 : half);
     }
     timer_mod(s->frame_timer, next);
+}
+
+/*
+ * A bottom half of the main loop's own runs the frame, not the timer: a
+ * thread that stops the clock waits with the BQL for the timers' callbacks
+ * to return. A qtest, whose clock step must find its frames done, and a
+ * guest that counts its instructions have it in the callback.
+ */
+static void t20_isp_frame_due(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    if ((qtest_enabled() && !s->x_frame_bh) || icount_enabled()) {
+        t20_isp_frame(s, false);
+        return;
+    }
+    s->frame_due = true;
+    qemu_bh_schedule(s->bh);
+}
+
+static void t20_isp_frame_bh(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    if (!s->frame_due) {
+        return;
+    }
+    s->frame_due = false;
+    if (!runstate_is_running()) {
+        /* stopped since: when it goes on */
+        timer_mod(s->frame_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        return;
+    }
+    t20_isp_frame(s, true);
+}
+
+static int t20_isp_pre_save(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    while (s->out) {
+        qemu_cond_wait_bql(&s->idle);
+    }
+    if (s->frame_due) {
+        timer_mod(s->frame_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+    return 0;
 }
 
 static uint32_t t20_isp_reg_read(IngenicT20IspState *s, hwaddr off)
@@ -2194,10 +2358,13 @@ static uint64_t ingenic_t20_isp_read(void *opaque, hwaddr off, unsigned size)
     uint32_t v;
     char name[T20_ISP_NAME_LEN];
 
+    if (!t20_isp_setting(off)) {
+        t20_isp_wait(s);
+    }
     if (t20_isp_clock_over(s, off, false)) {
         return 0;
     }
-    v = t20_isp_reg_read(s, off);
+    v = s->out ? t20_isp_setting_read(s, off) : t20_isp_reg_read(s, off);
 
     if (trace_event_get_state_backends(TRACE_INGENIC_T20_ISP_READ)) {
         trace_ingenic_t20_isp_read(off, v, t20_isp_pc(),
@@ -2243,6 +2410,9 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
     uint32_t v = value, old;
     char name[T20_ISP_NAME_LEN];
 
+    if (!t20_isp_setting(off)) {
+        t20_isp_wait(s);
+    }
     if (t20_isp_clock_over(s, off, true)) {
         return;
     }
@@ -2258,6 +2428,7 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
             s->running = false;
             s->mid_frame = false;
             s->keep_acc = 0;
+            s->frame_due = false;
             timer_del(s->frame_timer);
         } else if (v & VIC_START && !s->running) {
             trace_ingenic_t20_isp_vic(image_sensor_find(0) ? "start"
@@ -2292,7 +2463,14 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
         t20_isp_update(s);
         return;
     }
-    R(off) = v & t20_isp_write_mask(off);
+    v &= t20_isp_write_mask(off);
+    if (s->out) {
+        T20IspHeld h = { off, v };
+
+        g_array_append_val(s->held, h);
+        return;
+    }
+    R(off) = v;
 }
 
 static const MemoryRegionOps ingenic_t20_isp_ops = {
@@ -2308,6 +2486,8 @@ static void ingenic_t20_isp_reset_hold(Object *obj, ResetType type)
     IngenicT20IspState *s = INGENIC_T20_ISP(obj);
     const IngenicT20IspClass *c = INGENIC_T20_ISP_GET_CLASS(s);
 
+    t20_isp_wait(s);
+    s->frame_due = false;
     timer_del(s->frame_timer);
     s->clk_logged = false;
     s->bus_hung = false;
@@ -2341,7 +2521,10 @@ static void ingenic_t20_isp_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), t20_isp_clock, "clock", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_start, "frame-start", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame-out", 1);
-    s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, t20_isp_frame, s);
+    s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, t20_isp_frame_due, s);
+    s->bh = aio_bh_new(iohandler_get_aio_context(), t20_isp_frame_bh, s);
+    qemu_cond_init(&s->idle);
+    s->held = g_array_new(false, false, sizeof(T20IspHeld));
 }
 
 static const VMStateDescription vmstate_ingenic_t20_isp_writer = {
@@ -2362,6 +2545,7 @@ static const VMStateDescription vmstate_ingenic_t20_isp = {
     .name = TYPE_INGENIC_T20_ISP,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = t20_isp_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicT20IspState,
                              INGENIC_T20_ISP_IOSIZE / 4),
@@ -2385,6 +2569,10 @@ static const Property ingenic_t20_isp_properties[] = {
     DEFINE_PROP_BOOL("bus-hung", IngenicT20IspState, bus_hung, false),
     DEFINE_PROP_BOOL("clock-hang", IngenicT20IspState, clk_hang, false),
     DEFINE_INGENIC_FRAME_TAP_PROPERTY(IngenicT20IspState, tap),
+    DEFINE_PROP_BOOL("x-frame-bh", IngenicT20IspState, x_frame_bh, false),
+    DEFINE_PROP_BOOL("x-due", IngenicT20IspState, frame_due, false),
+    DEFINE_PROP_UINT32("x-pass-delay-ms", IngenicT20IspState, pass_delay_ms, 0),
+    DEFINE_PROP_STRING("x-poke", IngenicT20IspState, poke),
 };
 
 /*
@@ -2494,6 +2682,9 @@ static void ingenic_t20_isp_finalize(Object *obj)
     g_free(s->temper_chg);
     g_free(s->temper_buf);
     t20_isp_pool_free(s);
+    qemu_bh_delete(s->bh);
+    qemu_cond_destroy(&s->idle);
+    g_array_free(s->held, true);
     ingenic_frame_tap_free(&s->tap);
 }
 

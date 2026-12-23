@@ -7,6 +7,7 @@
 #ifndef HW_MISC_INGENIC_T20_ISP_H
 #define HW_MISC_INGENIC_T20_ISP_H
 
+#include "qemu/thread.h"
 #include "hw/core/sysbus.h"
 #include "hw/misc/ingenic-frame-tap.h"
 #include "hw/sensor/image-sensor.h"
@@ -102,6 +103,16 @@ struct IngenicT20IspState {
     size_t temper_cap, temper_chg_cap;
     /* The threads a large frame's work is split over (t20_isp_bands) */
     struct T20IspPool *pool;
+    /* The frame's work without the BQL (t20_isp_frame_out) */
+    QEMUBH *bh;
+    QemuCond idle;
+    bool frame_due;                 /* the timer's, its bottom half to run */
+    bool out;                       /* the BQL is released for one */
+    GArray *held;                   /* the settings written meanwhile */
+    /* the qtests': x-frame-bh, x-pass-delay-ms, x-poke */
+    bool x_frame_bh;
+    uint32_t pass_delay_ms;
+    char *poke;
 };
 
 /*

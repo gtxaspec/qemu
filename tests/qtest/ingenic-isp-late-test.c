@@ -2,8 +2,14 @@
  * QTest testcase for a guest's CPU beside ISP frames that take the host
  * longer than the sensor sends them
  *
- * A T41's go on releasing the BQL for their passes, one after the other, and
- * do not turn to holding it, which starved a guest that had work to do.
+ * - T41: such frames go on releasing the BQL for their passes, one after
+ *   the other, and do not turn to holding it, which starved a guest that
+ *   had work to do;
+ * - T20: a frame's work is done without the BQL. The CPU writes a word of
+ *   the core that a frame does not write, which reads back at once whether
+ *   the frame holds it or not, reads another device and reads the
+ *   interrupt status, which waits for the frame, over and over, while the
+ *   frames come out whole.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -118,6 +124,21 @@ static void check(QTestState *qts)
     g_assert_cmphex(qtest_readl(qts, MB_PA + MB_MISS), ==, 0);
 }
 
+/* What the CPU reads last in a round, from the next round on */
+static void read_last(QTestState *qts, uint32_t reg)
+{
+    uint32_t done = qtest_readl(qts, MB_PA + MB_DONE);
+
+    qtest_writel(qts, MB_PA + MB_STATUS, reg | 0xa0000000);
+    for (int t = 0; t < 1000; t++) {
+        if (qtest_readl(qts, MB_PA + MB_DONE) > done + 1) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_not_reached();
+}
+
 static unsigned passes(QTestState *qts)
 {
     QDict *r = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
@@ -163,9 +184,103 @@ static void test_t41(void)
     qtest_quit(qts);
 }
 
+#define T20_CORE        (ISP + 0x80000)
+#define T20_W           64
+#define T20_H           32
+#define T20_BANK        0x02000000
+
+/*
+ * The core's test pattern, flat: every sample @v. An access is refused while
+ * the CPU has one to the ISP waiting, which only a test does beside it:
+ * written until all of it reads back
+ */
+static void t20_level(QTestState *qts, uint32_t v)
+{
+    unsigned set = 0;
+
+    for (int t = 0; set < 3 && t < 1000; t++) {
+        read_last(qts, GPIO);
+        for (int i = 0; i < 3; i++) {
+            qtest_writel(qts, T20_CORE + 0x9c8 + i * 4, v << 4);
+        }
+        set = 0;
+        for (int i = 0; i < 3; i++) {
+            set += qtest_readl(qts, T20_CORE + 0x9c8 + i * 4) == v << 4;
+        }
+    }
+    g_assert_cmpuint(set, ==, 3);
+    read_last(qts, ISP + 0x2000c);
+}
+
+/* The frame Temper kept, once it is that of @v throughout */
+static void t20_wait_level(QTestState *qts, uint32_t v)
+{
+    for (int t = 0; t < 1000; t++) {
+        uint32_t last = qtest_readl(qts, T20_BANK + T20_W * T20_H * 4 - 4);
+
+        if (extract32(last, 16, 12) == v) {
+            for (unsigned i = 0; i < T20_W * T20_H; i++) {
+                uint32_t w = qtest_readl(qts, T20_BANK + 4 * i);
+
+                g_assert_cmpuint(extract32(w, 16, 12), ==, v);
+            }
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_not_reached();
+}
+
+static void test_t20(void)
+{
+    QTestState *qts = start("-machine ingenic-t20 -m 128 "
+                            "-device image-sensor,model=jxf22,bus=i2c0 "
+                            "-global ingenic-t20-isp.x-pass-delay-ms=20",
+                            T20_CORE + 0x2048, ISP + 0x2000c);
+    uint32_t done;
+
+    qtest_writel(qts, T20_CORE + 0x10, T20_W);
+    qtest_writel(qts, T20_CORE + 0x14, T20_H);
+    qtest_writel(qts, T20_CORE + 0x40, 0x137cf3fe);
+    qtest_writel(qts, T20_CORE + 0x9c0, 1);
+    qtest_writel(qts, T20_CORE + 0x9c4, 0);
+    qtest_writel(qts, T20_CORE + 0x2c0, 0x83);
+    qtest_writel(qts, T20_CORE + 0x2c4, 100);
+    qtest_writel(qts, T20_CORE + 0x2cc, 2);
+    qtest_writel(qts, T20_CORE + 0xa18, T20_BANK);
+    qtest_writel(qts, T20_CORE + 0xa1c, T20_BANK);
+    qtest_writel(qts, T20_CORE + 0xa24, T20_W * 4);
+    qtest_writel(qts, T20_CORE + 0xa28, 1);
+    t20_level(qts, 1024);
+    read_last(qts, GPIO);
+    qtest_writel(qts, ISP, 1);
+    for (unsigned i = 0; i < 20; i++) {
+        t20_wait_level(qts, 1024);
+        done = qtest_readl(qts, MB_PA + MB_DONE);
+        t20_level(qts, 2048);
+        t20_wait_level(qts, 2048);
+        t20_level(qts, 1024);
+        check(qts);
+        g_assert_cmpuint(qtest_readl(qts, MB_PA + MB_DONE), >, done);
+    }
+    /* stopped and started, a frame due or not */
+    read_last(qts, GPIO);
+    for (unsigned i = 0; i < 20; i++) {
+        qtest_writel(qts, ISP, 4);
+        g_usleep(3 * 1000 * i);
+        qtest_writel(qts, ISP, 1);
+        g_usleep(7 * 1000 * i);
+    }
+    t20_level(qts, 512);
+    t20_wait_level(qts, 512);
+    qtest_system_reset(qts);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-isp-late/t41", test_t41);
+    qtest_add_func("ingenic-isp-late/t20", test_t20);
     return g_test_run();
 }
