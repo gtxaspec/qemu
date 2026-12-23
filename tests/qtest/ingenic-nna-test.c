@@ -25,6 +25,7 @@
 #include "qemu/bswap.h"
 #include "qemu/units.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define DESRAM          0x12500000
 #define NNDMA           0x12508000
@@ -181,8 +182,12 @@ static void test_t40_copy(void)
 #define PROG_DATA       0x80020000  /* one 64-byte slot per instruction */
 #define PROG_OUT        0x00200000  /* what NNDRD read */
 #define PROG_DONE       0x00201000
+#define PROG_GO         0x00201004
 
-enum { NN_RWR, NN_RRD, NN_DWR, NN_DRD, NN_MAC, NN_CMD };
+enum {
+    NN_RWR, NN_RRD, NN_DWR, NN_DRD, NN_MAC, NN_CMD,
+    NN_WAIT,    /* PROG_DONE 0x600e, then wait for PROG_GO */
+};
 
 typedef struct {
     uint8_t op;
@@ -346,12 +351,28 @@ static char *nn_image(const NnProg *g)
         0x00000000,
     };
 
+    static const uint32_t wait[] = {
+        0x3c0a8020,                     /* lui t2, 0x8020 */
+        0x240b600e,                     /* li t3, 0x600e */
+        0xad4b1000,                     /* sw t3, 0x1000(t2) */
+        0x8d4b1004,                     /* lw t3, 0x1004(t2) */
+        0x1160fffe,                     /* beqz t3, back to the lw */
+        0x00000000,
+    };
+
     for (unsigned i = 0; i < ARRAY_SIZE(prologue); i++) {
         stl_le_p(&code[4 * k++], prologue[i]);
     }
     for (unsigned i = 0; i < g->n; i++) {
         const NnRec *r = &g->rec[i];
 
+        if (r->op == NN_WAIT) {
+            for (unsigned j = 0; j < ARRAY_SIZE(wait); j++) {
+                stl_le_p(&code[4 * k++], wait[j]);
+            }
+            stl_le_p(&code[4 * k++], addiu(T0, T0, 64));
+            continue;
+        }
         if (r->op == NN_RWR || r->op == NN_MAC) {
             stl_le_p(&code[4 * k++], 0x70000010 | T0 << 21 | 31 << 6);
         } else if (r->op == NN_DWR) {
@@ -397,18 +418,22 @@ static uint32_t crc32_le(const uint8_t *p, size_t n)
     return ~crc;
 }
 
+static void nn_wait_for(QTestState *qts, uint32_t mark)
+{
+    for (int i = 0; i < 1000 && qtest_readl(qts, PROG_DONE) != mark; i++) {
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmphex(qtest_readl(qts, PROG_DONE), ==, mark);
+}
+
 static uint8_t *nn_read_on(const char *machine, const NnProg *g, size_t len)
 {
     g_autofree char *image = nn_image(g);
     QTestState *qts = qtest_initf("-machine %s -m 128 -kernel %s -accel tcg",
                                   machine, image);
     uint8_t *out = g_malloc(len);
-    int i;
 
-    for (i = 0; i < 1000 && qtest_readl(qts, PROG_DONE) != 0x600d; i++) {
-        g_usleep(10 * 1000);
-    }
-    g_assert_cmphex(qtest_readl(qts, PROG_DONE), ==, 0x600d);
+    nn_wait_for(qts, 0x600d);
     qtest_memread(qts, PROG_OUT, out, len);
     qtest_quit(qts);
     unlink(image);
@@ -1293,10 +1318,8 @@ static void nn_wfcw_lines(NnProg *g, unsigned port, unsigned first, unsigned n)
     }
 }
 
-static void nn_wfcw_check(NnProg *g, const uint16_t *want, unsigned n)
+static void nn_wfcw_reads(NnProg *g, const uint16_t *want, unsigned n)
 {
-    g_autofree uint8_t *out = NULL;
-
     for (unsigned i = 0; i < n; i++) {
         add_word(g, NN_RWR, 0x29, 0);
         add_word(g, NN_RWR, 0x2b, 0);
@@ -1305,7 +1328,10 @@ static void nn_wfcw_check(NnProg *g, const uint16_t *want, unsigned n)
         add(g, NN_CMD, 0x83);
         add(g, NN_DRD, 0);
     }
-    out = nn_read_on("ingenic-t41", g, n * 64);
+}
+
+static void nn_wfcw_ids(const uint8_t *out, unsigned n)
+{
     for (unsigned i = 0; i < n; i++) {
         unsigned id = 0;
 
@@ -1314,6 +1340,15 @@ static void nn_wfcw_check(NnProg *g, const uint16_t *want, unsigned n)
         }
         g_assert_cmpuint(id, ==, i + 1);
     }
+}
+
+static void nn_wfcw_check(NnProg *g, const uint16_t *want, unsigned n)
+{
+    g_autofree uint8_t *out = NULL;
+
+    nn_wfcw_reads(g, want, n);
+    out = nn_read_on("ingenic-t41", g, n * 64);
+    nn_wfcw_ids(out, n);
     g_free(g);
 }
 
@@ -1439,6 +1474,135 @@ static void test_engine_f_wfcw_stuck(void)
     nn_wfcw_go(g, 0);
     nn_wfcw_lines(g, 0, 0, 10);
     nn_wfcw_check(g, counts1, 10);
+}
+
+/*
+ * Make a saved state's ingenic-nna section one of version 4, which had
+ * port_slot (the slots since NNCMD 0x60) where version 5 has its sequencer.
+ */
+static void nn_state_to_v4(const char *path, uint32_t slot)
+{
+    static const char id[] = "\x0bingenic-nna";
+    g_autofree gchar *file = NULL;
+    gsize len;
+    char *v;
+    /* window, nndma, reg, wfcw, 5 pointers, port_line, port_half */
+    const size_t before = 64 * KiB + 8 * 4 + 0x80 * 4 + 32 + 5 * 4 + 8 + 8;
+    /* 3 pairs of bools, 5 pairs of words, 2 bools */
+    const size_t added = 3 * 2 + 5 * 8 + 2;
+
+    g_assert(g_file_get_contents(path, &file, &len, NULL));
+    for (v = file; memcmp(v, id, strlen(id)); v++) {
+        g_assert(v + strlen(id) + 8 + before + added < file + len);
+    }
+    v += strlen(id) + 4;
+    g_assert_cmpuint(ldl_be_p(v), ==, 5);
+    stl_be_p(v, 4);
+    /* port_phase stays, after port_slot */
+    v += 4 + before;
+    memmove(v + 16, v + 8 + added, file + len - (v + 8 + added));
+    memmove(v + 8, v, 8);
+    stl_be_p(v, slot);
+    stl_be_p(v + 4, 0);
+    len = len - added + 8;
+    g_assert(g_file_set_contents(path, file, len, NULL));
+}
+
+static void nn_wait_status(QTestState *qts, const char *cmd, const char *want)
+{
+    for (int i = 0; i < 6000; i++) {
+        QDict *rsp = qtest_qmp(qts, "{ 'execute': %s }", cmd);
+        const char *st = qdict_get_try_str(qdict_get_qdict(rsp, "return"),
+                                           "status");
+        bool done = st && !strcmp(st, want);
+
+        g_assert(!st || strcmp(st, "failed"));
+        qobject_unref(rsp);
+        if (done) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_not_reached();
+}
+
+/*
+ * Stop after @first of @n lines, save, load and go on. @slot: as the version
+ * 4 state with that position; negative: as saved.
+ */
+static void nn_wfcw_saved(const uint16_t *prog, unsigned len, int slot,
+                          const uint16_t *want, unsigned first, unsigned n)
+{
+    g_autofree char *path = g_strdup_printf("%s/ingenic-nna-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    g_autofree uint8_t *out = g_malloc(n * 64);
+    g_autofree NnProg *g = nn_wfcw_start(prog);
+    g_autofree char *image = NULL;
+    QTestState *src, *dst;
+
+    nn_wfcw_go(g, len);
+    nn_wfcw_lines(g, 0, 0, first);
+    add(g, NN_WAIT, 0);
+    nn_wfcw_lines(g, 0, first, n - first);
+    nn_wfcw_reads(g, want, n);
+    image = nn_image(g);
+
+    src = qtest_initf("-machine ingenic-t41 -m 128 -kernel %s -accel tcg",
+                      image);
+    nn_wait_for(src, 0x600e);
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    nn_wait_status(src, "query-migrate", "completed");
+    qtest_quit(src);
+    if (slot >= 0) {
+        nn_state_to_v4(path, slot);
+    }
+
+    dst = qtest_initf("-machine ingenic-t41 -m 128 -kernel %s -accel tcg "
+                      "-incoming %s", image, uri);
+    nn_wait_status(dst, "query-migrate", "completed");
+    qtest_writel(dst, PROG_GO, 1);
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    nn_wait_for(dst, 0x600d);
+    qtest_memread(dst, PROG_OUT, out, n * 64);
+    nn_wfcw_ids(out, n);
+    qtest_quit(dst);
+    unlink(path);
+    unlink(image);
+}
+
+static void test_engine_f_wfcw_vmstate(void)
+{
+    static const uint16_t steps[] = {
+        0x801, 0x1002, 0x1804, 0x808, 0x1010, 0x820, 0x1840, 0x880,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t loop[] = {
+        0x801, 0x7f02, 0x1002, 0x1804, 0x808, 0x810, 0x820, 0x840,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint16_t steps7[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 57, 89, 153, 217, 281, 282, 284, 286,
+    };
+    static const uint16_t steps8[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 57, 89, 153, 217, 281, 409, 410, 412,
+    };
+    static const uint16_t loop7[] = {
+        0, 1, 3, 5, 9, 13, 17, 25, 41, 73, 75, 77, 81, 85, 89, 97, 113, 145,
+        147, 149, 153, 157, 161, 169, 185, 217, 218, 220, 222, 226,
+    };
+    /* version 4 has no place in 8 words: word 0 again after 5 lines */
+    static const uint16_t again8[] = { 0, 1, 3, 5, 9, 13, 14, 16, 18, 22 };
+
+    nn_wfcw_saved(steps, 0, -1, steps8, 11, 17);
+    nn_wfcw_saved(loop, 7, -1, loop7, 12, 30);
+    nn_wfcw_saved(steps, 7, 11, steps7, 11, 17);
+    /* the same place, 5 passes of 13 slots on */
+    nn_wfcw_saved(steps, 7, 11 + 5 * 13, steps7, 11, 17);
+    nn_wfcw_saved(loop, 7, 12, loop7, 12, 30);
+    nn_wfcw_saved(steps, 0, 5, again8, 5, 10);
 }
 
 /* bit 10 of a word inverts the top bit of the values written with it */
@@ -1621,6 +1785,8 @@ int main(int argc, char **argv)
                    test_engine_f_wfcw_loops);
     qtest_add_func("ingenic/nna/engine/f-wfcw-stuck",
                    test_engine_f_wfcw_stuck);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-vmstate",
+                   test_engine_f_wfcw_vmstate);
     qtest_add_func("ingenic/nna/engine/f-wfcw-invert",
                    test_engine_f_wfcw_invert);
     qtest_add_func("ingenic/nna/engine/out-order", test_engine_out_order);

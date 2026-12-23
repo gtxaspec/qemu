@@ -61,6 +61,7 @@ struct IngenicNnaState {
     bool wfcw_pairs;            /* 0x5b bit 0 at the last NNCMD 0x60 */
     bool wfcw_stuck;            /* both ports stay on their words */
     bool stuck_logged;
+    uint32_t port_slot[2];      /* only loaded: vmstate version 4's position */
     uint32_t fline;             /* T40: the F write line */
     int64_t sums[8 * 32];       /* [pixel][output channel] */
     int64_t ocb[8 * 32];        /* the sums CPOC copied */

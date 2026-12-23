@@ -123,6 +123,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
@@ -141,6 +142,7 @@
 
 #define NN_WFCW_LC          0xf     /* a WFCW word's count that means loop */
 #define NN_WFCW_CHAIN       5       /* jump and LC words that stop the ports */
+#define NN_V4_SLOTS         1024    /* what version 4 unrolled a program to */
 
 /* the register values NNCMD 0 sets; the rest are 0 */
 static const struct {
@@ -236,6 +238,20 @@ static void nn_wfcw_next(IngenicNnaState *s, unsigned p)
     }
 }
 
+/* go past a jump or LC word */
+static void nn_wfcw_pass(IngenicNnaState *s, unsigned p)
+{
+    uint16_t w = nn_wfcw(s, p);
+
+    nn_wfcw_next(s, p);
+    if (extract32(w, 11, 4) == NN_WFCW_LC) {
+        /* after the step on, which an older loop may have sent back */
+        s->loop_start[p] = s->port_pc[p];
+        s->loop_end[p] = extract32(w, 8, 3);
+        s->loop_left[p] = extract32(w, 0, 8);
+    }
+}
+
 /*
  * Take the jump and LC words up to the next that counts writes: 4 at most,
  * and with @follow false (after an odd NNDWR) none. More stop both ports.
@@ -243,8 +259,7 @@ static void nn_wfcw_next(IngenicNnaState *s, unsigned p)
 static void nn_wfcw_fetch(IngenicNnaState *s, unsigned p, bool follow)
 {
     for (unsigned i = 0; i < NN_WFCW_CHAIN; i++) {
-        uint16_t w = nn_wfcw(s, p);
-        unsigned ctrl = extract32(w, 11, 4);
+        unsigned ctrl = extract32(nn_wfcw(s, p), 11, 4);
 
         if (ctrl && ctrl != NN_WFCW_LC) {
             return;
@@ -255,13 +270,7 @@ static void nn_wfcw_fetch(IngenicNnaState *s, unsigned p, bool follow)
         if (!ctrl) {
             nn_wfcw_step(s, p);
         }
-        nn_wfcw_next(s, p);
-        if (ctrl) {
-            /* after the step on, which an older loop may have sent back */
-            s->loop_start[p] = s->port_pc[p];
-            s->loop_end[p] = extract32(w, 8, 3);
-            s->loop_left[p] = extract32(w, 0, 8);
-        }
+        nn_wfcw_pass(s, p);
     }
     s->wfcw_stuck = true;
 }
@@ -987,10 +996,89 @@ static void nna_reset_hold(Object *obj, ResetType type)
     nn_reset_engine(s);
 }
 
+/*
+ * Go @slots slots of version 4 into port p's program: one for each write a
+ * word counts and one for a jump. Returns how many a whole pass has if it
+ * ends before that, else 0.
+ */
+static unsigned nn_wfcw_walk(IngenicNnaState *s, unsigned p, unsigned slots)
+{
+    s->port_pc[p] = s->port_count[p] = s->loop_left[p] = 0;
+    for (unsigned n = 0, words = 0; n < slots && words < NN_V4_SLOTS;) {
+        unsigned ctrl = extract32(nn_wfcw(s, p), 11, 4);
+
+        n += ctrl != NN_WFCW_LC;
+        if (!ctrl || ctrl == NN_WFCW_LC) {
+            nn_wfcw_pass(s, p);
+            words++;
+        } else if (++s->port_count[p] >= ctrl) {
+            s->port_count[p] = 0;
+            nn_wfcw_next(s, p);
+            words++;
+        }
+        if (!s->port_pc[p] && !s->port_count[p]) {
+            return n;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Version 4 kept a count of slots since NNCMD 0x60, with the program
+ * unrolled, and knew no NNCMD 0x60 to be missing.
+ */
+static void nn_wfcw_from_v4(IngenicNnaState *s)
+{
+    s->wfcw_stuck = false;
+    s->wfcw_pairs = extract32(s->reg[0x5b], 0, 1);
+    for (unsigned p = 0; p < 2; p++) {
+        unsigned len = extract32(s->reg[0x5a], 4 * p, 3), pass;
+        uint32_t line = s->port_line[p];
+
+        /* its NNCMD 0 left words nothing had written at 0, a jump */
+        for (unsigned k = len; k < 8; k++) {
+            if (!s->wfcw[8 * p + k]) {
+                s->wfcw[8 * p + k] = 0x800;
+            }
+        }
+        pass = len ? nn_wfcw_walk(s, p, NN_V4_SLOTS) : 0;
+        nn_wfcw_walk(s, p, pass ? s->port_slot[p] % pass : 0);
+        if (!pass && s->port_slot[p]) {
+            warn_report("ingenic-nna: port %u's place in its WFCW words is "
+                        "not in this version 4 state: it starts at word 0", p);
+        }
+        nn_wfcw_fetch(s, p, true);
+        if (!s->port_slot[p]) {
+            s->port_line[p] = line;     /* 0x50 may have followed 0x60 */
+        }
+        s->port_first[p] = s->wfcw_pairs && !s->port_phase[p];
+        /* a line of one NNDWR: even but for a pair's second */
+        s->port_odd[p] = (4 * nn_vec(s) == 64 ? s->port_phase[p] :
+                                                s->port_half[p]) & 1;
+        s->port_invert[p] = false;
+    }
+}
+
+static int nna_post_load(void *opaque, int version_id)
+{
+    IngenicNnaState *s = opaque;
+
+    if (version_id < 5 && !s->t40) {
+        nn_wfcw_from_v4(s);
+    }
+    return 0;
+}
+
+static bool nna_is_v4(void *opaque, int version_id)
+{
+    return version_id == 4;
+}
+
 static const VMStateDescription vmstate_nna = {
     .name = TYPE_INGENIC_NNA,
     .version_id = 5,
-    .minimum_version_id = 5,
+    .minimum_version_id = 4,
+    .post_load = nna_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(window, IngenicNnaState, INGENIC_NNA_WINDOW),
         VMSTATE_UINT32_ARRAY(nndma, IngenicNnaState, INGENIC_NNA_NNDMA_REGS),
@@ -1003,17 +1091,19 @@ static const VMStateDescription vmstate_nna = {
         VMSTATE_UINT32(wr_base, IngenicNnaState),
         VMSTATE_UINT32_ARRAY(port_line, IngenicNnaState, 2),
         VMSTATE_UINT32_ARRAY(port_half, IngenicNnaState, 2),
+        VMSTATE_UINT32_TEST(port_slot[0], IngenicNnaState, nna_is_v4),
+        VMSTATE_UINT32_TEST(port_slot[1], IngenicNnaState, nna_is_v4),
         VMSTATE_UINT32_ARRAY(port_phase, IngenicNnaState, 2),
-        VMSTATE_BOOL_ARRAY(port_first, IngenicNnaState, 2),
-        VMSTATE_BOOL_ARRAY(port_odd, IngenicNnaState, 2),
-        VMSTATE_BOOL_ARRAY(port_invert, IngenicNnaState, 2),
-        VMSTATE_UINT32_ARRAY(port_pc, IngenicNnaState, 2),
-        VMSTATE_UINT32_ARRAY(port_count, IngenicNnaState, 2),
-        VMSTATE_UINT32_ARRAY(loop_start, IngenicNnaState, 2),
-        VMSTATE_UINT32_ARRAY(loop_end, IngenicNnaState, 2),
-        VMSTATE_UINT32_ARRAY(loop_left, IngenicNnaState, 2),
-        VMSTATE_BOOL(wfcw_pairs, IngenicNnaState),
-        VMSTATE_BOOL(wfcw_stuck, IngenicNnaState),
+        VMSTATE_BOOL_ARRAY_V(port_first, IngenicNnaState, 2, 5),
+        VMSTATE_BOOL_ARRAY_V(port_odd, IngenicNnaState, 2, 5),
+        VMSTATE_BOOL_ARRAY_V(port_invert, IngenicNnaState, 2, 5),
+        VMSTATE_UINT32_ARRAY_V(port_pc, IngenicNnaState, 2, 5),
+        VMSTATE_UINT32_ARRAY_V(port_count, IngenicNnaState, 2, 5),
+        VMSTATE_UINT32_ARRAY_V(loop_start, IngenicNnaState, 2, 5),
+        VMSTATE_UINT32_ARRAY_V(loop_end, IngenicNnaState, 2, 5),
+        VMSTATE_UINT32_ARRAY_V(loop_left, IngenicNnaState, 2, 5),
+        VMSTATE_BOOL_V(wfcw_pairs, IngenicNnaState, 5),
+        VMSTATE_BOOL_V(wfcw_stuck, IngenicNnaState, 5),
         VMSTATE_UINT32(fline, IngenicNnaState),
         VMSTATE_INT64_ARRAY(sums, IngenicNnaState, 8 * 32),
         VMSTATE_INT64_ARRAY(ocb, IngenicNnaState, 8 * 32),
