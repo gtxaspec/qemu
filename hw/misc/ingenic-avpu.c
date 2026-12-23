@@ -510,8 +510,29 @@ static void avpu_block_qps(IngenicAvpuJob *j)
     j->pic.block_qp = j->qps;
 }
 
+/*
+ * The picture from memory, as the core reads it: during the job, and not
+ * while START's store holds up the guest's CPU
+ */
+static void avpu_fetch(IngenicAvpuJob *j)
+{
+    uint32_t cstride = j->jpeg ? j->cstride : j->stride;
+    size_t ylen = (size_t)j->stride * j->pic.height;
+    size_t uvlen = (size_t)cstride * ((j->pic.height + 1) / 2);
+
+    j->y = g_malloc(ylen);
+    j->uv = g_malloc(uvlen);
+    address_space_read(&address_space_memory, j->src_y,
+                       MEMTXATTRS_UNSPECIFIED, j->y, ylen);
+    address_space_read(&address_space_memory, j->src_uv,
+                       MEMTXATTRS_UNSPECIFIED, j->uv, uvlen);
+}
+
 static void avpu_code(IngenicAvpuJob *j)
 {
+    if (!j->y) {
+        avpu_fetch(j);
+    }
     if (j->jpeg) {
         j->codes = ingenic_avpu_jpeg_encode(j->y, j->stride, j->uv,
                                             j->cstride, j->pic.width,
@@ -1154,6 +1175,7 @@ static void avpu_submit(IngenicAvpuState *s, IngenicAvpuJob *j)
 {
     int64_t ns = s->silicon_time ? avpu_silicon_ns(s, j) : 0;
 
+    trace_ingenic_avpu_start(j->core, j->pic.width, j->pic.height);
     j->host_delay_ms = s->host_delay_ms;
     if (ns) {
         j->vt_due = j->vt_submit + ns;
@@ -1350,7 +1372,6 @@ static void avpu_enc1(IngenicAvpuState *s, int core)
     const IngenicAvpuLayout *l = avpu_layout(s);
     IngenicAvpuJob *j = g_new0(IngenicAvpuJob, 1);
     AvpuChan *ch;
-    size_t ylen, uvlen;
 
     j->s = s;
     j->core = core;
@@ -1424,14 +1445,6 @@ source:
         avpu_ivdc_start(s, j);
         return;
     }
-    ylen = (size_t)j->stride * j->pic.height;
-    uvlen = (size_t)j->stride * j->pic.height / 2;
-    j->y = g_malloc(ylen);
-    j->uv = g_malloc(uvlen);
-    address_space_read(&address_space_memory, j->src_y,
-                       MEMTXATTRS_UNSPECIFIED, j->y, ylen);
-    address_space_read(&address_space_memory, j->src_uv,
-                       MEMTXATTRS_UNSPECIFIED, j->uv, uvlen);
     avpu_submit(s, j);
 }
 
@@ -1443,7 +1456,6 @@ static void avpu_jpeg(IngenicAvpuState *s, int core)
     hwaddr zone = l->core + core * l->core_stride;
     uint32_t size = R(zone + r->size);
     uint32_t mode = R(zone + r->mode);
-    size_t ylen, uvlen;
 
     j->s = s;
     j->core = core;
@@ -1483,14 +1495,8 @@ static void avpu_jpeg(IngenicAvpuState *s, int core)
         avpu_ivdc_start(s, j);
         return;
     }
-    ylen = (size_t)j->stride * j->pic.height;
-    uvlen = (size_t)j->cstride * ((j->pic.height + 1) / 2);
-    j->y = g_malloc(ylen);
-    j->uv = g_malloc(uvlen);
-    address_space_read(&address_space_memory, R(zone + r->y),
-                       MEMTXATTRS_UNSPECIFIED, j->y, ylen);
-    address_space_read(&address_space_memory, R(zone + r->uv),
-                       MEMTXATTRS_UNSPECIFIED, j->uv, uvlen);
+    j->src_y = R(zone + r->y);
+    j->src_uv = R(zone + r->uv);
     avpu_submit(s, j);
 }
 
