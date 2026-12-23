@@ -7668,8 +7668,9 @@ static void isp_tap_chan(IngenicIspState *s, unsigned p, unsigned n,
         return;
     }
     name = g_strdup_printf("isp-%u-%u", p, n);
-    ingenic_frame_tap_nv12(&s->tap, name, sensor->fps, nv12, w, h, cx, cy,
-                           cw, ch_h);
+    ingenic_frame_tap_nv12(&s->tap, name,
+                           image_sensor_fps(sensor, isp_layout(s)->raw_part),
+                           nv12, w, h, cx, cy, cw, ch_h);
 }
 
 /*

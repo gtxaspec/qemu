@@ -39,8 +39,10 @@ static const ImageSensorLineTime image_sensor_gc2053_line = {
 static const ImageSensorLineMode image_sensor_gc4653_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 1500, 48000, { 0xc8, 0x60, 0x00, 0x60 } },
     { IMAGE_SENSOR_PART_NONE, 1333, 54000, { 0xc8, 0x60, 0x00, 0x70 } },
-    { IMAGE_SENSOR_PART_NONE, 1501, 96000, { 0xc8, 0x60, 0x55, 0x60 } },
-    { IMAGE_SENSOR_PART_NONE, 1250, 72000, { 0xd0, 0x87, 0x51, 0x87 } },
+    { IMAGE_SENSOR_PART_NONE, 1501, 96000, { 0xc8, 0x60, 0x55, 0x60 },
+      .max_fps = 60 },
+    { IMAGE_SENSOR_PART_NONE, 1250, 72000, { 0xd0, 0x87, 0x51, 0x87 },
+      .max_fps = 60 },
     { IMAGE_SENSOR_PART_NONE, 1600, 45000, { 0xc8, 0x6c, 0x00, 0x6c } },
 };
 
@@ -60,13 +62,15 @@ static const ImageSensorLineTime image_sensor_gc4653_line = {
  * 1875 at 20 fps, the rate this row held before), mode 1 (0x21, 0x6c: VTS
  * 2025 at 25 fps), and the 20, 15 and 120 fps modes' 108 MHz (0x21, 0x60,
  * the last by its own line length). Before a table is written, or for one
- * not listed, the unpatched mode 0's rate stands.
+ * not listed, the unpatched mode 0's rate stands. The 120 fps mode runs
+ * at 60: a T41 guest in it boots in 400 s instead of 130 and then falls
+ * behind (99% busy, 82 frames and 10 codings a second), at 60 it holds.
  */
 static const ImageSensorLineMode image_sensor_gc4023_line_modes[] = {
     { IMAGE_SENSOR_PART_T41, 1200, 45000, { 0x22, 0x78 } },
     { IMAGE_SENSOR_PART_T41, 1200, 37500, { 0x21, 0x50 } },
     { IMAGE_SENSOR_PART_T41, 1200, 50625, { 0x21, 0x6c } },
-    { IMAGE_SENSOR_PART_T41, 1200, 45000, { 0x21, 0x60 } },
+    { IMAGE_SENSOR_PART_T41, 1200, 45000, { 0x21, 0x60 }, .max_fps = 60 },
     { IMAGE_SENSOR_PART_T41, 1200, 37500, .any_sig = true },
     { IMAGE_SENSOR_PART_NONE, 1200, 45000, .any_sig = true },
 };
@@ -148,7 +152,7 @@ static const ImageSensorLineTime image_sensor_sc2336p_line = {
  */
 static const ImageSensorLineMode image_sensor_sc4336p_line_modes[] = {
     { IMAGE_SENSOR_PART_T31, 0, 45000, { 0x44 } },
-    { IMAGE_SENSOR_PART_NONE, 2800, 45000, { 0x53 } },
+    { IMAGE_SENSOR_PART_NONE, 2800, 45000, { 0x53 }, .max_fps = 60 },
 };
 
 static const ImageSensorLineTime image_sensor_sc4336p_line = {
@@ -156,6 +160,26 @@ static const ImageSensorLineTime image_sensor_sc4336p_line = {
     .sig = { 0x36e9 }, .nsig = 1,
     .modes = image_sensor_sc4336p_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc4336p_line_modes),
+};
+
+/*
+ * SC3336 on the T23: its driver's two 2304x1296 tables share the line
+ * length 1250 and the frame length 1320 and differ in the PLL (0x36e9 to
+ * 0x36ec): 1250 x 1320 x 45 (the first, which the driver starts in) and
+ * x 30 clocks, as its set_fps takes them. The driver's numbers, not
+ * measured.
+ */
+static const ImageSensorLineMode image_sensor_sc3336_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 1250, 59400, { 0x51, 0x4b, 0x0c, 0x0c },
+      .max_fps = 45 },
+    { IMAGE_SENSOR_PART_T23, 1250, 39600, { 0x53, 0x0b, 0x0d, 0x1c } },
+};
+
+static const ImageSensorLineTime image_sensor_sc3336_line = {
+    .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .sig = { 0x36e9, 0x36ea, 0x36eb, 0x36ec }, .nsig = 4,
+    .modes = image_sensor_sc3336_line_modes,
+    .n = ARRAY_SIZE(image_sensor_sc3336_line_modes),
 };
 
 /*
@@ -168,7 +192,8 @@ static const ImageSensorLineTime image_sensor_sc4336p_line = {
 static const ImageSensorLineMode image_sensor_sc3338_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 0, 40800, { 0x54, 0x11, 0x0d, 0x1c, 0x26 } },
     { IMAGE_SENSOR_PART_NONE, 0, 39600, { 0x53, 0x0b, 0x0d, 0x1c, 0x26 } },
-    { IMAGE_SENSOR_PART_NONE, 0, 40800, { 0x54, 0x11, 0x0d, 0x2c, 0x26 } },
+    { IMAGE_SENSOR_PART_NONE, 0, 40800, { 0x54, 0x11, 0x0d, 0x2c, 0x26 },
+      .max_fps = 60 },
     { IMAGE_SENSOR_PART_NONE, 1250, 40500, { 0x54, 0x00, 0x00, 0x00, 0x00 } },
 };
 
@@ -218,9 +243,12 @@ static const ImageSensorLineTime image_sensor_sc401ai_line = {
  */
 static const ImageSensorLineMode image_sensor_sc830ai_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 2100, 67500, { 0x24, 0x0a, 0x05, 0x03, 0x22 } },
-    { IMAGE_SENSOR_PART_NONE, 2025, 90000, { 0x00, 0x09, 0x05, 0x03, 0x22 } },
-    { IMAGE_SENSOR_PART_NONE, 2100, 67500, { 0x53, 0x07, 0x04, 0x03, 0x22 } },
-    { IMAGE_SENSOR_PART_NONE, 2025, 90000, { 0x53, 0x0a, 0x04, 0x03, 0x22 } },
+    { IMAGE_SENSOR_PART_NONE, 2025, 90000, { 0x00, 0x09, 0x05, 0x03, 0x22 },
+      .max_fps = 60 },
+    { IMAGE_SENSOR_PART_NONE, 2100, 67500, { 0x53, 0x07, 0x04, 0x03, 0x22 },
+      .max_fps = 60 },
+    { IMAGE_SENSOR_PART_NONE, 2025, 90000, { 0x53, 0x0a, 0x04, 0x03, 0x22 },
+      .max_fps = 60 },
     { IMAGE_SENSOR_PART_NONE, 2100, 34260, { 0x53, 0x08, 0x14, 0x03, 0x22 } },
     { IMAGE_SENSOR_PART_NONE, 2100, 68520, { 0x53, 0x08, 0x04, 0x03, 0x22 } },
     { IMAGE_SENSOR_PART_NONE, 2400, 33750, { 0x53, 0x09, 0x04, 0x03, 0x22 } },
@@ -289,9 +317,16 @@ static const ImageSensorLineTime image_sensor_sc2232h_line = {
     .n = ARRAY_SIZE(image_sensor_sc2232h_line_modes),
 };
 
+/*
+ * IMX307: HMAX counts 74.25 MHz clocks, so 4400 (1080p at 30 fps, FRSEL 2)
+ * is 33750 lines a second and the 60 fps crop mode's FRSEL 1 and WINMODE
+ * 0x40 with HMAX 2200 twice that. The driver's numbers (VMAX 1125 in both),
+ * not measured.
+ */
 static const ImageSensorLineMode image_sensor_imx307_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 4400, 33750, { 0x12, 0x00 } },
     { IMAGE_SENSOR_PART_NONE, 4400, 33750, { 0x02, 0x00 } },
+    { IMAGE_SENSOR_PART_NONE, 4400, 33750, { 0x01, 0x40 }, .max_fps = 60 },
 };
 
 static const ImageSensorLineTime image_sensor_imx307_line = {

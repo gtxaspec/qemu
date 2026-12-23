@@ -468,7 +468,19 @@ ramp, crossed by a white stripe every two seconds. Its options:
 - `address`: another I2C address, for a board that straps the sensor
   differently (the model's usual one by default): 0x36 for the imx327
   of thingino's T23, T30 and T31 drivers
-- `fps`: the frame rate, 30 by default
+- `fps`: the most frames a second the sensor sends, unset by default.
+  Where the model knows its driver's modes (it has a line time) the frame
+  rate follows the registers the guest wrote, frame length over line
+  rate, so `set_fps` moves it. Up to 30 a second, and above that only in
+  the modes whose rows say so, to 60 at most (the gc4653's 1080p and 720p,
+  the gc4023's 120 fps window, the imx307's crop, the sc830ai's and
+  sc4336p's 60, the sc3338's 100) or 45 (the T23 sc3336's table);
+  elsewhere, and before a mode is written, 30. A mode above 30 loads the
+  host (the 1280x360 window of the gc4023 at 120 fps is 4 times slower
+  to boot and the guest never catches up), so `fps` given replaces the
+  row's limit: `fps=15` for a host too slow for a mode, `fps=120` to let
+  that window run. On a model with no line time it is the rate, above
+  30 too
 - `input`: the video input it feeds, 0 by default: on a board with more
   than one sensor, the VIC each sensor's frames go through. Input 1 sees
   the scene mirrored, 2 upside down and 3 both, so that a stream shows

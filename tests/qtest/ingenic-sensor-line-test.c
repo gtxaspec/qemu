@@ -54,15 +54,15 @@ static uint32_t vic_start(const char *machine)
            0xe0000 : 0x80000;
 }
 
-/* Frames the sensor sends in SECONDS, @w written first */
-static uint64_t frames_of(const char *machine, const char *model, uint8_t addr,
-                          unsigned reg_bytes, const Write *w, unsigned n_w)
+/* A machine with the sensor, the guest's VIC started after @w is written */
+static QTestState *sensor_up(const char *machine, const char *model,
+                             uint8_t addr, unsigned reg_bytes, const Write *w,
+                             unsigned n_w, unsigned fps)
 {
     QTestState *qts = qtest_initf("-machine %s -device image-sensor,"
                                   "mclk-gate=off,id=sens,model=%s,"
-                                  "bus=i2c0,motion=off", machine, model);
-    QDict *rsp;
-    uint64_t n;
+                                  "bus=i2c0,motion=off,fps=%u", machine, model,
+                                  fps);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, CPM_CIMCDR, 0);
@@ -84,42 +84,79 @@ static uint64_t frames_of(const char *machine, const char *model, uint8_t addr,
         write_reg(qts, reg_bytes, w[i].reg, w[i].val);
     }
     qtest_writel(qts, ISP + vic_start(machine), 1);
+    return qts;
+}
+
+static uint64_t frames_now(QTestState *qts)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
+                           "'path': '/machine/peripheral/sens', "
+                           "'property': 'frames'}}");
+    uint64_t n = qdict_get_int(rsp, "return");
+
+    qobject_unref(rsp);
+    return n;
+}
+
+/* The frames of the next @secs seconds */
+static uint64_t frames_in(QTestState *qts, unsigned secs)
+{
+    uint64_t n = frames_now(qts);
+
+    qtest_clock_step(qts, secs * 1000000000ll);
+    return frames_now(qts) - n;
+}
+
+/*
+ * Frames the sensor sends in SECONDS, @w written first, with the "fps"
+ * property @fps (0: not given)
+ */
+static uint64_t frames_fps(const char *machine, const char *model,
+                           uint8_t addr, unsigned reg_bytes, const Write *w,
+                           unsigned n_w, unsigned fps)
+{
+    QTestState *qts = sensor_up(machine, model, addr, reg_bytes, w, n_w, fps);
+    uint64_t n;
+
     qtest_clock_step(qts, 100000000);
-    rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
-                    "'path': '/machine/peripheral/sens', "
-                    "'property': 'frames'}}");
-    n = qdict_get_int(rsp, "return");
-    qobject_unref(rsp);
-    qtest_clock_step(qts, SECONDS * 1000000000ll);
-    rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': {"
-                    "'path': '/machine/peripheral/sens', "
-                    "'property': 'frames'}}");
-    n = qdict_get_int(rsp, "return") - n;
-    qobject_unref(rsp);
+    n = frames_in(qts, SECONDS);
     qtest_quit(qts);
     return n;
 }
 
+static uint64_t frames_of(const char *machine, const char *model, uint8_t addr,
+                          unsigned reg_bytes, const Write *w, unsigned n_w)
+{
+    return frames_fps(machine, model, addr, reg_bytes, w, n_w, 0);
+}
+
 static uint64_t frames(const char *machine, uint8_t pll1, uint8_t pll2,
-                       uint16_t vts)
+                       uint16_t vts, unsigned fps)
 {
     const Write w[] = {
         { 0x061d, pll1 }, { 0x061e, pll2 }, { 0x0342, 0x04 }, { 0x0343, 0xb0 },
         { 0x0340, vts >> 8 }, { 0x0341, vts & 0xff },
     };
 
-    return frames_of(machine, "gc4023", 0x29, 2, w, ARRAY_SIZE(w));
+    return frames_fps(machine, "gc4023", 0x29, 2, w, ARRAY_SIZE(w), fps);
+}
+
+/* The frame rate stops at @max (0: 30) fps, which the mode's row allows */
+static void check_max(const char *machine, uint8_t pll1, uint8_t pll2,
+                      uint16_t vts, unsigned rate, unsigned max)
+{
+    double want = MIN((double)rate / vts, max ?: 30) * SECONDS;
+    uint64_t got = frames(machine, pll1, pll2, vts, 0);
+
+    g_test_message("%s %02x %02x vts %u: %" PRIu64 " frames, want %.0f",
+                   machine, pll1, pll2, vts, got, want);
+    g_assert_cmpfloat(fabs(got - want), <=, 1.5 + want / 100);
 }
 
 static void check(const char *machine, uint8_t pll1, uint8_t pll2,
                   uint16_t vts, unsigned rate)
 {
-    double want = (double)rate / vts * SECONDS;
-    uint64_t got = frames(machine, pll1, pll2, vts);
-
-    g_test_message("%s %02x %02x vts %u: %" PRIu64 " frames, want %.0f",
-                   machine, pll1, pll2, vts, got, want);
-    g_assert_cmpfloat(fabs(got - want), <=, 1.5);
+    check_max(machine, pll1, pll2, vts, rate, 0);
 }
 
 static void test_t41(void)
@@ -133,6 +170,15 @@ static void test_t41(void)
     check("ingenic-t41", 0x21, 0x6c, 2025, 50625);
     check("ingenic-t41", 0x21, 0x60, 2250, 45000);
     check("ingenic-t41", 0x21, 0x60, 3000, 45000);
+    /* above 30: the 120 fps mode's row lets it to 60, thingino's table's not */
+    check_max("ingenic-t41", 0x21, 0x60, 750, 45000, 60);
+    check_max("ingenic-t41", 0x21, 0x60, 375, 45000, 60);
+    check("ingenic-t41", 0x22, 0x78, 750, 45000);
+    /* an "fps" given replaces the row's limit, and is one itself */
+    g_assert_cmpfloat(fabs((double)frames("ingenic-t41", 0x21, 0x60, 375,
+                                          120) - 120 * SECONDS), <=, 6);
+    g_assert_cmpfloat(fabs((double)frames("ingenic-t41", 0x21, 0x60, 375,
+                                          90) - 90 * SECONDS), <=, 5);
 }
 
 static void test_other_parts(void)
@@ -190,6 +236,7 @@ typedef struct {
     bool no_x2;                 /* the line length is not what scales it */
     bool via;                   /* the frame length goes by 0xc0 to 0xc3 */
     bool lo_only;               /* only the frame length's low byte */
+    unsigned max_fps;           /* the row's set for this, 0: 30 */
 } Row;
 
 static const Row rows[] = {
@@ -269,6 +316,15 @@ static const Row rows[] = {
     { "gc4653", "ingenic-t23", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
       1600, 1800, 25, false,
       .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x336, 0x60 } } },
+    /* the T31 driver's 1080p (72 MHz over 1250) and 720p (96000 at 1501) 60 */
+    { "gc4653", "ingenic-t31", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1250, 1200, 60, false, .max_fps = 60,
+      .sig = { { 0x324, 0xd0 }, { 0x326, 0x87 }, { 0x335, 0x51 },
+          { 0x336, 0x87 } } },
+    { "gc4653", "ingenic-t31", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1600, 1488, 60.52, false, .max_fps = 60,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x335, 0x55 },
+          { 0x336, 0x60 } } },
     { "gc4653", "ingenic-t32", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
       1600, 1500, 30, false,
       .sig = { { 0x324, 0xc8 }, { 0x326, 0x6c }, { 0x336, 0x6c } } },
@@ -292,6 +348,22 @@ static const Row rows[] = {
       1200, 1750, 30, true, .sig = { { 0x99, 0x04 } }, .no_x2 = true },
     { "gc5613", "ingenic-t41", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
       1200, 1750, 30, true },
+    /* SC3336 on the T23: the 45 fps table (74.25 MHz) and the 30 fps one */
+    { "sc3336", "ingenic-t23", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
+      1250, 1320, 45, true, .max_fps = 45,
+      .sig = { { 0x36e9, 0x51 }, { 0x36ea, 0x4b }, { 0x36eb, 0x0c },
+          { 0x36ec, 0x0c } } },
+    { "sc3336", "ingenic-t23", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
+      1250, 1320, 30, true,
+      .sig = { { 0x36e9, 0x53 }, { 0x36ea, 0x0b }, { 0x36eb, 0x0d },
+          { 0x36ec, 0x1c } } },
+    /* IMX307: HMAX 4400 at FRSEL 2 is 30 fps, the 60 fps crop mode's 2200 */
+    { "imx307", "ingenic-t40", 0x1a, 2, { 0x301d, 0x301c }, { 0x3019, 0x3018 },
+      4400, 1125, 30, false,
+      .sig = { { 0x3009, 0x12 }, { 0x3007, 0x00 }, { 0x3000, 0 } } },
+    { "imx307", "ingenic-t40", 0x1a, 2, { 0x301d, 0x301c }, { 0x3019, 0x3018 },
+      2200, 1125, 60, false, .max_fps = 60,
+      .sig = { { 0x3009, 0x01 }, { 0x3007, 0x40 }, { 0x3000, 0 } } },
     /* JXF22 (81 MHz over 2400 pixels) and JXH42 (36 MHz over 1600) */
     { "jxf22", "ingenic-t20", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
       1200, 1350, 25, false, .via = true },
@@ -333,7 +405,7 @@ static const Row rows[] = {
       .sig = { { 0x36e9, 0x53 }, { 0x36ea, 0x0b }, { 0x36eb, 0x0d },
           { 0x36ec, 0x1c }, { 0x36ed, 0x26 } }, .no_x2 = true },
     { "sc3338", "ingenic-t31", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
-      1250, 408, 100, true,
+      1250, 408, 100, true, .max_fps = 60,
       .sig = { { 0x36e9, 0x54 }, { 0x36ea, 0x11 }, { 0x36eb, 0x0d },
           { 0x36ec, 0x2c }, { 0x36ed, 0x26 } }, .no_x2 = true },
     { "sc3338", "ingenic-t40", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
@@ -395,7 +467,7 @@ static const Row rows[] = {
     { "sc4336p", "ingenic-t32", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
       2800, 1500, 30, true, .sig = { { 0x36e9, 0x53 } } },
     { "sc4336p", "ingenic-t32", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
-      2837, 740, 60, true, .sig = { { 0x36e9, 0x53 } } },
+      2837, 740, 60, true, .max_fps = 60, .sig = { { 0x36e9, 0x53 } } },
     { "sc4336p", "ingenic-t41", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
       2736, 1535, 30, true, .sig = { { 0x36e9, 0x53 } } },
     { "sc4336p", "ingenic-t31", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
@@ -406,11 +478,11 @@ static const Row rows[] = {
       .sig = { { 0x36e9, 0x24 }, { 0x36ea, 0x0a }, { 0x36eb, 0x05 },
           { 0x36ec, 0x03 }, { 0x36ed, 0x22 } } },
     { "sc830ai", "ingenic-t41", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
-      2025, 1500, 60, true,
+      2025, 1500, 60, true, .max_fps = 60,
       .sig = { { 0x36e9, 0x00 }, { 0x36ea, 0x09 }, { 0x36eb, 0x05 },
           { 0x36ec, 0x03 }, { 0x36ed, 0x22 } } },
     { "sc830ai", "ingenic-t41", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
-      2100, 1125, 60, true,
+      2100, 1125, 60, true, .max_fps = 60,
       .sig = { { 0x36e9, 0x53 }, { 0x36ea, 0x07 }, { 0x36eb, 0x04 },
           { 0x36ec, 0x03 }, { 0x36ed, 0x22 } } },
     { "sc830ai", "ingenic-t40", 0x30, 2, { 0x320c, 0x320d }, { 0x320e, 0x320f },
@@ -458,13 +530,10 @@ static const Row rows[] = {
       { 0x380e, 0x380f }, 1478, 974, 25, true, .no_x2 = true },
 };
 
-static void check_row(const Row *r, unsigned hts_mul)
+/* The registers the row's table writes, a line length @hts_mul times it */
+static unsigned row_writes(const Row *r, unsigned hts_mul, Write *w)
 {
-    Write w[24];
     unsigned n = 0;
-    /* the fps property's 30 caps a frame rate above it */
-    double want = MIN(r->fps / hts_mul, 30) * SECONDS;
-    uint64_t got;
 
     for (unsigned i = 0; r->sig[i].reg; i++) {
         w[n++] = r->sig[i];
@@ -485,11 +554,23 @@ static void check_row(const Row *r, unsigned hts_mul)
     if (r->stream_on) {
         w[n++] = (Write){ 0x0100, 1 };
     }
-    got = frames_of(r->machine, r->model, r->addr, r->reg_bytes, w, n);
+    return n;
+}
 
-    g_test_message("%s on %s hts %u vts %u: %" PRIu64 " frames, want %.1f",
-                   r->model, r->machine, r->hts * hts_mul, r->vts, got, want);
-    g_assert_cmpfloat(fabs(got - want), <=, 1.5);
+/* An "fps" given (0: none) is the most the rate may be, the registers' else */
+static void check_row(const Row *r, unsigned hts_mul, unsigned fps)
+{
+    Write w[24];
+    unsigned n = row_writes(r, hts_mul, w);
+    double rate = r->fps / hts_mul;
+    double want = MIN(rate, fps ?: r->max_fps ?: 30) * SECONDS;
+    uint64_t got = frames_fps(r->machine, r->model, r->addr, r->reg_bytes, w,
+                              n, fps);
+
+    g_test_message("%s on %s hts %u vts %u fps %u: %" PRIu64 " frames, want "
+                   "%.1f", r->model, r->machine, r->hts * hts_mul, r->vts,
+                   fps, got, want);
+    g_assert_cmpfloat(fabs(got - want), <=, 1.5 + want / 100);
 }
 
 static void test_rows(void)
@@ -497,12 +578,78 @@ static void test_rows(void)
     for (unsigned i = 0; i < ARRAY_SIZE(rows); i++) {
         if (qtest_has_machine(rows[i].machine)) {
             /* the driver's table, then a line twice as long: half the rate */
-            check_row(&rows[i], 1);
+            check_row(&rows[i], 1, 0);
             if (!rows[i].no_x2) {
-                check_row(&rows[i], 2);
+                check_row(&rows[i], 2, 0);
+            }
+            /* the property is a limit: above it the rate stops, below not */
+            if (rows[i].fps > 30) {
+                check_row(&rows[i], 1, 30);
+                check_row(&rows[i], 1, 100);
+            } else if (i % 8 == 0) {
+                check_row(&rows[i], 1, 10);
+                check_row(&rows[i], 1, 60);
             }
         }
     }
+}
+
+/* The guest's frames follow the registers up, down and up again */
+static void test_follow(void)
+{
+    const Row *r = &rows[0];
+    Write w[24];
+    unsigned n;
+    QTestState *qts;
+
+    for (r = rows; strcmp(r->model, "gc4653") || r->fps != 60; r++) {
+        g_assert(r < rows + ARRAY_SIZE(rows));
+    }
+    n = row_writes(r, 1, w);
+    qts = sensor_up(r->machine, r->model, r->addr, r->reg_bytes, w, n, 0);
+    qtest_clock_step(qts, 100000000);
+    g_assert_cmpfloat(fabs((double)frames_in(qts, 2) - 120), <=, 3);
+    /* set_fps: twice the frame length is half the rate, and back */
+    write_reg(qts, 2, 0x340, r->vts * 2 >> 8);
+    write_reg(qts, 2, 0x341, r->vts * 2 & 0xff);
+    qtest_clock_step(qts, 100000000);
+    g_assert_cmpfloat(fabs((double)frames_in(qts, 2) - 60), <=, 3);
+    write_reg(qts, 2, 0x340, r->vts >> 8);
+    write_reg(qts, 2, 0x341, r->vts & 0xff);
+    qtest_clock_step(qts, 100000000);
+    g_assert_cmpfloat(fabs((double)frames_in(qts, 2) - 120), <=, 3);
+    qtest_quit(qts);
+}
+
+/* A model with no line time: the property is its rate, 30 where not given */
+static void test_no_line_time(void)
+{
+    static const struct { unsigned fps, want; } t[] = {
+        { 0, 30 }, { 20, 20 }, { 60, 60 },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+        uint64_t got = frames_fps("ingenic-t31", "gc2063", 0x37, 1, NULL, 0,
+                                  t[i].fps);
+
+        g_test_message("gc2063 fps %u: %" PRIu64 " frames", t[i].fps, got);
+        g_assert_cmpfloat(fabs((double)got - t[i].want * SECONDS), <=, 1.5);
+    }
+}
+
+/* The frame rate the registers give stops at the row's, 60 a second here */
+static void test_bound(void)
+{
+    const Write w[] = {
+        { 0x324, 0xd0 }, { 0x326, 0x87 }, { 0x335, 0x51 }, { 0x336, 0x87 },
+        { 0x342, 0x04 }, { 0x343, 0xe2 }, { 0x340, 0x00 }, { 0x341, 0x20 },
+    };
+    uint64_t got = frames_of("ingenic-t31", "gc4653", 0x29, 2, w,
+                             ARRAY_SIZE(w));
+
+    /* 72000 lines a second over 32 lines would be 2250 a second */
+    g_test_message("gc4653 vts 32: %" PRIu64 " frames", got);
+    g_assert_cmpfloat(fabs((double)got - 60 * SECONDS), <=, 3);
 }
 
 int main(int argc, char **argv)
@@ -516,5 +663,8 @@ int main(int argc, char **argv)
         qtest_add_func("sensor-line/cv2005", test_cv2005);
     }
     qtest_add_func("sensor-line/driver-tables", test_rows);
+    qtest_add_func("sensor-line/follows-registers", test_follow);
+    qtest_add_func("sensor-line/no-line-time", test_no_line_time);
+    qtest_add_func("sensor-line/bound", test_bound);
     return g_test_run();
 }

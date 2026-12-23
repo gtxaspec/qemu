@@ -115,7 +115,7 @@ struct ImageSensorState {
 
     char *model_name;
     const ImageSensorModel *model;
-    uint32_t fps;
+    uint32_t fps;               /* "fps": the most it runs at, 0: no limit */
     uint32_t input;             /* the video input it feeds */
     bool noise;                 /* over the scene's luma, each frame anew */
     bool sensor_noise;          /* per Bayer sample, as a sensor's */
@@ -260,10 +260,15 @@ bool image_sensor_streaming(ImageSensorState *s);
  */
 uint32_t image_sensor_line_rate(ImageSensorState *s, ImageSensorRawPart part);
 /*
- * The time between frames: the sensor's fps, longer where the registers the
- * guest has written (frame length over line rate) give a lower frame rate
+ * The time between frames: the registers the guest has written (frame length
+ * over line rate) give it, for a model that has a line_time and a mode that
+ * matches, up to the rate that mode's row is set for (30 a second where it
+ * is not set above that). Else 1/30 s. A given "fps" is the
+ * shortest it gets: the frame rate never exceeds it.
  */
 int64_t image_sensor_frame_ns(ImageSensorState *s, ImageSensorRawPart part);
+/* The frame rate that is, rounded, at least 1 */
+uint32_t image_sensor_fps(ImageSensorState *s, ImageSensorRawPart part);
 
 /* In its two-exposure WDR mode */
 bool image_sensor_wdr(ImageSensorState *s);

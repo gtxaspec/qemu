@@ -11,10 +11,11 @@
  *
  * The IDs are what the vendor drivers' sensor_detect() reads.
  *
- * It is also the camera: the scene it sees, at "fps" frames a second (fewer
- * where the registers the guest wrote give a longer frame, for the parts that
- * have a line_time), is what the SoC's video input takes in, rendered as the
- * ISP puts it out.
+ * It is also the camera: the scene it sees, at the rate the registers the
+ * guest wrote give (for a part's line_time rows that are set for it, up to
+ * the rate of the row's mode, else 30, as before a mode is written), is what
+ * the SoC's video input takes in, rendered as the ISP puts it out. An "fps"
+ * given is the most it runs at.
  * A board with several sensors gives each its "input", the VIC (or the
  * MIPI switch's port) it feeds: input 1 sees the scene mirrored, 2 upside
  * down and 3 both, so that a stream shows which sensor it came from.
@@ -1114,6 +1115,9 @@ struct ImageSensorRaw {
  */
 #define IMAGE_SENSOR_LINE_SIG 9
 
+/* The frame rate where no "fps" is given and no registers settle one */
+#define IMAGE_SENSOR_FPS 30
+
 typedef struct ImageSensorLineMode {
     ImageSensorRawPart part;    /* only this part's driver; NONE: any */
     uint32_t hts;
@@ -1126,6 +1130,12 @@ typedef struct ImageSensorLineMode {
      * rate above (a load's, the driver's lines x fps) is not it; 0: it
      */
     uint32_t frame_rate;
+    /*
+     * The frame rate the mode runs at the most, from its driver's table:
+     * the registers give no more than that. 0: 30, a row not checked for
+     * the rates above it (an "fps" given still limits the rate)
+     */
+    uint16_t max_fps;
 } ImageSensorLineMode;
 
 typedef struct ImageSensorLineTime {
@@ -1482,6 +1492,7 @@ static const ImageSensorModel image_sensor_models[] = {
     { "sc3336",  0x30, 2, 0,     { { 0x3107, 0xcc }, { 0x3108, 0x41 } },
       0x0100, 0x01,
       .lines = 1632, .lines_fps = 25,
+      .line_time = &image_sensor_sc3336_line,
       .exposure = &image_sensor_sc3336_exposure,
       .bayer = IMAGE_SENSOR_BGGR },
     { "sc3338",  0x30, 2, 0,     { { 0x3107, 0xcc }, { 0x3108, 0x41 } },
@@ -1961,7 +1972,8 @@ static uint32_t image_sensor_lines(ImageSensorState *s, const uint16_t *it)
  */
 static uint32_t image_sensor_line_time_rate(ImageSensorState *s,
                                             ImageSensorRawPart part,
-                                            uint32_t *frame_rate)
+                                            uint32_t *frame_rate,
+                                            uint32_t *max_fps)
 {
     const ImageSensorLineTime *lt = s->model->line_time;
     uint32_t hts = 0;
@@ -1982,6 +1994,9 @@ static uint32_t image_sensor_line_time_rate(ImageSensorState *s,
         }
         if (!m->any_sig && k < lt->nsig) {
             continue;
+        }
+        if (max_fps) {
+            *max_fps = m->max_fps ?: IMAGE_SENSOR_FPS;
         }
         if (frame_rate) {
             *frame_rate = hts && m->hts ?
@@ -2032,7 +2047,7 @@ uint32_t image_sensor_line_rate(ImageSensorState *s, ImageSensorRawPart part)
         s->part = part;
     }
     if (m && m->line_time) {
-        rate = image_sensor_line_time_rate(s, part, NULL);
+        rate = image_sensor_line_time_rate(s, part, NULL, NULL);
         if (rate) {
             return rate;
         }
@@ -2043,9 +2058,10 @@ uint32_t image_sensor_line_rate(ImageSensorState *s, ImageSensorRawPart part)
 int64_t image_sensor_frame_ns(ImageSensorState *s, ImageSensorRawPart part)
 {
     const ImageSensorLineTime *lt = s->model ? s->model->line_time : NULL;
-    int64_t ns = NANOSECONDS_PER_SECOND / s->fps;
+    int64_t floor_ns = s->fps ? NANOSECONDS_PER_SECOND / s->fps : 0;
+    int64_t ns = floor_ns ?: NANOSECONDS_PER_SECOND / IMAGE_SENSOR_FPS;
     uint64_t vts = 0;
-    uint32_t rate = 0;
+    uint32_t rate = 0, max_fps = IMAGE_SENSOR_FPS;
 
     if (part != IMAGE_SENSOR_PART_NONE) {
         s->part = part;
@@ -2055,11 +2071,23 @@ int64_t image_sensor_frame_ns(ImageSensorState *s, ImageSensorRawPart part)
     }
     vts = (s->regs[lt->vts[0]] << 8 | s->regs[lt->vts[1]]) *
           (lt->vts_mul ?: 1);
-    image_sensor_line_time_rate(s, part, &rate);
+    image_sensor_line_time_rate(s, part, &rate, &max_fps);
     if (!vts || !rate) {
         return ns;
     }
-    return MAX(ns, (int64_t)(vts * NANOSECONDS_PER_SECOND / rate));
+    ns = vts * NANOSECONDS_PER_SECOND / rate;
+    /*
+     * An "fps" given is the limit; else the registers rule, to the rate the
+     * mode they matched is audited for (30 where it is not)
+     */
+    return MAX(ns, floor_ns ?: NANOSECONDS_PER_SECOND / max_fps);
+}
+
+uint32_t image_sensor_fps(ImageSensorState *s, ImageSensorRawPart part)
+{
+    int64_t ns = image_sensor_frame_ns(s, part);
+
+    return MAX(1, (NANOSECONDS_PER_SECOND + ns / 2) / ns);
 }
 
 bool image_sensor_exposure_modelled(ImageSensorState *s)
@@ -2262,7 +2290,7 @@ static double image_sensor_exposure(ImageSensorState *s, double *lines_out)
 /* The light at frame @frame, a ramp's way along, in percent */
 static uint32_t image_sensor_light_at(ImageSensorState *s, uint64_t frame)
 {
-    uint64_t span = (uint64_t)s->light_secs * s->fps;
+    uint64_t span = (uint64_t)s->light_secs * image_sensor_fps(s, s->part);
     uint64_t gone;
 
     if (!s->ramping) {
@@ -3585,7 +3613,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
     g_autofree uint8_t *ramp = g_malloc(w * 2);
     uint64_t t = s->motion ? frame : 0;
     uint32_t stripe = MAX(w / 64, 2);
-    uint32_t x0 = t * w / (2 * s->fps) % w;
+    uint32_t x0 = t * w / (2 * image_sensor_fps(s, s->part)) % w;
     uint32_t bars_h = h * 2 / 3;
     uint8_t lut[256], clut[256];
     double vis, ir, amb, it, fuse = 0;
@@ -3682,7 +3710,7 @@ static void image_sensor_draw(ImageSensorState *s, uint64_t frame, uint32_t w,
     if (s->object) {
         /* across and back every 4 seconds, in the ramp's middle */
         uint32_t side = MAX(h / 6, 4) & ~1;
-        uint64_t span = 2 * s->fps, at = t % (2 * span);
+        uint64_t span = 2 * image_sensor_fps(s, s->part), at = t % (2 * span);
         uint32_t ox = (at < span ? at : 2 * span - at) * (w - side) / span;
         uint32_t oy = (bars_h + (h - bars_h - side) / 2) & ~1;
         bool mapped = expose && !s->noise && !band;
@@ -3971,10 +3999,6 @@ static void image_sensor_realize(DeviceState *dev, Error **errp)
             return;
         }
         s->bayer = i;
-    }
-    if (!s->fps) {
-        error_setg(errp, "image-sensor: fps must be at least 1");
-        return;
     }
     if (s->input >= IMAGE_SENSOR_INPUTS) {
         error_setg(errp, "image-sensor: input must be below %d",
@@ -4339,7 +4363,7 @@ static const VMStateDescription vmstate_image_sensor = {
 
 static const Property image_sensor_props[] = {
     DEFINE_PROP_STRING("model", ImageSensorState, model_name),
-    DEFINE_PROP_UINT32("fps", ImageSensorState, fps, 30),
+    DEFINE_PROP_UINT32("fps", ImageSensorState, fps, 0),
     DEFINE_PROP_UINT32("input", ImageSensorState, input, 0),
     DEFINE_PROP_BOOL("noise", ImageSensorState, noise, false),
     DEFINE_PROP_BOOL("sensor-noise", ImageSensorState, sensor_noise, false),

@@ -663,8 +663,10 @@ static void t20_isp_channel(IngenicT20IspState *s, ImageSensorState *sensor,
         if (ingenic_frame_tap_on(&s->tap)) {
             g_autofree char *name = g_strdup_printf("isp-0-%u", n / 2);
 
-            ingenic_frame_tap_nv12(&s->tap, name, sensor->fps, nv12, w, h, 0,
-                                   0, w, h);
+            ingenic_frame_tap_nv12(&s->tap, name,
+                                   image_sensor_fps(sensor,
+                                                    IMAGE_SENSOR_PART_APICAL),
+                                   nv12, w, h, 0, 0, w, h);
         }
         t20_isp_plane(s->writer[n].base_curr, R(y + WR_LINE), nv12, w, h);
         if (chroma) {
