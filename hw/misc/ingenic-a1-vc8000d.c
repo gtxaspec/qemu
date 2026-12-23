@@ -98,6 +98,15 @@
 #define STALL_NS        (544 * 1000)
 
 /*
+ * The cache channel (0x2020 bit 0) of an A1N clears 1 to 20 us after the
+ * core's enable bit: about 1 us in half of the jobs (it is already clear at
+ * the first read), 10 to 25 us in the rest (mean 8.3 us of 12000 jobs, the
+ * host-scheduling outliers past 100 us left out). A fixed time of that mean
+ * keeps a chain's total as long as the silicon's on average.
+ */
+#define CACHE_STALL_NS  (8 * 1000)
+
+/*
  * A job's time on a bench A1N, its enable bit set to clear (medians): the
  * larger of the picture's, in ps a coded pixel, and the stream's, in ps a
  * byte. H.264 640x368: P 498 us, an 84 KB IDR 1130 us. H.265 640x360: P
@@ -385,13 +394,12 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
             break;
         case OP_STALL:
             if (!(w[0] & STALL_CORE) && !s->job) {
-                /*
-                 * The cache channel's, as each job shuts it. An A1N gets
-                 * from a job's stall to the next buffer in the core's own
-                 * time within some 40 us, so this one takes none here.
-                 */
-                addr += 8;
-                break;
+                /* The cache channel's, as each job shuts it */
+                s->resume = addr + 8;
+                s->stalled = true;
+                vc8000d_arm(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                            CACHE_STALL_NS);
+                return false;
             }
             s->resume = addr + 8;
             s->stalled = true;

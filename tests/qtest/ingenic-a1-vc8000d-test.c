@@ -449,7 +449,7 @@ static void test_halt(void)
 
 /*
  * libimp ends a job with a stall on the cache channel too, after it shuts
- * it: the job takes its time once
+ * it: the job takes its time, and the channel 8 us more
  */
 static void test_cache_stall(void)
 {
@@ -467,6 +467,10 @@ static void test_cache_stall(void)
     qtest_writel(qts, VCMD + 0x50, RAM);
     qtest_writel(qts, VCMD + 0x40, 0x01);
     qtest_clock_step(qts, 543999);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    qtest_clock_step(qts, 1);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    qtest_clock_step(qts, 7999);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
     qtest_clock_step(qts, 1);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
