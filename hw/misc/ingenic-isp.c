@@ -2929,6 +2929,11 @@ static void isp_lines(IngenicIspState *s)
             s->step_waits = false;
             timer_mod(s->step_timer, s->served_at + ISP_STEP_GAP);
         }
+        if (s->start_waits && !s->gated) {
+            s->start_waits = false;
+            s->start_at = s->served_at + ISP_STEP_GAP;
+            timer_mod(s->start_timer, s->start_at);
+        }
     }
 }
 
@@ -3009,12 +3014,28 @@ static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits)
     }
 }
 
-/* The T31's frame start, due a while after the VIC's bit */
+/*
+ * The T31's frame start, due a while after the VIC's bit. On the part nothing
+ * waits here: its handler has served the VIC long before. This is for a slow
+ * host's guest, which may take longer than that; with both bits pending the
+ * INTC gives it the core's line, whose handler clears the VIC's bit too, and
+ * the VIC's interrupt is never taken. So the start waits until the VIC is
+ * served, no longer than a step does (isp_step_timer()). A guest in time gets
+ * it when the part does, and a late one no later than it would have taken it,
+ * but for ISP_STEP_GAP. The bit is all that waits: the frame is made by then.
+ */
 static void isp_start_timer(void *opaque)
 {
     IngenicIspState *s = opaque;
     const IngenicIspLayout *l = isp_layout(s);
 
+    if (!s->start_waits && (s->vic_level & 1)) {
+        s->start_waits = true;
+        s->start_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ISP_STEP_WAIT;
+        timer_mod(s->start_timer, s->start_at);
+        return;
+    }
+    s->start_waits = false;
     s->start_at = -1;
     isp_raise(s, l->pipe[0].int_sta, l->int_frame_start);
     isp_update(s);
@@ -11741,6 +11762,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
             /* the last frame's, still waiting */
             isp_raise(s, pipe->int_sta, l->int_frame_start);
         }
+        s->start_waits = false;
         s->start_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       l->start_us * SCALE_US;
         if (!s->gated) {
@@ -12198,6 +12220,7 @@ static void isp_vic_stop(IngenicIspState *s, int vic)
         /* nor does the core start a frame of which it gets no more */
         timer_del(s->start_timer);
         s->start_at = -1;
+        s->start_waits = false;
     }
     if (vic < isp_layout(s)->pipes) {
         s->msca_busy_at[vic] = 0;
@@ -13842,6 +13865,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->late_pending = s->late_ch0 = s->defer_done = false;
     timer_del(s->start_timer);
     s->start_at = -1;
+    s->start_waits = false;
     isp_steps_stop(s, true);
     s->hold_stats = false;
     s->held_stats = 0;

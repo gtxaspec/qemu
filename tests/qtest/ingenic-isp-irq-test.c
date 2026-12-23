@@ -102,7 +102,14 @@ static void test_start(void)
     qtest_writel(qts, ISP + VIC_CTRL, 1);
     g_assert_cmphex(qtest_readl(qts, ISP + VIC_STA) & 1, ==, 1);
     g_assert_cmphex(sta(qts), ==, 0);
-    qtest_clock_step(qts, 2 * MS);
+    /* served just in time: the start is at its own */
+    qtest_clock_step(qts, 700 * US);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    qtest_clock_step(qts, 6 * US);
+    g_assert_cmphex(sta(qts), ==, 0);
+    qtest_clock_step(qts, US);
+    g_assert_cmphex(sta(qts), ==, FRAME_START);
+    qtest_clock_step(qts, 2 * MS - 707 * US);
     g_assert_cmphex(sta(qts), ==, FRAME_START);
     qtest_clock_step(qts, END_NS - 2 * MS - US);
     g_assert_cmphex(sta(qts), ==, FRAME_START);
@@ -118,9 +125,9 @@ static void test_end(void)
     QTestState *qts = start();
 
     qtest_writel(qts, ISP + VIC_CTRL, 1);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
     qtest_clock_step(qts, 2 * MS);
     qtest_writel(qts, ISP + INT_CLR, sta(qts));
-    qtest_writel(qts, ISP + VIC_CLR, 1);
     qtest_clock_step(qts, END_NS - 2 * MS - US);
     g_assert_cmphex(sta(qts), ==, 0);
     qtest_clock_step(qts, US);
@@ -132,6 +139,48 @@ static void test_end(void)
     /* the next frame: the VIC's bit first, again */
     qtest_clock_step(qts, FRAME_NS - END_NS - END_US * US);
     g_assert_cmphex(qtest_readl(qts, ISP + VIC_STA) & 1, ==, 1);
+    g_assert_cmphex(sta(qts), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * A handler late with the VIC's interrupt: the core's frame start waits for
+ * it, so that both are taken, but no longer than 2 ms
+ */
+static void test_start_late(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    qtest_clock_step(qts, 1500 * US);
+    g_assert_cmphex(qtest_readl(qts, ISP + VIC_STA) & 1, ==, 1);
+    g_assert_cmphex(sta(qts), ==, 0);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    qtest_clock_step(qts, 49 * US);
+    g_assert_cmphex(sta(qts), ==, 0);
+    qtest_clock_step(qts, US);
+    g_assert_cmphex(sta(qts), ==, FRAME_START);
+    qtest_writel(qts, ISP + INT_CLR, FRAME_START);
+
+    /* the next frame's VIC interrupt is not served at all */
+    qtest_clock_step(qts, FRAME_NS - 1550 * US);
+    g_assert_cmphex(qtest_readl(qts, ISP + VIC_STA) & 1, ==, 1);
+    qtest_writel(qts, ISP + INT_CLR, ~0u);
+    qtest_clock_step(qts, 2706 * US);
+    g_assert_cmphex(sta(qts) & FRAME_START, ==, 0);
+    qtest_clock_step(qts, US);
+    g_assert_cmphex(sta(qts) & FRAME_START, ==, FRAME_START);
+
+    /* a VIC stopped as it waits: no frame start */
+    qtest_writel(qts, ISP + VIC_CTRL, 4);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    qtest_writel(qts, ISP + INT_CLR, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    qtest_clock_step(qts, MS);
+    qtest_writel(qts, ISP + VIC_CTRL, 4);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    qtest_clock_step(qts, 5 * MS);
     g_assert_cmphex(sta(qts), ==, 0);
     qtest_quit(qts);
 }
@@ -157,10 +206,10 @@ static void wait_status(QTestState *qts, const char *key, const char *busy)
 }
 
 /*
- * Saved while the frame start waits: the loading QEMU raises it, and not
- * at once
+ * Saved while the frame start waits, for its time or (@data) for the VIC's
+ * interrupt to be served: the loading QEMU raises it, and not at once
  */
-static void test_migrate(void)
+static void test_migrate(const void *data)
 {
     g_autofree char *path = g_strdup_printf("%s/ingenic-isp-irq-%d.state",
                                             g_get_tmp_dir(), getpid());
@@ -168,7 +217,7 @@ static void test_migrate(void)
     QTestState *src = start(), *dst;
 
     qtest_writel(src, ISP + VIC_CTRL, 1);
-    qtest_clock_step(src, 100 * US);
+    qtest_clock_step(src, data ? MS : 100 * US);
     g_assert_cmphex(sta(src), ==, 0);
     qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
     qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
@@ -179,7 +228,8 @@ static void test_migrate(void)
     wait_status(dst, "query-status", "inmigrate");
     qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
     g_assert_cmphex(sta(dst), ==, 0);
-    qtest_clock_step(dst, 2 * MS);
+    qtest_writel(dst, ISP + VIC_CLR, 1);
+    qtest_clock_step(dst, 3 * MS);
     g_assert_cmphex(sta(dst), ==, FRAME_START);
 
     qtest_quit(dst);
@@ -282,9 +332,9 @@ static void test_unserved(void)
 
     qtest_writel(qts, ISP + INT_EN, ~0u);
     qtest_writel(qts, ISP + VIC_CTRL, 1);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
     qtest_clock_step(qts, 2 * MS);
     qtest_writel(qts, ISP + INT_CLR, sta(qts));
-    qtest_writel(qts, ISP + VIC_CLR, 1);
     qtest_clock_step(qts, END_NS - 2 * MS + MS);
     g_assert_cmphex(sta(qts), ==, END_FIRST);
     qtest_clock_step(qts, FRAME_NS / 2);
@@ -933,7 +983,10 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/ingenic-isp-irq/t31/start", test_start);
     qtest_add_func("/ingenic-isp-irq/t31/end", test_end);
-    qtest_add_func("/ingenic-isp-irq/t31/migrate", test_migrate);
+    qtest_add_func("/ingenic-isp-irq/t31/start-late", test_start_late);
+    qtest_add_data_func("/ingenic-isp-irq/t31/migrate", NULL, test_migrate);
+    qtest_add_data_func("/ingenic-isp-irq/t31/migrate-late", (void *)true,
+                        test_migrate);
     qtest_add_func("/ingenic-isp-irq/t31/steps", test_steps);
     qtest_add_func("/ingenic-isp-irq/t31/late", test_late);
     qtest_add_func("/ingenic-isp-irq/t31/unserved", test_unserved);

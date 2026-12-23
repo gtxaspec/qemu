@@ -242,6 +242,7 @@ struct IngenicIspState {
     /* T31: the core's frame start, due a while after the VIC's bit */
     QEMUTimer *start_timer;
     int64_t start_at;                   /* when, or -1: none waits */
+    bool start_waits;                   /* for the guest to serve the VIC */
     bool hold_stats;                    /* a frame's statistics are made */
     uint32_t held_stats;                /* their bits, for its end */
     /* the status bits a frame's code raised, shown as isp_update() runs */
