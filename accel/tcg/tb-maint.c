@@ -897,10 +897,34 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
     CPUState *cpu;
 
     if (tb_cflags(tb) & CF_PCREL) {
+#ifndef CONFIG_USER_ONLY
+        uint32_t h = 0, step = 1;
+
+        /*
+         * A TB may be at any virtual address, but its offset in the page
+         * gives the low bits of the hash.
+         */
+        if (tb_page_addr0(tb) != -1) {
+            h = tb_jmp_cache_hash_func(tb_page_addr0(tb) & ~TARGET_PAGE_MASK) &
+                TB_JMP_ADDR_MASK;
+            step = TB_JMP_PAGE_SIZE;
+        }
+
+        CPU_FOREACH(cpu) {
+            CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+            for (uint32_t i = h; i < TB_JMP_CACHE_SIZE; i += step) {
+                if (qatomic_read(&jc->array[i].tb) == tb) {
+                    qatomic_set(&jc->array[i].tb, NULL);
+                }
+            }
+        }
+#else
         /* A TB may be at any virtual address */
         CPU_FOREACH(cpu) {
             tcg_flush_jmp_cache(cpu);
         }
+#endif
     } else {
         uint32_t h = tb_jmp_cache_hash_func(tb->pc);
 

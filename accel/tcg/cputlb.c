@@ -135,9 +135,17 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
         return;
     }
 
+    /*
+     * Other pages share these slots: leave their TBs, or a guest that
+     * refills its TLB often keeps emptying the cache.
+     */
     i0 = tb_jmp_cache_hash_page(page_addr);
     for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+        /* 32 bits: the page before page 0 may be a 32-bit guest's last */
+        if (!((uint32_t)(jc->array[i0 + i].pc ^ page_addr) &
+              TARGET_PAGE_MASK)) {
+            qatomic_set(&jc->array[i0 + i].tb, NULL);
+        }
     }
 }
 
