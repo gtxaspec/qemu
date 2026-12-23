@@ -319,9 +319,41 @@ static void remap(Model *m, GRand *r, int asid, int pair)
     }
 }
 
+static void op_read(Model *m, int pair)
+{
+    op(m, OP_READ, VA + pair * 0x2000, 0, 0);
+    log_word(m, m->data[m->map[0][pair][0]]);
+}
+
+/*
+ * In a TLB just flushed, flush one page, let the refills go once round the
+ * other entries and on to the first ones, then flush all of it: that writes
+ * what is there already to the entry the first flush left, and the entries
+ * the refills replaced must go, too.
+ */
+static void flush_twice(Model *m, const Part *part, GRand *r)
+{
+    op(m, OP_ALL, part->entries, part->inval, 0);
+    for (int p = 0; p < 10; p++) {
+        op_read(m, p);
+    }
+    remap(m, r, 0, 8);
+    op(m, OP_PAGE, VA + 8 * 0x2000, part->inval, 0);
+    for (int p = 10; p < 10 + 32 - 10 + 4; p++) {
+        op_read(m, p);
+    }
+    for (int p = 0; p < 4; p++) {
+        remap(m, r, 0, p);
+    }
+    op(m, OP_ALL, part->entries, part->inval, 0);
+    for (int p = 0; p < 4; p++) {
+        op_read(m, p);
+    }
+}
+
 static void model_run(Model *m, const Part *part, GRand *r)
 {
-    int asid = 0;
+    int asid = 0, span = NR_PAIRS;
 
     for (int a = 0; a < NR_ASIDS; a++) {
         for (int p = 0; p < NR_PAIRS - (a ? NR_GLOBAL : 0); p++) {
@@ -330,12 +362,18 @@ static void model_run(Model *m, const Part *part, GRand *r)
     }
     op(m, OP_ALL, part->entries, part->inval, 0);
     op(m, OP_ASID, 0, 0, 0);
+    flush_twice(m, part, r);
 
     for (int i = 0; i < NR_OPS; i++) {
         int n = g_rand_int_range(r, 0, 1000);
+        int pair;
+
+        /* few pages at times, so that a flush finds entries of the last one */
+        if (i % 1000 == 0) {
+            span = NR_PAIRS >> g_rand_int_range(r, 0, 6);
+        }
         /* some pages more often than others */
-        int pair = g_rand_int_range(r, 0, NR_PAIRS) >>
-                   (g_rand_boolean(r) ? 3 : 0);
+        pair = g_rand_int_range(r, 0, span) >> (g_rand_boolean(r) ? 3 : 0);
         int half = g_rand_int_range(r, 0, 2);
         int page = m->map[asid][pair][half];
         uint32_t va = VA + pair * 0x2000 + half * 0x1000;
@@ -362,10 +400,10 @@ static void model_run(Model *m, const Part *part, GRand *r)
 
             remap(m, r, a, pair);
             op(m, OP_PAGE, (va & ~0x1fff) | a, part->inval, 0);
-        } else if (n < 972) {
+        } else if (n < 972 || (span < NR_PAIRS && n < 985)) {
             for (int k = 0; k < 64; k++) {
                 remap(m, r, g_rand_int_range(r, 0, NR_ASIDS),
-                      g_rand_int_range(r, 0, NR_PAIRS));
+                      g_rand_int_range(r, 0, span));
             }
             op(m, OP_ALL, part->entries, part->inval, 0);
         } else if (n < 990) {

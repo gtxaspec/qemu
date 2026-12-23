@@ -402,9 +402,10 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
         (tlb->V1 && !V1) || (tlb->D1 && !D1) ||
         (!tlb->XI1 && XI1) || (!tlb->RI1 && RI1)) {
         r4k_drop_shadow_pair(env);
-        r4k_tlbwi_done(env, ftlb_idx < 0 ? tlb - env->tlb->mmu.r4k.tlb :
-                                           env->tlb->nb_tlb + ftlb_idx);
     }
+    /* Also if it writes what is there: a flush of the TLB may find that */
+    r4k_tlbwi_done(env, ftlb_idx < 0 ? tlb - env->tlb->mmu.r4k.tlb :
+                                       env->tlb->nb_tlb + ftlb_idx);
 
     r4k_invalidate_tlb(env, tlb, 0);
     r4k_fill_tlb(env, tlb);
