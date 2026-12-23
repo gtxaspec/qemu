@@ -712,8 +712,7 @@ static void test_engine_add(void)
  * weights are on the diagonal, 3 for the first group and 9 for the second
  * in msf_mode 0, so a sum is 3 * a + 9 * b of the two planes' features, and
  * 6 * a + 9 * b when the third MAC of the second tile reads the first group
- * again. Each plane has one F line, pixels 0-3, and only those are checked:
- * where a T41 reads a plane's second row is not modelled yet.
+ * again. Each plane has two F rows of 4 pixels, 0x39 apart.
  */
 static void test_engine_mac_bit1(void)
 {
@@ -726,10 +725,10 @@ static void test_engine_mac_bit1(void)
     static const uint8_t weight[2] = { 3, 9 };
     g_autofree NnProg *g = g_new0(NnProg, 1);
     g_autofree uint8_t *out = NULL;
-    uint8_t w[256], f[2][4][32];
+    uint8_t w[256], f[2][8][32];
 
     for (unsigned pl = 0; pl < 2; pl++) {
-        for (unsigned px = 0; px < 4; px++) {
+        for (unsigned px = 0; px < 8; px++) {
             for (unsigned c = 0; c < 32; c++) {
                 f[pl][px][c] = pl * 97 + px * 31 + c * 7 + 5;
             }
@@ -739,6 +738,9 @@ static void test_engine_mac_bit1(void)
     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
         add_word(g, NN_RWR, regs[i][0], regs[i][1]);
     }
+    add_word(g, NN_RWR, 0x58, 0);
+    add_word(g, NN_RWR, 0x59, 0x801);
+    add_word(g, NN_RWR, 0x5a, 1);
     add(g, NN_CMD, 0x60);
     add_word(g, NN_RWR, 0x5c, 0);
     for (unsigned t = 0; t < 2; t++) {
@@ -752,11 +754,11 @@ static void test_engine_mac_bit1(void)
             }
         }
     }
-    /* F: a plane is 128 pixels on (0x37), 4 to a line, one line each */
-    for (unsigned pl = 0; pl < 2; pl++) {
-        add_word(g, NN_RWR, 0x50, pl * 32);
-        memcpy(add(g, NN_DWR, 0x20)->data, f[pl][0], 64);
-        memcpy(add(g, NN_DWR, 0x20)->data, f[pl][2], 64);
+    /* F: a plane is 128 pixels on (0x37), a row 16 (0x39), 4 to a line */
+    for (unsigned px = 0; px < 16; px += 4) {
+        add_word(g, NN_RWR, 0x50, px / 8 * 32 + px % 8);
+        memcpy(add(g, NN_DWR, 0x20)->data, f[px / 8][px % 8], 64);
+        memcpy(add(g, NN_DWR, 0x20)->data, f[px / 8][px % 8 + 2], 64);
     }
     /* both planes in one MAC: 0x3c is 0, the count is 0x3d's */
     add_word(g, NN_RWR, 0x30, 0);
@@ -776,7 +778,7 @@ static void test_engine_mac_bit1(void)
         add(g, NN_DRD, i);
     }
     out = nn_read_on("ingenic-t41", g, 2048);
-    for (unsigned i = 0; i < 128; i++) {
+    for (unsigned i = 0; i < 256; i++) {
         int a = f[0][i / 32][i % 32], b = f[1][i / 32][i % 32];
 
         g_assert_cmpint((int32_t)ldl_le_p(&out[4 * i]), ==, 3 * a + 9 * b);
@@ -1635,6 +1637,48 @@ static void test_engine_f_wfcw_invert(void)
 }
 
 /*
+ * Issue 23: with 0x5a = 0 the words an earlier program left run, and one of
+ * them, for the last of 4 lines, has bit 10. Plane 1's second row then reads
+ * with its top bits inverted, here 5 + 9 * (37 ^ 0x80), as a T41LQ has it.
+ */
+static void test_engine_f_wfcw_leftover(void)
+{
+    static const uint16_t prog[] = {
+        0x801, 0x801, 0x801, 0xc01, 0x801, 0x801, 0x801, 0x801,
+        0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+    static const uint8_t line[4] = { 0, 4, 32, 36 }, data[4] = { 5, 5, 37, 37 };
+    g_autofree NnProg *g = nn_wfcw_start(prog);
+    g_autofree uint8_t *out = NULL;
+
+    /* W entry 4: the second plane's weights, 9 */
+    add_word(g, NN_RWR, 0x5c, 4);
+    for (unsigned k = 0; k < 2; k++) {
+        NnRec *r = add(g, NN_DWR, 0x00);
+
+        for (unsigned c = 0; c < 8; c++) {
+            r->data[c * 8 + c / 4] = (9 >> (2 * k) & 3) << (2 * (c % 4));
+        }
+        add(g, NN_DWR, 0x07);
+    }
+    add_word(g, NN_RWR, 0x37, 0x20);
+    add_word(g, NN_RWR, 0x39, 0x10);
+    add_word(g, NN_RWR, 0x3c, 1);
+    nn_wfcw_go(g, 0);
+    for (unsigned i = 0; i < 4; i++) {
+        add_word(g, NN_RWR, 0x50, line[i]);
+        memset(add(g, NN_DWR, 0x20)->data, data[i], 64);
+        memset(add(g, NN_DWR, 0x20)->data, data[i], 64);
+    }
+    nn_pairs_read(g, 0);
+    out = nn_read_on("ingenic-t41", g, 1024);
+    for (unsigned p = 0; p < 8; p++) {
+        g_assert_cmpint(ldl_le_p(&out[p * 128]), ==,
+                        5 + 9 * (p < 4 ? 37 : 37 ^ 0x80));
+    }
+}
+
+/*
  * 0x48 and 0x49 order QSUM's output: nibble k names the pixel that place k
  * of the 8 takes. Venus 0.1.2.5 sets 0x5410 and 0x7632 for a layer with
  * 8-bit outputs and no table (the 3x3 convolution before a residual add of
@@ -1789,6 +1833,8 @@ int main(int argc, char **argv)
                    test_engine_f_wfcw_vmstate);
     qtest_add_func("ingenic/nna/engine/f-wfcw-invert",
                    test_engine_f_wfcw_invert);
+    qtest_add_func("ingenic/nna/engine/f-wfcw-leftover",
+                   test_engine_f_wfcw_leftover);
     qtest_add_func("ingenic/nna/engine/out-order", test_engine_out_order);
     return g_test_run();
 }
