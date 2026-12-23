@@ -510,15 +510,36 @@ static void avpu_block_qps(IngenicAvpuJob *j)
     j->pic.block_qp = j->qps;
 }
 
+bool ingenic_enc_in_ram(hwaddr addr, hwaddr len)
+{
+    hwaddr xlat, l = len;
+    MemoryRegion *mr;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, addr, &xlat, &l,
+                                 false, MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && l == len;
+}
+
+static size_t avpu_ylen(const IngenicAvpuJob *j)
+{
+    return (size_t)j->stride * j->pic.height;
+}
+
+static size_t avpu_uvlen(const IngenicAvpuJob *j)
+{
+    uint32_t cstride = j->jpeg ? j->cstride : j->stride;
+
+    return (size_t)cstride * ((j->pic.height + 1) / 2);
+}
+
 /*
  * The picture from memory, as the core reads it: during the job, and not
  * while START's store holds up the guest's CPU
  */
 static void avpu_fetch(IngenicAvpuJob *j)
 {
-    uint32_t cstride = j->jpeg ? j->cstride : j->stride;
-    size_t ylen = (size_t)j->stride * j->pic.height;
-    size_t uvlen = (size_t)cstride * ((j->pic.height + 1) / 2);
+    size_t ylen = avpu_ylen(j), uvlen = avpu_uvlen(j);
 
     j->y = g_malloc(ylen);
     j->uv = g_malloc(uvlen);
@@ -531,7 +552,9 @@ static void avpu_fetch(IngenicAvpuJob *j)
 static void avpu_code(IngenicAvpuJob *j)
 {
     if (!j->y) {
+        rcu_register_thread();          /* the pool's threads are not */
         avpu_fetch(j);
+        rcu_unregister_thread();
     }
     if (j->jpeg) {
         j->codes = ingenic_avpu_jpeg_encode(j->y, j->stride, j->uv,
@@ -1176,6 +1199,10 @@ static void avpu_submit(IngenicAvpuState *s, IngenicAvpuJob *j)
     int64_t ns = s->silicon_time ? avpu_silicon_ns(s, j) : 0;
 
     trace_ingenic_avpu_start(j->core, j->pic.width, j->pic.height);
+    if (!j->y && !(ingenic_enc_in_ram(j->src_y, avpu_ylen(j)) &&
+                   ingenic_enc_in_ram(j->src_uv, avpu_uvlen(j)))) {
+        avpu_fetch(j);
+    }
     j->host_delay_ms = s->host_delay_ms;
     if (ns) {
         j->vt_due = j->vt_submit + ns;

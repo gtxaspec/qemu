@@ -753,6 +753,32 @@ static void test_silicon_thread_stop(void)
 }
 
 /*
+ * A stop waits for the job in flight with the BQL held, which the reads of a
+ * picture that does not lie in the RAM need, too: in a device's registers, or
+ * half past the end of the RAM. A reset comes in the middle of such a job.
+ */
+static void test_outside_ram(void)
+{
+    static const uint32_t y[] = {
+        0x10000000, 128 * 1024 * 1024 - 1920 * 544, 0x02000000,
+    };
+    QTestState *qts = qtest_init("-machine ingenic-t31 -m 128");
+
+    for (int i = 0; i < 9; i++) {
+        silicon_start_at(qts, &el150, y[i % 3], 0x02800000, 1920, 1088);
+        qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+        g_assert_true(silicon_irq(qts));
+        qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+        qtest_writel(qts, el150.base + el150.irq, 1);
+        silicon_start_at(qts, &el150, y[i % 3], 0x02800000, 1920, 1088);
+        g_usleep(g_test_rand_int_range(0, 3000));
+        qtest_system_reset(qts);
+        g_assert_false(silicon_irq(qts));
+    }
+    qtest_quit(qts);
+}
+
+/*
  * A reset while the clock is held for a job the host is still coding: the
  * job's end is dropped, and the clock and the vCPU run again for the next
  */
@@ -960,6 +986,7 @@ int main(int argc, char **argv)
                    test_silicon_thread_migrate);
     qtest_add_func("ingenic/avpu/el150/silicon-time/thread/busy-main-loop",
                    test_silicon_thread_busy);
+    qtest_add_func("ingenic/avpu/el150/outside-ram", test_outside_ram);
     qtest_add_data_func("ingenic/avpu/zone/t40", &el150_t40, test_zone);
     qtest_add_data_func("ingenic/avpu/zone/t41", &el200, test_zone);
     qtest_add_data_func("ingenic/avpu/mirror/t40", &mirror_t40, test_mirror);

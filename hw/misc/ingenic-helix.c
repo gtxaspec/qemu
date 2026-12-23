@@ -112,6 +112,7 @@
 #include "qemu/aio-wait.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "system/runstate.h"
 #include "system/address-spaces.h"
 #include "hw/misc/ingenic-helix.h"
@@ -497,10 +498,8 @@ static IngenicHelixJob *helix_job_new(IngenicHelixState *s)
  * The source and the reference from memory, as the core reads them: during
  * the job, and not while the start's store holds up the guest's CPU
  */
-static void helix_load(IngenicHelixJob *j)
+static void helix_load_planes(IngenicHelixJob *j)
 {
-    QEMU_LOCK_GUARD(&j->load_lock);
-
     if (j->src_wanted) {
         helix_plane_io(&j->src_plane[0], j->y, j->w, j->h, false);
         helix_plane_io(&j->src_plane[1], j->uv, j->w, j->h / 2, false);
@@ -511,6 +510,32 @@ static void helix_load(IngenicHelixJob *j)
         helix_plane_io(&j->ref_plane[1], j->ref_uv, j->w, j->h / 2, false);
         j->ref_wanted = false;
     }
+}
+
+/* The same on a thread of the pool, which RCU does not know */
+static void helix_load(IngenicHelixJob *j)
+{
+    QEMU_LOCK_GUARD(&j->load_lock);
+
+    if (j->src_wanted || j->ref_wanted) {
+        rcu_register_thread();
+        helix_load_planes(j);
+        rcu_unregister_thread();
+    }
+}
+
+static bool helix_plane_in_ram(const HelixPlane *p, uint32_t w, uint32_t rows)
+{
+    if (p->end > p->start && p->addr >= p->start && p->addr < p->end) {
+        return ingenic_enc_in_ram(p->start, p->end - p->start + w);
+    }
+    return ingenic_enc_in_ram(p->addr, (hwaddr)p->stride * (rows - 1) + w);
+}
+
+static bool helix_planes_in_ram(const HelixPlane *p, const IngenicHelixJob *j)
+{
+    return helix_plane_in_ram(&p[0], j->w, j->h) &&
+           helix_plane_in_ram(&p[1], j->w, j->h / 2);
 }
 
 static void helix_job_free(IngenicHelixJob *j)
@@ -1223,6 +1248,10 @@ static void helix_done(void *opaque, int ret)
 /* A job whose picture is there goes to the pool */
 static void helix_submit(IngenicHelixState *s, IngenicHelixJob *j)
 {
+    if ((j->src_wanted && !helix_planes_in_ram(j->src_plane, j)) ||
+        (j->ref_wanted && !helix_planes_in_ram(j->ref_plane, j))) {
+        helix_load_planes(j);
+    }
     if (j->jpeg) {
         j->nbands = MAX(1, MIN(MIN(JPEG_BANDS_MAX, g_get_num_processors()),
                                (j->h / 16) / JPEG_BAND_ROWS));

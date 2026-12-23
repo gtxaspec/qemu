@@ -464,4 +464,11 @@ void ingenic_avpu_h264_free(IngenicAvpuH264 *h);
 void ingenic_avpu_h264_put(QEMUFile *f, IngenicAvpuH264 *h);
 IngenicAvpuH264 *ingenic_avpu_h264_get(QEMUFile *f);
 
+/*
+ * Whether [@addr, @addr + @len) is plain RAM, which a job may read on a
+ * thread of its own: a device's registers take the BQL, and a VM stop waits
+ * for the job with it held.
+ */
+bool ingenic_enc_in_ram(hwaddr addr, hwaddr len);
+
 #endif /* HW_MISC_INGENIC_AVPU_H */
