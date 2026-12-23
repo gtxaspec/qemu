@@ -11,6 +11,9 @@
  *
  * A divider's value and STOP take effect only on a write with its CE
  * (bit 29); its source (31:30) at once. Every write reads back.
+ * Where msc-busy is set (the T41), an MSC divider's BUSY (bit 28) is read
+ * only and a CE write that changes the divider sets it while the source
+ * written is not running.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -67,6 +70,9 @@
 #define CGU_STOP            (1 << 27)
 #define CGU_CE              (1 << 29)
 #define CGU_MUX             (3u << 30)
+#define CGU_BUSY            (1u << 28)
+#define CPM_MSC0CDR         0x68
+#define CPM_MSC1CDR         0x6c
 /* The USBRDT bits that hold a write, as on the T31 */
 #define USBRDT_MASK         0x88000007
 /*
@@ -330,6 +336,41 @@ static void ingenic_t40_cpm_uart_clocks(IngenicT40CpmState *s)
     }
 }
 
+/*
+ * Whether an MSC divider's source runs: its PLL on, which the register
+ * reads in bit 3. Source 3 never does. As a T41LQ's MSC1CDR behaves
+ * (VPLL gated through the clock framework, VPLL, APLL on): a CE write that
+ * changes the divider reads back busy while the source written is the VPLL
+ * and it is off, or is 3, and keeps it, whatever is written without CE,
+ * until the PLL comes on or a CE write names a running source. A source
+ * change that leaves the divider alone, and a source that runs, never set it.
+ */
+static bool ingenic_t40_cpm_msc_src_on(IngenicT40CpmState *s, unsigned sel)
+{
+    static const hwaddr pll[] = { CPM_CPAPCR, CPM_CPMPCR, CPM_CPVPCR };
+
+    return sel < 3 && (s->regs[REG_INDEX(pll[sel])] & PLL_ON);
+}
+
+static bool ingenic_t40_cpm_is_msc(IngenicT40CpmState *s, hwaddr offset)
+{
+    return s->msc_busy && (offset == CPM_MSC0CDR || offset == CPM_MSC1CDR);
+}
+
+/* A PLL has come on: the MSC dividers waiting for it take their change */
+static void ingenic_t40_cpm_msc_pll_on(IngenicT40CpmState *s)
+{
+    for (hwaddr r = CPM_MSC0CDR; r <= CPM_MSC1CDR; r += 4) {
+        uint32_t idx = REG_INDEX(r);
+
+        if (ingenic_t40_cpm_is_msc(s, r) && (s->regs[idx] & CGU_BUSY) &&
+            ingenic_t40_cpm_msc_src_on(s, extract32(s->regs[idx], 30, 2))) {
+            s->regs[idx] &= ~CGU_BUSY;
+            s->latch[idx] = s->regs[idx];
+        }
+    }
+}
+
 static void ingenic_t40_cpm_write(void *opaque, hwaddr offset,
                                   uint64_t value, unsigned size)
 {
@@ -358,6 +399,7 @@ static void ingenic_t40_cpm_write(void *opaque, hwaddr offset,
         if (value & PLL_EN) {
             s->regs[idx] |= PLL_ON | PLL_LOCK;
         }
+        ingenic_t40_cpm_msc_pll_on(s);
         ingenic_t40_cpm_update_cpu_clk(s, true);
         break;
 
@@ -435,6 +477,29 @@ static void ingenic_t40_cpm_write(void *opaque, hwaddr offset,
         s->regs[idx] = value & 0xffff;
         break;
 
+    case CPM_MSC0CDR:
+    case CPM_MSC1CDR:
+        if (ingenic_t40_cpm_is_msc(s, offset)) {
+            uint32_t keep = ingenic_t40_cpm_wmask(s, offset) &
+                            ~(CGU_MUX | CGU_CE | CGU_BUSY);
+            uint32_t busy = s->regs[idx] & CGU_BUSY;
+
+            s->regs[idx] = value & ingenic_t40_cpm_wmask(s, offset) &
+                           ~CGU_BUSY;
+            if (value & CGU_CE) {
+                if (ingenic_t40_cpm_msc_src_on(s, extract32(value, 30, 2))) {
+                    busy = 0;
+                } else if ((value ^ s->latch[idx]) & keep) {
+                    busy = CGU_BUSY;
+                }
+                if (!(busy & CGU_BUSY) || !((value ^ s->latch[idx]) & keep)) {
+                    s->latch[idx] = s->regs[idx];
+                }
+            }
+            s->regs[idx] |= busy;
+            break;
+        }
+        /* fall through */
     default:
         ingenic_t40_cpm_check_ce(s, offset, value);
         s->regs[idx] = value & ingenic_t40_cpm_wmask(s, offset);
@@ -594,6 +659,7 @@ static const Property ingenic_t40_cpm_properties[] = {
     DEFINE_PROP_UINT8("pll-format", IngenicT40CpmState, pll_format,
                       INGENIC_PLL_MNOD),
     DEFINE_PROP_UINT8("cims", IngenicT40CpmState, cims, 1),
+    DEFINE_PROP_BOOL("msc-busy", IngenicT40CpmState, msc_busy, false),
     DEFINE_PROP_UINT32("srbc-held", IngenicT40CpmState, srbc_held, 0),
     DEFINE_PROP_ARRAY("wmasks", IngenicT40CpmState, num_wmasks, wmasks,
                       qdev_prop_uint32, uint32_t),

@@ -662,6 +662,7 @@ Clock *ingenic_t40_cpu_clock(IngenicT40State *s)
     qdev_prop_set_uint8(DEVICE(cpm), "pll-format", v->pll);
     /* The T40's three sensor clocks, CIM0CDR to CIM2CDR; the T41's one */
     qdev_prop_set_uint8(DEVICE(cpm), "cims", v->t41 ? 1 : 3);
+    qdev_prop_set_bit(DEVICE(cpm), "msc-busy", v->t41);
     /* The RADIX's stop ack reads 1 on a T40N and T40XP, no stop asked */
     if (!v->t41) {
         qdev_prop_set_uint32(DEVICE(cpm), "srbc-held", 0x04000000);

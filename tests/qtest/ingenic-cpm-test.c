@@ -242,6 +242,60 @@ static void test_wmask(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * A T41LQ's MSC1CDR with the VPLL gated by the clock framework (nothing
+ * wrote a PLL register), read back after each write: BUSY (bit 28) sets on a
+ * CE write that changes the divider toward a source that is not running, the
+ * VPLL off or source 3, holds through writes without CE, and clears by itself
+ * when the VPLL comes on. A source change alone, or a running source, leaves
+ * it clear.
+ */
+static void test_t41_msc_busy(const void *data)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t41");
+    const uint32_t msc1 = CPM + 0x6c, vpll = CPM + 0xe0;
+
+    /* the VPLL off: the source alone changes, the divider keeps 0 */
+    qtest_writel(qts, msc1, 0xa0108000);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xa0108000);
+    /* a divider change toward it sets busy; writes without CE keep it */
+    qtest_writel(qts, msc1, 0xa0108005);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xb0108005);
+    qtest_writel(qts, msc1, 0x8010800d);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0x9010800d);
+    qtest_writel(qts, msc1, 0xb0108005);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xb0108005);
+    /* the VPLL on frees it with no write to the divider */
+    qtest_writel(qts, vpll, 0x059008bd);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xa0108005);
+
+    /* a source that is not a PLL never runs: busy stays until a CE write */
+    qtest_writel(qts, msc1, 0xe010801d);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xf010801d);
+    qtest_writel(qts, vpll, 0x08105020);
+    qtest_writel(qts, vpll, 0x059008bd);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xf010801d);
+    qtest_writel(qts, msc1, 0xa0108007);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xa0108007);
+
+    /*
+     * the VPLL gated again: a divider change toward the APLL's source 0 is
+     * busy while that PLL is off too, clear once it is on
+     */
+    qtest_writel(qts, vpll, 0x059008b0);
+    qtest_writel(qts, msc1, 0x2010801d);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0x3010801d);
+    qtest_writel(qts, CPM + CPAPCR, 0x05b008bd);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0x2010801d);
+    qtest_quit(qts);
+
+    /* the T40's divider has no busy */
+    qts = qtest_init("-machine ingenic-t40");
+    qtest_writel(qts, CPM + 0x6c, 0xa0108005);
+    g_assert_cmphex(qtest_readl(qts, CPM + 0x6c), ==, 0xa0108005);
+    qtest_quit(qts);
+}
+
 static void test_mac_speed(const void *data)
 {
     const char *machine = data;
@@ -462,6 +516,7 @@ int main(int argc, char **argv)
                         test_scratch_pad);
     qtest_add_data_func("ingenic-cpm/scratch-pad/t41", "ingenic-t41",
                         test_scratch_pad);
+    qtest_add_data_func("ingenic-cpm/msc-busy/t41", NULL, test_t41_msc_busy);
     qtest_add_data_func("ingenic-cpm/mac0phyc/a1", NULL, test_a1_mac0phyc);
     qtest_add_data_func("ingenic-cpm/msc-cdr/a1", NULL, test_a1_msc_cdr);
     qtest_add_data_func("ingenic-cpm/direct-boot/a1", NULL, test_a1_direct);

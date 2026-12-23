@@ -57,6 +57,7 @@ struct IngenicT40CpmState {
     bool has_epll;
     uint8_t pll_format;
     uint8_t cims;
+    bool msc_busy;              /* the T41's MSC dividers' BUSY, measured */
     uint32_t srbc_held;         /* SRBC acks that read 1, no stop asked */
     /* Registers that keep only some bits of a write: offset, mask pairs */
     uint32_t num_wmasks;
