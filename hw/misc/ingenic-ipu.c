@@ -427,6 +427,15 @@ static void ipu_osd_mask(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
     memset(p + (size_t)ow * oh, c[1], (size_t)ow * oh);
     memset(p + 2 * (size_t)ow * oh, c[2], (size_t)ow * oh);
     memset(p + 3 * (size_t)ow * oh, c[3], (size_t)ow * oh);
+    /*
+     * With bit 2 (alpha x global) libimp sets the channel's alpha in both the
+     * PARA and BAK_ARGB's A; a T41LQ blends a/255 of the colour (0.51, 0.50,
+     * 0.51 for 0x7f and 0x80, not the 0.25 of their product), so the PARA's
+     * alpha alone counts.
+     */
+    if (para & PARA_ALPHA_X_GLOBAL) {
+        para |= PARA_GLOBAL_ALPHA;
+    }
     ipu_osd_blend(s, para, ox, oy, ow, oh, w, h, p, p + (size_t)ow * oh,
                   p + 2 * (size_t)ow * oh, p + 3 * (size_t)ow * oh);
 }

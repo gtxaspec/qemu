@@ -296,7 +296,9 @@ static void test_mask(const void *data)
     QTestState *qts = qtest_init("-machine ingenic-t31");
     uint8_t mem[1024], want[1024], got[1024];
     size_t n = frame(mem, 8);
-    int a = para & 2 ? (para >> 3) & 0xff : 255;
+    int a = para & 6 ? (para >> 3) & 0xff : 255;
+    /* libimp's T41 job: bit 2, the alpha in the PARA and in BAK_ARGB's A */
+    uint32_t bak = (para & 6) == 4 ? (uint32_t)a << 24 | 0x425af0 : 0xff425af0;
 
     memcpy(want, mem, n + 256);
     for (unsigned y = 2; y < 6; y++) {
@@ -330,7 +332,7 @@ static void test_mask(const void *data)
     w32(qts, IPU_OSD_Y_STRIDE, 32);
     w32(qts, IPU_OSD_GS, 32 << 16 | 4);
     w32(qts, IPU_OSD_POS, 8 << 16 | 2);
-    w32(qts, IPU_OSD_BAK, 0xff425af0);
+    w32(qts, IPU_OSD_BAK, bak);
     w32(qts, IPU_OSD_PARA, para);
     w32(qts, IPU_STATUS, 0);
     w32(qts, IPU_TRIGGER, 1);
@@ -377,6 +379,11 @@ int main(int argc, char **argv)
                         test_mask);
     qtest_add_data_func("ingenic-ipu/mask-global80",
                         GUINT_TO_POINTER(0x02800403), test_mask);
+    /* T41LQ silicon: 0x7f blends 0.50, not 0.25 */
+    qtest_add_data_func("ingenic-ipu/mask-t41-half",
+                        GUINT_TO_POINTER(0x028003fd), test_mask);
+    qtest_add_data_func("ingenic-ipu/mask-t41-opaque",
+                        GUINT_TO_POINTER(0x028007fd), test_mask);
     qtest_add_func("ingenic-ipu/mask-bit20", test_mask_hidden);
     return g_test_run();
 }
