@@ -102,6 +102,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/lockable.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
@@ -282,6 +283,10 @@ struct IngenicHelixJob {
     bool wait_isp;              /* and waits for the ISP's frame */
     IngenicIspState *ivdc;      /* the ISP whose IVDC frame it codes */
     uint8_t *ref_y, *ref_uv;    /* P: the reference, as the ring holds it */
+    /* Where the pictures come from: the first task to need them reads them */
+    QemuMutex load_lock;
+    bool src_wanted, ref_wanted;
+    HelixPlane src_plane[2], ref_plane[2];
     uint8_t *rec_uv;            /* the reconstruction's chroma, NV12 */
     HelixPlane recon_y, recon_c;
     uint32_t bs, room;
@@ -468,14 +473,49 @@ static uint32_t helix_row(const HelixPlane *p, uint32_t r)
 static void helix_plane_io(const HelixPlane *p, uint8_t *buf, uint32_t w,
                            uint32_t rows, bool write)
 {
+    if (p->stride == w && p->end <= p->start) {
+        address_space_rw(&address_space_memory, p->addr,
+                         MEMTXATTRS_UNSPECIFIED, buf, (hwaddr)w * rows, write);
+        return;
+    }
     for (uint32_t r = 0; r < rows; r++) {
         address_space_rw(&address_space_memory, helix_row(p, r),
                          MEMTXATTRS_UNSPECIFIED, buf + r * w, w, write);
     }
 }
 
+static IngenicHelixJob *helix_job_new(IngenicHelixState *s)
+{
+    IngenicHelixJob *j = g_new0(IngenicHelixJob, 1);
+
+    j->s = s;
+    qemu_mutex_init(&j->load_lock);
+    return j;
+}
+
+/*
+ * The source and the reference from memory, as the core reads them: during
+ * the job, and not while the start's store holds up the guest's CPU
+ */
+static void helix_load(IngenicHelixJob *j)
+{
+    QEMU_LOCK_GUARD(&j->load_lock);
+
+    if (j->src_wanted) {
+        helix_plane_io(&j->src_plane[0], j->y, j->w, j->h, false);
+        helix_plane_io(&j->src_plane[1], j->uv, j->w, j->h / 2, false);
+        j->src_wanted = false;
+    }
+    if (j->ref_wanted) {
+        helix_plane_io(&j->ref_plane[0], j->ref_y, j->w, j->h, false);
+        helix_plane_io(&j->ref_plane[1], j->ref_uv, j->w, j->h / 2, false);
+        j->ref_wanted = false;
+    }
+}
+
 static void helix_job_free(IngenicHelixJob *j)
 {
+    qemu_mutex_destroy(&j->load_lock);
     ingenic_avpu_h264_free(j->h264);
     if (j->jjob) {
         ingenic_avpu_jpeg_job_free(j->jjob);
@@ -599,6 +639,7 @@ static void helix_source_stats(IngenicHelixJob *j)
 /* The statistics, beside the coding: they read only the source and reference */
 static int helix_stats(void *opaque)
 {
+    helix_load(opaque);
     helix_source_stats(opaque);
     return 0;
 }
@@ -944,6 +985,7 @@ static int helix_jpeg_band(void *opaque)
     HelixBand *b = opaque;
     IngenicHelixJob *j = b->j;
 
+    helix_load(j);
     ingenic_avpu_jpeg_job_band(j->jjob, b->i);
     if (qatomic_fetch_dec(&j->pending) == 1) {
         ingenic_avpu_jpeg_job_finish(j->jjob, j->data);
@@ -967,6 +1009,7 @@ static int helix_work(void *opaque)
         return 0;
     }
 
+    helix_load(j);
     if (j->ref_y) {
         ref = ingenic_avpu_h264_ref(j->h264);
         memcpy(ref[0], j->ref_y, (size_t)j->w * j->h);
@@ -1254,16 +1297,15 @@ static void helix_source(IngenicHelixState *s, IngenicHelixJob *j,
     }
     j->y = g_malloc0((size_t)j->w * j->h * 3 / 2);
     j->uv = j->y + (size_t)j->w * j->h;
-    helix_plane_io(&(HelixPlane) { R(EFE_RAWY), 0, 0, ystride ?: j->w },
-                   j->y, j->w, j->h, false);
-    helix_plane_io(&(HelixPlane) { R(EFE_RAWC), 0, 0, cstride ?: j->w },
-                   j->uv, j->w, j->h / 2, false);
+    j->src_plane[0] = (HelixPlane) { R(EFE_RAWY), 0, 0, ystride ?: j->w };
+    j->src_plane[1] = (HelixPlane) { R(EFE_RAWC), 0, 0, cstride ?: j->w };
+    j->src_wanted = true;
 }
 
 static void helix_encode(IngenicHelixState *s)
 {
     const IngenicHelixLayout *l = helix_layout(s);
-    IngenicHelixJob *j = g_new0(IngenicHelixJob, 1);
+    IngenicHelixJob *j = helix_job_new(s);
     uint32_t ctrl = R(EFE_CTRL), geom = R(EFE_GEOM);
     uint32_t ystride = R(EFE_RAW_STRD) >> 16;
     uint32_t cstride = R(EFE_RAW_STRD) & 0xffff;
@@ -1271,7 +1313,6 @@ static void helix_encode(IngenicHelixState *s)
     bool ring = odma && R(ODMA_CTRL) & ODMA_RING;
     uint32_t stride = odma ? R(ODMA_STRIDE) >> 16 : 0, border = 0;
 
-    j->s = s;
     j->tap_key = ring ? R(ODMA_RING_Y) : 0;
     j->w = (extract32(geom, 0, 8) + 1) * 16;
     j->h = (extract32(geom, 8, 8) + 1) * 16;
@@ -1332,14 +1373,13 @@ static void helix_encode(IngenicHelixState *s)
                               R(l->ref_y), j->recon_y.addr);
     helix_source(s, j, ystride, cstride);
     if (!j->pic.intra) {
-        HelixPlane ry = j->recon_y, rc = j->recon_c;
-
-        ry.addr = R(l->ref_y);
-        rc.addr = R(l->ref_c);
+        j->ref_plane[0] = j->recon_y;
+        j->ref_plane[1] = j->recon_c;
+        j->ref_plane[0].addr = R(l->ref_y);
+        j->ref_plane[1].addr = R(l->ref_c);
+        j->ref_wanted = true;
         j->ref_y = g_malloc((size_t)j->w * j->h);
         j->ref_uv = g_malloc((size_t)j->w * j->h / 2);
-        helix_plane_io(&ry, j->ref_y, j->w, j->h, false);
-        helix_plane_io(&rc, j->ref_uv, j->w, j->h / 2, false);
     }
     helix_start(s, j);
 }
@@ -1365,12 +1405,11 @@ static void helix_huff_code(IngenicAvpuJpegHuff *h, int sym, uint32_t e)
  */
 static void helix_jpeg(IngenicHelixState *s)
 {
-    IngenicHelixJob *j = g_new0(IngenicHelixJob, 1);
+    IngenicHelixJob *j = helix_job_new(s);
     uint32_t geom = R(EFE_GEOM), max = R(JPGC_MAX_BS);
     uint32_t ystride = R(EFE_RAW_STRD) >> 16;
     uint32_t cstride = R(EFE_RAW_STRD) & 0xffff;
 
-    j->s = s;
     j->jpeg = true;
     j->t32_dct = helix_layout(s)->t32_dct;
     j->w = (extract32(geom, 0, 16) + 1) * 16;
@@ -1427,11 +1466,10 @@ static void helix_jpeg(IngenicHelixState *s)
  */
 static void helix_jpgc_start(IngenicHelixState *s)
 {
-    IngenicHelixJob *j = g_new0(IngenicHelixJob, 1);
+    IngenicHelixJob *j = helix_job_new(s);
     uint32_t cap, len = 0;
     bool end = false;
 
-    j->s = s;
     j->dec = true;
     j->glbi = R(JPGC_GLBI);
     j->nmcu = R(JPGC_NMCU) + 1;
