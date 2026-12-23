@@ -8,12 +8,11 @@
  * channel 0 with descriptor-based TX/RX (checksum insertion, TCP
  * segmentation, header split) and interrupts.
  *
- * Measured on an A1N: VERSION and HW_FEATURE0..3, returned as read. The
+ * Measured on an A1N: VERSION and HW_FEATURE0..4, returned as read. The
  * core has one queue and one DMA channel each way, so the features the
  * model lacks (RSS, VLAN insertion and hash filtering, EEE, PTP offload,
  * flow control) are advertised but only matter once a driver enables
- * them, which stmmac does not on a plain DT probe. HW_FEATURE4 was not
- * read.
+ * them, which stmmac does not on a plain DT probe.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
