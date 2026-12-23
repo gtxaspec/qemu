@@ -252,24 +252,31 @@ static const ImageSensorLineTime image_sensor_jxf23_line = {
     .n = ARRAY_SIZE(image_sensor_jxf23_line_modes),
 };
 
+/*
+ * JXF22 (the T20 and T30 drivers' one mode, 81 MHz over 2400 pixels: 33750
+ * lines a second, 1350 lines at 25 fps) and JXH42 (36 MHz over 1600: 22500,
+ * 900 lines at 25 fps). The signature is not read: the init table's last
+ * 0x12 is the standby value (0x40) and stream-on rewrites it to 0. JXF22's
+ * frame length 0x22 and 0x23 are written through 0xc0 to 0xc3 as the
+ * JXH63P's; JXH42's directly. The driver's numbers, not measured.
+ */
 static const ImageSensorLineMode image_sensor_jxf22_line_modes[] = {
-    { IMAGE_SENSOR_PART_NONE, 1200, 33750, { 0x11, 0x00, 0x36, 0x80, 0x40 } },
+    { IMAGE_SENSOR_PART_NONE, 1200, 33750, .any_sig = true },
 };
 
 static const ImageSensorLineTime image_sensor_jxf22_line = {
-    .hts = { 0x21, 0x20 },
-    .sig = { 0xe, 0xf, 0x10, 0x11, 0x12 }, .nsig = 5,
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
+    .via = { { 0xc0, 0xc1 }, { 0xc2, 0xc3 } },
     .modes = image_sensor_jxf22_line_modes,
     .n = ARRAY_SIZE(image_sensor_jxf22_line_modes),
 };
 
 static const ImageSensorLineMode image_sensor_jxh42_line_modes[] = {
-    { IMAGE_SENSOR_PART_NONE, 1600, 22500, { 0x1d, 0x09, 0x1e, 0x80, 0x40 } },
+    { IMAGE_SENSOR_PART_NONE, 1600, 22500, .any_sig = true },
 };
 
 static const ImageSensorLineTime image_sensor_jxh42_line = {
-    .hts = { 0x21, 0x20 },
-    .sig = { 0xe, 0xf, 0x10, 0x11, 0x12 }, .nsig = 5,
+    .hts = { 0x21, 0x20 }, .vts = { 0x23, 0x22 },
     .modes = image_sensor_jxh42_line_modes,
     .n = ARRAY_SIZE(image_sensor_jxh42_line_modes),
 };

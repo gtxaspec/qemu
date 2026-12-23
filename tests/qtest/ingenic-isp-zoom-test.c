@@ -335,7 +335,7 @@ static void test_line_rate(void)
     qtest_quit(qts);
 
     /* none given: the reference's, 5148 */
-    qts = start_on("jxf22", 25);
+    qts = start_on("jxf28", 25);
     qtest_writel(qts, ISP + 0xe0000, 1);
     g_assert_true(streams(qts, 512, 640, false));
     g_assert_false(streams(qts, 512, 648, false));

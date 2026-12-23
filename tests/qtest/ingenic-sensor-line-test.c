@@ -288,6 +288,11 @@ static const Row rows[] = {
       1200, 1750, 30, true, .sig = { { 0x99, 0x04 } }, .no_x2 = true },
     { "gc5613", "ingenic-t41", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
       1200, 1750, 30, true },
+    /* JXF22 (81 MHz over 2400 pixels) and JXH42 (36 MHz over 1600) */
+    { "jxf22", "ingenic-t20", 0x40, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      1200, 1350, 25, false, .via = true },
+    { "jxh42", "ingenic-t20", 0x30, 1, { 0x21, 0x20 }, { 0x23, 0x22 },
+      1600, 900, 25 },
 };
 
 static void check_row(const Row *r, unsigned hts_mul)
