@@ -24,7 +24,7 @@ struct IngenicA1VdeState {
 
     MemoryRegion iomem;
     qemu_irq irq;
-    QEMUTimer *frame, *half;
+    QEMUTimer *frame, *mixer, *early, *late;
     int64_t frame_ns;
     int64_t frame_due;
     QemuConsole *con;

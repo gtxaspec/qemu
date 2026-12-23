@@ -1937,7 +1937,9 @@ follows and the driver's hot-plug thread sees it.
 The A1's video display engine (`ingenic-a1-vde`, 0x13300000, IRQ 20) runs
 frames at the rate of the timing the driver programs (the standard modes'
 totals; `-global ingenic-a1-vde.refresh-hz=N` sets it), with the frame
-and half-frame interrupts and the latch bits of the SDK's `vo.ko`. What its
+interrupts in an A1N's order (mixer done 150 us before the frame's end, bits
+28 to 31 134 us before it, DSC done and the latch at it, bits 24 to 27 at
+the first active line after it, none at half a frame). What its
 mixer shows is a QEMU graphic console of its own, composed when the display
 asks: the background, the V0 and V1 NV12 windows, the G layer (`fb.ko`'s
 framebuffer, any of the 24 ARGB orders, with global or pixel alpha and the

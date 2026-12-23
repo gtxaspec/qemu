@@ -32,6 +32,7 @@
 #define V_DSC_ENABLE    0x30000
 #define V_DSC_SIZE      0x30010
 #define V_DSC_TOTAL     0x30020
+#define V_DSC_VDE       0x30038
 #define V_INTP_EN0      0x60020
 #define V_INTP_CLR0     0x60024
 #define V_INTP_INFO0    0x60028
@@ -244,9 +245,9 @@ static void test_frames(void)
     g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0);
     wr(qts, V_SHADOW0, 0x11);
     g_assert_cmphex(rd(qts, V_SHADOW0), ==, 0x11);
-    /* Half a frame of 1/60 s: the half-frame bit, not yet the frame's */
+    /* Nothing at half a frame of 1/60 s; bits 0 and 28 come at the end */
     qtest_clock_step(qts, 8400000);
-    g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0x10000000);
+    g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0);
     qtest_clock_step(qts, 8400000);
     g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0x10000001);
     g_assert_cmphex(rd(qts, V_SHADOW0), ==, 0);
@@ -254,7 +255,7 @@ static void test_frames(void)
     g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0);
     /* The frame's other events: bits 1 to 3 and 24 to 31 */
     wr(qts, V_INTP_EN0, ~0u);
-    qtest_clock_step(qts, 17000000);
+    qtest_clock_step(qts, 18000000);
     g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, 0xff00000f);
     wr(qts, V_INTP_CLR0, ~0u);
     wr(qts, V_INTP_EN0, 0);
@@ -266,6 +267,38 @@ static void test_frames(void)
     g_assert_cmphex(rd(qts, V_INTP_INFO0) & 1, ==, 0);
     qtest_clock_step(qts, 6000000);
     g_assert_cmphex(rd(qts, V_INTP_INFO0) & 1, ==, 1);
+    qtest_quit(qts);
+}
+
+/* An A1N's order within a frame: 0, 28 to 31, 1 to 3, then 24 to 27 */
+static void test_phases(void)
+{
+    QTestState *qts = vde_init();
+    const int64_t frame = 16666666;
+    /* 750 lines; vde_st resets to 42 */
+    const int64_t line = frame / 750;
+    int64_t t = 0;
+
+#define AT(when, want) do { \
+        qtest_clock_step(qts, (when) - t); \
+        t = (when); \
+        g_assert_cmphex(rd(qts, V_INTP_INFO0), ==, (want)); \
+    } while (0)
+
+    vde_start(qts, 1280, 720, 1650, 750);
+    wr(qts, V_INTP_EN0, ~0u);
+    AT(frame - 160000, 0);
+    AT(frame - 140000, 0x00000001);
+    AT(frame - 120000, 0xf0000001);
+    AT(frame - 1000, 0xf0000001);
+    AT(frame + 1000, 0xf000000f);
+    AT(frame + 42 * line - 1000, 0xf000000f);
+    AT(frame + 42 * line + 1000, 0xff00000f);
+    wr(qts, V_INTP_CLR0, ~0u);
+    /* The late step follows vde_st */
+    wr(qts, V_DSC_VDE, 0x0300000a);
+    AT(2 * frame + 10 * line - 1000, 0xf000000f);
+    AT(2 * frame + 10 * line + 1000, 0xff00000f);
     qtest_quit(qts);
 }
 
@@ -366,6 +399,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vde/keep", test_keep);
     qtest_add_func("ingenic-a1-vde/regs", test_regs);
     qtest_add_func("ingenic-a1-vde/frames", test_frames);
+    qtest_add_func("ingenic-a1-vde/phases", test_phases);
     qtest_add_func("ingenic-a1-vde/console", test_console);
     return g_test_run();
 }

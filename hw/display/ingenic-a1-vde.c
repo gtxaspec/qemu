@@ -19,9 +19,14 @@
  * Frames run while TOP_MODULE_EN (0x40) bit 0 is set, a DSC output is
  * enabled (0x30000 bits 0, 4, 8) and DSC_SIZE (0x30010) is set, at the
  * rate of the DSC_TOTAL (0x30020) timing's standard mode, or the
- * refresh-hz property. Each frame's end sets INTP0 bits 0 (mixer done),
- * 1 to 3 and 24 to 27 and 29 to 31 (an A1N raises them all while frames run,
- * their phase in the frame is not known), and bit 28 half a frame in.
+ * refresh-hz property. A frame sets INTP0 bits in four steps, as an A1N
+ * does (measured at 1080p60; the frame is 16.667 ms): bit 0 (mixer done)
+ * 150 us before the frame's end, bits 28 to 31 134 us before it, bits 1 to 3
+ * (DSC done, the latch) at it, and bits 24 to 27 vde_st lines (the low half
+ * of DSC 0x30038, 42 at 1080p60, 622 us) after it. Nothing comes at half a
+ * frame. The two early steps are taken as fixed times in every mode (their
+ * 10.125 and 9.04 lines are no whole line count); the late one as lines of
+ * the programmed timing.
  *
  * What the console shows, composed when the display asks: the background
  * (0x20008, YUV), the V0 layer (TOP_LAYER_EN 0x44 bit 0; 36 windows from
@@ -100,6 +105,7 @@
 #define V_DSC_ENABLE    0x30000
 #define V_DSC_SIZE      0x30010
 #define V_DSC_TOTAL     0x30020
+#define V_DSC_VDE       0x30038
 #define V_INTP_CTRL     0x60000
 #define V_INTP_EN(n)    (0x60020 + 0x10 * (n))
 
@@ -109,11 +115,13 @@
 #define LAYER_M         (1 << 12)
 
 #define INT0_MIXER_DONE (1 << 0)
-#define INT0_DSC_DONE   (1 << 1)
-#define INT0_HDMI_START (1 << 3)
-#define INT0_HALF       (1 << 28)
-/* The rest an A1N's frames raise: bit 2 and bits 24 to 31 but 28 */
-#define INT0_OTHERS     (INT0_MIXER_DONE << 2 | 0xef000000)
+#define INT0_FRAME_END  0xe             /* DSC done, bit 2, HDMI start */
+#define INT0_EARLY      0xf0000000
+#define INT0_LATE       0x0f000000
+
+/* Measured at 1080p60 */
+#define MIXER_LEAD_NS   150000
+#define EARLY_LEAD_NS   134000
 
 /* The standard modes' totals: htotal, vtotal, Hz */
 static const struct {
@@ -362,17 +370,30 @@ static int64_t vde_frame_ns(IngenicA1VdeState *s)
  */
 static void vde_arm(IngenicA1VdeState *s, int64_t now, int64_t due)
 {
-    int64_t half;
+    int64_t cap;
 
     s->frame_ns = vde_frame_ns(s);
+    cap = s->frame_ns / 8;
     due += s->frame_ns;
     if (due <= now) {
         due = now + s->frame_ns;
     }
     s->frame_due = due;
-    half = MAX(due - s->frame_ns / 2, now);
     timer_mod(s->frame, due);
-    timer_mod(s->half, half);
+    timer_mod(s->mixer, MAX(due - MIN(MIXER_LEAD_NS, cap), now));
+    timer_mod(s->early, MAX(due - MIN(EARLY_LEAD_NS, cap), now));
+}
+
+/* The late events: vde_st lines of the timing after the frame's end */
+static int64_t vde_late_ns(IngenicA1VdeState *s)
+{
+    uint32_t vtotal = vde_reg(s, V_DSC_TOTAL) >> 16;
+    uint32_t st = vde_reg(s, V_DSC_VDE) & 0xffff;
+
+    if (!vtotal) {
+        return 0;
+    }
+    return MIN((int64_t)st * s->frame_ns / vtotal, s->frame_ns / 4);
 }
 
 /* A status bit sets only where its enable is set when the event comes */
@@ -389,18 +410,26 @@ static void vde_frame_end(void *opaque)
 
     s->regs[V_SHADOW0 / 4] = 0;
     s->regs[V_SHADOW1 / 4] = 0;
-    vde_raise(s, INT0_MIXER_DONE | INT0_DSC_DONE | INT0_HDMI_START |
-              INT0_OTHERS);
+    vde_raise(s, INT0_FRAME_END);
+    timer_mod(s->late, MAX(s->frame_due + vde_late_ns(s), now));
     if (vde_running(s)) {
         vde_arm(s, now, s->frame_due);
     }
 }
 
-static void vde_half(void *opaque)
+static void vde_mixer(void *opaque)
 {
-    IngenicA1VdeState *s = opaque;
+    vde_raise(opaque, INT0_MIXER_DONE);
+}
 
-    vde_raise(s, INT0_HALF);
+static void vde_early(void *opaque)
+{
+    vde_raise(opaque, INT0_EARLY);
+}
+
+static void vde_late(void *opaque)
+{
+    vde_raise(opaque, INT0_LATE);
 }
 
 /* Start or stop the frames after a register changed */
@@ -414,7 +443,9 @@ static void vde_sched(IngenicA1VdeState *s)
         }
     } else {
         timer_del(s->frame);
-        timer_del(s->half);
+        timer_del(s->mixer);
+        timer_del(s->early);
+        timer_del(s->late);
     }
 }
 
@@ -785,7 +816,9 @@ static void vde_reset_hold(Object *obj, ResetType type)
     IngenicA1VdeState *s = INGENIC_A1_VDE(obj);
 
     timer_del(s->frame);
-    timer_del(s->half);
+    timer_del(s->mixer);
+    timer_del(s->early);
+    timer_del(s->late);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->intp, 0, sizeof(s->intp));
     for (int i = 0; i < ARRAY_SIZE(vde_regs); i++) {
@@ -811,20 +844,24 @@ static void vde_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_frame_end, s);
-    s->half = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_half, s);
+    s->mixer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_mixer, s);
+    s->early = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_early, s);
+    s->late = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_late, s);
 }
 
 static const VMStateDescription vmstate_ingenic_a1_vde = {
     .name = "ingenic-a1-vde",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicA1VdeState,
                              INGENIC_A1_VDE_SIZE / 4),
         VMSTATE_UINT32_ARRAY(intp, IngenicA1VdeState, INGENIC_A1_VDE_INTP),
         VMSTATE_INT64(frame_ns, IngenicA1VdeState),
         VMSTATE_TIMER_PTR(frame, IngenicA1VdeState),
-        VMSTATE_TIMER_PTR(half, IngenicA1VdeState),
+        VMSTATE_TIMER_PTR(mixer, IngenicA1VdeState),
+        VMSTATE_TIMER_PTR(early, IngenicA1VdeState),
+        VMSTATE_TIMER_PTR(late, IngenicA1VdeState),
         VMSTATE_END_OF_LIST()
     }
 };
