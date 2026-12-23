@@ -493,6 +493,67 @@ static const ImageSensorLineTime image_sensor_cv2005_line = {
 };
 
 /*
+ * MIS2008: the line length 0x3202:0x3203 and the frame length 0x3200:0x3201,
+ * the driver's pclk over the line length: the T31's 76 MHz / 2252 (1350
+ * lines at 25 fps), the T40's 72 MHz / 2133 (1125 lines: the table is 30 fps
+ * although the driver's window size says 25; its DVP table, 2560, is 25).
+ * The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_mis2008_line_modes[] = {
+    { IMAGE_SENSOR_PART_T31, 2252, 33750, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 2133, 33755, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_mis2008_line = {
+    .hts = { 0x3202, 0x3203 }, .vts = { 0x3200, 0x3201 },
+    .modes = image_sensor_mis2008_line_modes,
+    .n = ARRAY_SIZE(image_sensor_mis2008_line_modes),
+};
+
+/*
+ * OS05A10 (the T23, T30, T31 and T40 drivers): the line length 0x380c:0x380d
+ * tells the mode and the driver's sclk over it is the rate: 107.9694 MHz /
+ * 3696 (2337 lines, 12.5 fps), 107.8272 MHz / 2880 (2496, 15 fps, the
+ * drivers' default sensor_max_fps), 107.2896 MHz / 2032 (2112, 25 fps) and
+ * 104.41728 MHz / 1648 (2112, 30 fps); the T30's 15 fps sclk is 108 MHz. The
+ * T40's 40 fps and the two-exposure tables are left. The driver's numbers,
+ * not measured.
+ */
+static const ImageSensorLineMode image_sensor_os05a10_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 3696, 29213, { 0x0e, 0x70 } },
+    { IMAGE_SENSOR_PART_APICAL, 2880, 37500, { 0x0b, 0x40 } },
+    { IMAGE_SENSOR_PART_NONE, 2880, 37440, { 0x0b, 0x40 } },
+    { IMAGE_SENSOR_PART_NONE, 2032, 52800, { 0x07, 0xf0 } },
+    { IMAGE_SENSOR_PART_NONE, 1648, 63360, { 0x06, 0x70 } },
+};
+
+static const ImageSensorLineTime image_sensor_os05a10_line = {
+    .hts = { 0x380c, 0x380d }, .vts = { 0x380e, 0x380f },
+    .sig = { 0x380c, 0x380d }, .nsig = 2,
+    .modes = image_sensor_os05a10_line_modes,
+    .n = ARRAY_SIZE(image_sensor_os05a10_line_modes),
+};
+
+/*
+ * OV9732 (the T23, T31 and T40 drivers): 36 MHz over the chip's own line
+ * length 1478 (no table writes it): 24357 lines a second, 974 lines at 25
+ * fps. The T23 and T31 tables write the low byte of the frame length only,
+ * the high byte is the chip's 0x03. The T20's pclk comes from PLL registers
+ * set_fps decodes: left. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_ov9732_line_modes[] = {
+    { IMAGE_SENSOR_PART_T23, 0, 24357, .any_sig = true },
+    { IMAGE_SENSOR_PART_T31, 0, 24357, .any_sig = true },
+    { IMAGE_SENSOR_PART_T40, 0, 24357, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_ov9732_line = {
+    .hts = { 0x380c, 0x380d }, .vts = { 0x380e, 0x380f },
+    .modes = image_sensor_ov9732_line_modes,
+    .n = ARRAY_SIZE(image_sensor_ov9732_line_modes),
+};
+
+/*
  * The SC1A4T, SC2232, SC2235, SC223A, SC2310, SC2331, SC301IOT, SC5235 and
  * SC835HAI, one mode a part: the line length 0x320c:0x320d and the frame
  * length 0x320e:0x320f the driver's init table writes (its total height) at

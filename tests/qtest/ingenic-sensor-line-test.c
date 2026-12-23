@@ -425,6 +425,33 @@ static const Row rows[] = {
       2400, 2250, 15, true,
       .sig = { { 0x36e9, 0x53 }, { 0x36ea, 0x09 }, { 0x36eb, 0x04 },
           { 0x36ec, 0x03 }, { 0x36ed, 0x22 } } },
+    /* MIS2008: 76 MHz over 2252 (T31), 72 MHz over 2133 and 2560 (T40) */
+    { "mis2008", "ingenic-t31", 0x30, 2, { 0x3202, 0x3203 },
+      { 0x3200, 0x3201 }, 2252, 1350, 25 },
+    { "mis2008", "ingenic-t40", 0x30, 2, { 0x3202, 0x3203 },
+      { 0x3200, 0x3201 }, 2133, 1125, 30 },
+    { "mis2008", "ingenic-t40", 0x30, 2, { 0x3202, 0x3203 },
+      { 0x3200, 0x3201 }, 2560, 1125, 25 },
+    /* OS05A10: the sclk of each table over its line length */
+    { "os05a10", "ingenic-t31", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 3696, 2337, 12.5, true, .no_x2 = true },
+    { "os05a10", "ingenic-t31", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 2880, 2496, 15, true, .no_x2 = true },
+    { "os05a10", "ingenic-t23", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 2032, 2112, 25, true, .no_x2 = true },
+    { "os05a10", "ingenic-t40", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 1648, 2112, 30, true, .no_x2 = true },
+    { "os05a10", "ingenic-t20", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 2880, 2496, 15.02, true, .no_x2 = true },
+    /* OV9732: 36 MHz over 1478; the T23 table writes the low byte only */
+    { "ov9732", "ingenic-t23", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 1478, 974, 25, true, .no_x2 = true,
+      .lo_only = true },
+    { "ov9732", "ingenic-t31", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 1478, 974, 25, true, .no_x2 = true,
+      .lo_only = true },
+    { "ov9732", "ingenic-t40", 0x36, 2, { 0x380c, 0x380d },
+      { 0x380e, 0x380f }, 1478, 974, 25, true, .no_x2 = true },
 };
 
 static void check_row(const Row *r, unsigned hts_mul)
