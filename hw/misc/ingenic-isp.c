@@ -1214,8 +1214,12 @@ typedef struct IngenicIspLoads {
  * at 2560x1440, 1600 lines at 30 fps) with raptor streaming and the ISP clock
  * (the MPLL, 1200 MHz, over a divider) stepped kept its 1:1 channel at 133.3
  * MHz (0.922) and stalled at 120 (1.024); with channel 0 at 1280x720 and
- * channel 1 off it did the same, 150 and 133.3 streaming and 120 not. The
- * edge is CHOSEN at 0.973, between the two; no clock lies between.
+ * channel 1 off it did the same, 150 and 133.3 streaming and 120 not. With
+ * the sensor's lines made longer it streamed at 0.960 and stalled at 0.963
+ * at 120 MHz, the frame 28 or 25 to 26 a second, and stalled at 0.971 at 100,
+ * 120 and 126.5 MHz, there with the sensor's own lines; at 100 MHz and 0.94
+ * five minutes lost no frame. So neither a line's nor a frame's blanking
+ * enters.
  *
  * The first row's pair is the unscaled 1080p, which streamed (0.82), and
  * AutoZoom's first step past it, which did not: it limits a channel that is
@@ -1235,7 +1239,7 @@ static const IngenicIspLoads ingenic_t31_isp_loads = {
     .n = ARRAY_SIZE(ingenic_t31_isp_load_rows),
     .line_rate = 1418 * 30,
     .default_khz = 200000,          /* a V3's */
-    .in_pm = 973,
+    .in_pm = 962,
 };
 
 /*
