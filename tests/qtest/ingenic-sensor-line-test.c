@@ -271,6 +271,23 @@ static const Row rows[] = {
     { "gc4653", "ingenic-t33", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
       1600, 1500, 30, false,
       .sig = { { 0x324, 0xc8 }, { 0x326, 0x6c }, { 0x336, 0x6c } } },
+    /*
+     * GC5613: 52500 lines a second at 1200 on the 30 fps tables (1750 lines)
+     * and the T32's 25 fps one (2100), the T33's default 25 fps table 46675
+     * (1867), the T32's 20 fps table 35000 at 900 (1750)
+     */
+    { "gc5613", "ingenic-t32", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1200, 1750, 30, true, .sig = { { 0x99, 0x16 } } },
+    { "gc5613", "ingenic-t32", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1200, 2100, 25, true, .sig = { { 0x99, 0x04 } } },
+    { "gc5613", "ingenic-t32", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      900, 1750, 20, true, .sig = { { 0x99, 0x16 } }, .no_x2 = true },
+    { "gc5613", "ingenic-t33", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1200, 1867, 25, true, .sig = { { 0x99, 0x1a } }, .no_x2 = true },
+    { "gc5613", "ingenic-t33", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1200, 1750, 30, true, .sig = { { 0x99, 0x04 } }, .no_x2 = true },
+    { "gc5613", "ingenic-t41", 0x31, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1200, 1750, 30, true },
 };
 
 static void check_row(const Row *r, unsigned hts_mul)

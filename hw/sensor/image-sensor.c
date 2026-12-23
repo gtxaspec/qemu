@@ -1242,7 +1242,7 @@ static const ImageSensorModel image_sensor_models[] = {
     { "gc5613",  0x31, 2, 0,     { { 0x03f0, 0x56 }, { 0x03f1, 0x03 } },
       0x0100, 0x01,
       .t41 = { 1750, 30 },
-      .line_time = &image_sensor_gc5603_line,
+      .line_time = &image_sensor_gc5613_line,
       .bayer = IMAGE_SENSOR_BGGR },
     /* gc2063 and gc4663 answer as gc2053 and gc4653 do */
     { "gc2023",  0x37, 1, 0xfe,  { { 0xf0, 0x20 }, { 0xf1, 0x23 } },

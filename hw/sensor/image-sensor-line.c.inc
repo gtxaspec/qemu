@@ -91,6 +91,31 @@ static const ImageSensorLineTime image_sensor_gc5603_line = {
     .n = ARRAY_SIZE(image_sensor_gc5603_line_modes),
 };
 
+/*
+ * GC5613 (its own rows: the GC5603's are not its numbers). The pixel clock
+ * over the line length 0x0342:0x0343 (1200 on every driver but one, whole
+ * counts on the T32 and T33, two pixels on the T41) is 52500 lines a second
+ * for the 30 fps table on every part (1750 lines), the 20 fps table of the
+ * T32 SDK's newer driver (2629 lines) and the 25 fps one (2100). The T33's
+ * default 25 fps table runs another clock: 1200 x 1867 x 25 = 46675, told
+ * by 0x0099 (0x1a, the 30 fps table's 0x04). The T32's 3.10 and 4.4 drivers'
+ * 20 fps table halves the line length to 900 at the driver's sclk of 900 x
+ * 1750 x 20: 35000 lines a second. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_gc5613_line_modes[] = {
+    { IMAGE_SENSOR_PART_T33, 1200, 46675, { 0x04, 0xb0, 0x1a } },
+    { IMAGE_SENSOR_PART_T33, 1200, 52500, { 0x04, 0xb0, 0x04 } },
+    { IMAGE_SENSOR_PART_T32, 900, 35000, { 0x03, 0x84, 0x16 } },
+    { IMAGE_SENSOR_PART_NONE, 1200, 52500, .any_sig = true },
+};
+
+static const ImageSensorLineTime image_sensor_gc5613_line = {
+    .hts = { 0x342, 0x343 }, .vts = { 0x340, 0x341 },
+    .sig = { 0x342, 0x343, 0x99 }, .nsig = 3,
+    .modes = image_sensor_gc5613_line_modes,
+    .n = ARRAY_SIZE(image_sensor_gc5613_line_modes),
+};
+
 static const ImageSensorLineMode image_sensor_sc2336_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 2250, 36000, { 0x53, 0x09, 0x0c, 0x1c, 0x28 } },
 };
