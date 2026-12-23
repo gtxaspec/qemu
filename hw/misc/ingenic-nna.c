@@ -70,8 +70,8 @@
  *     row * 3 + column a kernel position; their W groups follow in snake
  *     order: row 1 reversed) x 0x3c + 1 planes of 32 input
  *     channels; pixel (r, c) tap (ky, kx) reads the pixel
- *     word + (r * Sy + ky) * 0x39 + c * Sx + kx + plane * 0x37 * vec / 8,
- *     4 pixels to a line, vec bytes each (8 << 0x55), or pad (0x2f) when
+ *     word + (r * Sy + ky) * 0x39 + c * Sx + kx + plane * 0x37 * ifbit /
+ *     2, 4 pixels to a line (a T41LQ's, 1900 random MACs), or pad (0x2f) when
  *     MACTL_FP_X/Y (0x2b/0x29) put it outside FP_W/H (0x2e/0x2c). Bit 0 of
  *     the immediate moves the W read pointer past what it used; 0x30 sets
  *     that pointer and 0x34 steps it on from its last start. Bit 1 takes
@@ -112,10 +112,8 @@
  * stuck (they take two words' steps in turn), NNCMD 0x60 between the halves
  * of a line, the hang of a T41 when a single NNDWR 0x20 goes with 0x5a = 0,
  * what the WFCW words hold at power-on (0 here), what the registers
- * read back beyond what was written to them, the output a NNDRD reads before
- * any QSUM (the previous contents), and a second window a T41NQ also reads,
- * 120 pixels on, in a 4-bit 3x3 layout with two planes and a stride of 2
- * (where the sample's layers keep nothing).
+ * read back beyond what was written to them, and the output a NNDRD reads
+ * before any QSUM (the previous contents).
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -409,7 +407,7 @@ static void nn_fwrite(IngenicNnaState *s, unsigned p, const uint8_t *data)
 /* the 32 input channels of pixel address px: 4 pixels to a line */
 static void nn_fpixel(IngenicNnaState *s, int64_t px, int f[32])
 {
-    unsigned bits = nn_fbits(s);
+    unsigned bits = nn_ifbit(s);
 
     for (unsigned ch = 0; ch < 32; ch++) {
         f[ch] = 0;
@@ -534,14 +532,9 @@ static void nn_mac(IngenicNnaState *s, unsigned imm, int32_t word)
     int fx = nn_sreg12(s, 0x2b), fy = nn_sreg12(s, 0x29);
     int fw = s->reg[0x2e], fh = s->reg[0x2c];
     int pad = s->reg[0x2f] & ((1 << nn_ifbit(s)) - 1);
-    int64_t pl_px = s->reg[0x37] * nn_vec(s) / 8;
+    int64_t pl_px = s->reg[0x37] * nn_ifbit(s) / 2;
     int w[32][32], f[32];
 
-    if (nn_ifbit(s) != 8 && nn_ifbit(s) != 4) {
-        qemu_log_mask(LOG_UNIMP, "ingenic-nna: %u-bit features\n",
-                      nn_ifbit(s));
-        return;
-    }
     if (s->t40) {
         if (nn_ifbit(s) != 8) {
             qemu_log_mask(LOG_UNIMP, "ingenic-nna: T40 %u-bit features\n",
