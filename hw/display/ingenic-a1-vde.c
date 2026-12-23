@@ -368,20 +368,24 @@ static int64_t vde_frame_ns(IngenicA1VdeState *s)
  * late, and counting from them slows the frame rate (49 Hz for a 60 Hz mode
  * with four busy host cores). A frame more than a period late is dropped.
  */
+static void vde_arm_early(IngenicA1VdeState *s, int64_t now)
+{
+    int64_t cap = s->frame_ns / 8;
+
+    timer_mod(s->mixer, MAX(s->frame_due - MIN(MIXER_LEAD_NS, cap), now));
+    timer_mod(s->early, MAX(s->frame_due - MIN(EARLY_LEAD_NS, cap), now));
+}
+
 static void vde_arm(IngenicA1VdeState *s, int64_t now, int64_t due)
 {
-    int64_t cap;
-
     s->frame_ns = vde_frame_ns(s);
-    cap = s->frame_ns / 8;
     due += s->frame_ns;
     if (due <= now) {
         due = now + s->frame_ns;
     }
     s->frame_due = due;
     timer_mod(s->frame, due);
-    timer_mod(s->mixer, MAX(due - MIN(MIXER_LEAD_NS, cap), now));
-    timer_mod(s->early, MAX(due - MIN(EARLY_LEAD_NS, cap), now));
+    vde_arm_early(s, now);
 }
 
 /* The late events: vde_st lines of the timing after the frame's end */
@@ -425,6 +429,11 @@ static void vde_mixer(void *opaque)
 static void vde_early(void *opaque)
 {
     vde_raise(opaque, INT0_EARLY);
+}
+
+/* The half-frame timer of the first stream version: never armed now */
+static void vde_half_unused(void *opaque)
+{
 }
 
 static void vde_late(void *opaque)
@@ -819,6 +828,7 @@ static void vde_reset_hold(Object *obj, ResetType type)
     timer_del(s->mixer);
     timer_del(s->early);
     timer_del(s->late);
+    timer_del(s->half);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->intp, 0, sizeof(s->intp));
     for (int i = 0; i < ARRAY_SIZE(vde_regs); i++) {
@@ -847,21 +857,42 @@ static void vde_init(Object *obj)
     s->mixer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_mixer, s);
     s->early = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_early, s);
     s->late = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_late, s);
+    s->half = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_half_unused, s);
+}
+
+/*
+ * Version 1 had a half-frame timer where `half` is and no frame_due, mixer,
+ * early or late: the frame timer's expiry is the frame's end, so the
+ * phases' timers are armed from it
+ */
+static int vde_post_load(void *opaque, int version_id)
+{
+    IngenicA1VdeState *s = opaque;
+
+    if (version_id < 2 && timer_pending(s->frame)) {
+        s->frame_due = timer_expire_time_ns(s->frame);
+        vde_arm_early(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+    timer_del(s->half);
+    return 0;
 }
 
 static const VMStateDescription vmstate_ingenic_a1_vde = {
     .name = "ingenic-a1-vde",
     .version_id = 2,
-    .minimum_version_id = 2,
+    .minimum_version_id = 1,
+    .post_load = vde_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicA1VdeState,
                              INGENIC_A1_VDE_SIZE / 4),
         VMSTATE_UINT32_ARRAY(intp, IngenicA1VdeState, INGENIC_A1_VDE_INTP),
         VMSTATE_INT64(frame_ns, IngenicA1VdeState),
         VMSTATE_TIMER_PTR(frame, IngenicA1VdeState),
-        VMSTATE_TIMER_PTR(mixer, IngenicA1VdeState),
-        VMSTATE_TIMER_PTR(early, IngenicA1VdeState),
-        VMSTATE_TIMER_PTR(late, IngenicA1VdeState),
+        VMSTATE_TIMER_PTR(half, IngenicA1VdeState),
+        VMSTATE_TIMER_PTR_V(mixer, IngenicA1VdeState, 2),
+        VMSTATE_TIMER_PTR_V(early, IngenicA1VdeState, 2),
+        VMSTATE_TIMER_PTR_V(late, IngenicA1VdeState, 2),
+        VMSTATE_INT64_V(frame_due, IngenicA1VdeState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
