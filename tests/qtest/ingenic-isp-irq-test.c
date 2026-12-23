@@ -2,16 +2,12 @@
  * QTest testcase for when a T31's and a T41's ISP and VIC raise their
  * interrupts
  *
- * As a T31X (gc2053, 1080p at 30 fps) raises them, timed from user space
- * against /proc/interrupts over 120 frames: the VIC's interrupt (isp-w02)
- * once a frame, as it takes the frame in, and the core's frame start 0.53
- * to 0.79 ms after it; the frame's statistics, channel dones and frame
- * end as 6 to 9 interrupts of the core (isp-m0) within about 165 us at
- * its end, 1.8 to 2.1 ms before the next frame's VIC interrupt. tx-isp
- * serves every one of its blocks from either line, so a VIC bit raised
- * with the core's is cleared before the VIC's line is taken. The model
- * raises the end's bits together: their order and spacing inside the
- * 165 us were not seen.
+ * A T31X's (gc2053, 1080p, and gc4653, 1440p, both at 30 fps): the VIC's
+ * interrupt (isp-w02) once a frame, as it takes the frame in, and the core's
+ * frame start 0.7 ms after it; at the frame's end its statistics, channel
+ * dones, frame end and other bits in six steps within 0.33 ms (isp-m0).
+ * tx-isp serves every one of its blocks from either line, so a VIC bit
+ * raised with the core's is cleared before the VIC's line is taken.
  *
  * Copyright (C) 2026 Andy <andylee77@users.noreply.github.com>
  *
@@ -24,6 +20,7 @@
 
 #define ISP             0x13300000
 #define CPM_CLKGR0      0x10000020
+#define INT_EN          0x0b0
 #define INT_STA         0x0b4
 #define INT_CLR         0x0b8
 #define CH_EN           0x9804
@@ -45,11 +42,18 @@
 #define AE_ZONES        (1u << 26)
 #define AE_HIST         (1u << 27)
 #define AWB             (1u << 30)
+/* a frame's end by the time its first bits rise, and those with no name */
+#define END_FIRST       (FRAME_END | 1u << 16)
+#define END_US          328
+#define END_REST        0x03ea4000
+#define END_STEPS       6
+
+#define T31_ARGS        "-machine ingenic-t31 -device image-sensor," \
+                        "model=jxq03,bus=i2c0,fps=25"
 
 static QTestState *start(void)
 {
-    QTestState *qts = qtest_init("-machine ingenic-t31 -device image-sensor,"
-                                 "model=jxq03,bus=i2c0,fps=25");
+    QTestState *qts = qtest_init(T31_ARGS);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, ISP + 0x4, 1920 << 16 | 1080);
@@ -106,8 +110,8 @@ static void test_start(void)
 }
 
 /*
- * The frame's end: the statistics, the channel's done and the frame end
- * together, none of them before it
+ * The frame's end: the statistics, the channel's done, the frame end and the
+ * rest within 0.33 ms, none of them before it
  */
 static void test_end(void)
 {
@@ -120,11 +124,13 @@ static void test_end(void)
     qtest_clock_step(qts, END_NS - 2 * MS - US);
     g_assert_cmphex(sta(qts), ==, 0);
     qtest_clock_step(qts, US);
+    g_assert_cmphex(sta(qts), ==, END_FIRST);
+    qtest_clock_step(qts, END_US * US);
     g_assert_cmphex(sta(qts), ==, AE_ZONES | AE_HIST | AWB | CH0_DONE |
-                                  FRAME_END);
+                                  END_FIRST | END_REST);
     qtest_writel(qts, ISP + INT_CLR, sta(qts));
     /* the next frame: the VIC's bit first, again */
-    qtest_clock_step(qts, FRAME_NS - END_NS);
+    qtest_clock_step(qts, FRAME_NS - END_NS - END_US * US);
     g_assert_cmphex(qtest_readl(qts, ISP + VIC_STA) & 1, ==, 1);
     g_assert_cmphex(sta(qts), ==, 0);
     qtest_quit(qts);
@@ -169,14 +175,196 @@ static void test_migrate(void)
                              "{ 'uri': %s } }", uri);
     wait_status(src, "query-migrate", "active");
 
-    dst = qtest_initf("-machine ingenic-t31 -device image-sensor,"
-                      "model=jxq03,bus=i2c0,fps=25 -incoming %s", uri);
+    dst = qtest_initf(T31_ARGS " -incoming %s", uri);
     wait_status(dst, "query-status", "inmigrate");
     qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
     g_assert_cmphex(sta(dst), ==, 0);
     qtest_clock_step(dst, 2 * MS);
     g_assert_cmphex(sta(dst), ==, FRAME_START);
 
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
+/* The bits each look at the core's word finds in @ns, 10 us apart, served */
+static unsigned t31_run(QTestState *qts, int64_t ns, uint32_t *bits,
+                        int64_t *at, unsigned max)
+{
+    unsigned n = 0;
+
+    for (int64_t t = 0; t < ns; t += 10 * US) {
+        uint32_t v = sta(qts);
+
+        if (v) {
+            g_assert_cmpuint(n, <, max);
+            qtest_writel(qts, ISP + INT_CLR, v);
+            bits[n] = v;
+            at[n++] = t;
+        }
+        v = qtest_readl(qts, ISP + VIC_STA);
+        qtest_writel(qts, ISP + VIC_CLR, v);
+        qtest_clock_step(qts, 10 * US);
+    }
+    return n;
+}
+
+static const uint32_t t31_steps[END_STEPS] = {
+    END_FIRST, 1u << 14 | 1u << 17 | AE_ZONES | AE_HIST | AWB,
+    1u << 19 | 1u << 21 | 1u << 22, 1u << 24, 1u << 25, 1u << 23 | CH0_DONE,
+};
+
+/* The channel's done read and its buffer given again */
+static void t31_push(QTestState *qts)
+{
+    qtest_readl(qts, ISP + CH0 + 0x74);
+    qtest_readl(qts, ISP + CH0 + 0x8c);
+    qtest_writel(qts, ISP + CH0 + 0x6c, BUF);
+    qtest_writel(qts, ISP + CH0 + 0x84, BUF + 0x1000);
+}
+
+/* Served at once, a frame is seven interrupts of the core, at their times */
+static void test_steps(void)
+{
+    static const int64_t us[END_STEPS] = { 0, 118, 163, 240, 307, 328 };
+    QTestState *qts = start();
+    uint32_t bits[16];
+    int64_t at[16];
+
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    for (int f = 0; f < 3; f++) {
+        unsigned n = t31_run(qts, END_NS + MS, bits, at, ARRAY_SIZE(bits));
+
+        g_assert_cmpuint(n, ==, 1 + END_STEPS);
+        g_assert_cmphex(bits[0], ==, FRAME_START);
+        g_assert_cmpint(at[0], ==, 710 * US);
+        for (unsigned i = 0; i < END_STEPS; i++) {
+            g_assert_cmphex(bits[1 + i], ==, t31_steps[i]);
+            /* the last comes 21 us on, but not within 50 of the serving */
+            g_assert_cmpint(at[1 + i], >=, END_NS + us[i] * US);
+            g_assert_cmpint(at[1 + i], <=, END_NS + (us[i] + 40) * US);
+        }
+        t31_push(qts);
+        qtest_clock_step(qts, FRAME_NS - END_NS - MS);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A handler 0.4 ms late with the first step gets the channel's done with the
+ * next, as it is due by then, and the others one by one
+ */
+static void test_late(void)
+{
+    QTestState *qts = start();
+    uint32_t bits[16];
+    int64_t at[16];
+
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    t31_run(qts, END_NS, bits, at, ARRAY_SIZE(bits));
+    qtest_clock_step(qts, 400 * US);
+    g_assert_cmpuint(t31_run(qts, MS, bits, at, ARRAY_SIZE(bits)), ==,
+                     END_STEPS);
+    for (unsigned i = 0; i < END_STEPS; i++) {
+        uint32_t want = t31_steps[i] & ~CH0_DONE;
+
+        g_assert_cmphex(bits[i], ==, want | (i == 1 ? CH0_DONE : 0));
+    }
+    qtest_quit(qts);
+}
+
+/* A handler that does not come gets them all, 2 ms apart, in one */
+static void test_unserved(void)
+{
+    QTestState *qts = start();
+
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    qtest_clock_step(qts, 2 * MS);
+    qtest_writel(qts, ISP + INT_CLR, sta(qts));
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    qtest_clock_step(qts, END_NS - 2 * MS + MS);
+    g_assert_cmphex(sta(qts), ==, END_FIRST);
+    qtest_clock_step(qts, FRAME_NS / 2);
+    qtest_writel(qts, ISP + VIC_CLR, 1);
+    g_assert_cmphex(sta(qts), ==, FRAME_START | AE_ZONES | AE_HIST | AWB |
+                                  CH0_DONE | END_FIRST | END_REST);
+    qtest_quit(qts);
+}
+
+/*
+ * A VIC stopped, or the core's clock, in the steps of a frame's end: no more
+ * of them, or the others once it runs again
+ */
+static void test_stopped(const void *data)
+{
+    bool gate = data;
+    QTestState *qts = start();
+    uint32_t bits[16];
+    int64_t at[16];
+    unsigned n;
+
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    t31_run(qts, END_NS + 130 * US, bits, at, ARRAY_SIZE(bits));
+    if (gate) {
+        uint32_t gates = qtest_readl(qts, CPM_CLKGR0);
+
+        qtest_writel(qts, CPM_CLKGR0, gates | 1u << 23);
+        qtest_clock_step(qts, 5 * MS);
+        qtest_writel(qts, CPM_CLKGR0, gates);
+        g_assert_cmphex(sta(qts), ==, 0);
+        n = t31_run(qts, MS, bits, at, ARRAY_SIZE(bits));
+        g_assert_cmpuint(n, ==, END_STEPS - 2);
+        for (unsigned i = 0; i < n; i++) {
+            g_assert_cmphex(bits[i], ==, t31_steps[2 + i]);
+        }
+    } else {
+        qtest_writel(qts, ISP + VIC_CTRL, 4);
+        g_assert_cmpuint(t31_run(qts, 5 * MS, bits, at, ARRAY_SIZE(bits)), ==,
+                         0);
+        /* nor the core's start of a frame stopped before it */
+        qtest_writel(qts, ISP + VIC_CTRL, 1);
+        qtest_clock_step(qts, 100 * US);
+        qtest_writel(qts, ISP + VIC_CTRL, 4);
+        qtest_writel(qts, ISP + INT_CLR, sta(qts));
+        g_assert_cmpuint(t31_run(qts, 5 * MS, bits, at, ARRAY_SIZE(bits)), ==,
+                         0);
+    }
+    qtest_quit(qts);
+}
+
+/* Saved in the steps of a frame's end: the loading QEMU goes on with them */
+static void test_steps_migrate(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/ingenic-isp-irq-t31-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *src = start(), *dst;
+    uint32_t bits[16];
+    int64_t at[16];
+    unsigned n;
+
+    qtest_writel(src, ISP + INT_EN, ~0u);
+    qtest_writel(src, ISP + VIC_CTRL, 1);
+    t31_run(src, END_NS + 130 * US, bits, at, ARRAY_SIZE(bits));
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+
+    dst = qtest_initf(T31_ARGS " -incoming %s", uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+    /* qtest's clock starts at 0 again */
+    qtest_clock_step(dst, END_NS + 130 * US);
+    n = t31_run(dst, MS, bits, at, ARRAY_SIZE(bits));
+    g_assert_cmpuint(n, ==, END_STEPS - 2);
+    for (unsigned i = 0; i < n; i++) {
+        g_assert_cmphex(bits[i], ==, t31_steps[2 + i]);
+    }
     qtest_quit(dst);
     qtest_quit(src);
     unlink(path);
@@ -489,6 +677,13 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-isp-irq/t31/start", test_start);
     qtest_add_func("/ingenic-isp-irq/t31/end", test_end);
     qtest_add_func("/ingenic-isp-irq/t31/migrate", test_migrate);
+    qtest_add_func("/ingenic-isp-irq/t31/steps", test_steps);
+    qtest_add_func("/ingenic-isp-irq/t31/late", test_late);
+    qtest_add_func("/ingenic-isp-irq/t31/unserved", test_unserved);
+    qtest_add_data_func("/ingenic-isp-irq/t31/gate", (void *)true,
+                        test_stopped);
+    qtest_add_data_func("/ingenic-isp-irq/t31/stop", NULL, test_stopped);
+    qtest_add_func("/ingenic-isp-irq/t31/steps-migrate", test_steps_migrate);
     qtest_add_func("/ingenic-isp-irq/t41/steps", test_t41_steps);
     qtest_add_func("/ingenic-isp-irq/t41/unserved", test_t41_unserved);
     qtest_add_func("/ingenic-isp-irq/t41/stop", test_t41_stop);

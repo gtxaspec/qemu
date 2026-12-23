@@ -611,8 +611,13 @@ and seven of the core (`isp-m0`), as a T41LQ counts them; a T41NQ counts
 last one, so a guest slower than the part counts most of them (6.0 to 6.5
 of the core on a host that keeps up, 4 on one that does not), and a
 frame's buffers are handed over a few milliseconds after they are filled.
-The other parts' cores raise a frame's bits together, a T31's in three
-goes (`ingenic-isp-irq-test`).
+
+A T31's core raises the end of a frame in six steps within 0.33 ms, and its
+start 0.7 ms after the VIC's interrupt, as a T31X does, which counts 6.99
+core interrupts a frame; the guest counts 7.0. They wait for the guest in
+the same way, but the channels' done come at their time whatever it has
+served, as the driver has only until the next frame to queue a buffer. The
+other parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
 
 The encoders behind them:
 

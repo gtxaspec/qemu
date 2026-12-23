@@ -228,7 +228,7 @@ struct IngenicIspState {
     bool defer_done;                    /* a frame's channels are working */
     uint32_t late_chans, late_done, late_rest;
     int64_t late_due;                   /* when it ends, held by the gate */
-    /* T31: the core's frame start, due a few lines after the VIC's bit */
+    /* T31: the core's frame start, due a while after the VIC's bit */
     QEMUTimer *start_timer;
     int64_t start_at;                   /* when, or -1: none waits */
     bool hold_stats;                    /* a frame's statistics are made */
@@ -240,12 +240,14 @@ struct IngenicIspState {
     } raised[INGENIC_ISP_RAISED];
     unsigned raised_n;
     bool raising;                       /* isp_raise() takes effect */
-    /* T41: the last frame's interrupts, which rise in steps */
+    bool ending;                        /* T31: a frame's end raises its bits */
+    /* T31, T41: the last frame's interrupts, which rise in steps */
     QEMUTimer *step_timer;
     uint32_t step;                      /* the next one; past them: none */
     uint32_t step_new[4];               /* the bits, core, modules, DMAs */
     uint32_t step_bits[4];              /* and VIC: a new frame's, this one's */
     int64_t frame_at, step_at;          /* the new frame's time, the step's */
+    int64_t steps_at;                   /* when the first of them came */
     int64_t step_line, step_blank;      /* its sensor's line and blanking */
     int64_t served_at;                  /* the guest served the last then */
     bool step_waits;                    /* or it waits for it to */

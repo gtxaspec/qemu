@@ -203,8 +203,9 @@
  *   enable register gates the ISP interrupt and the clear register clears.
  *   A VIC's status (bit 0: frame done, bit 4 on the T40: frame start) is
  *   masked by VIC_INT_MSK and cleared through VIC_INT_CLR. All of a
- *   frame's bits rise together as it is made, on a T31 its end's a period
- *   later, and on a T41 in steps (see ingenic_t41_isp_steps).
+ *   frame's bits rise together as it is made, but on a T31 its end's, a
+ *   period later, and on a T41 all in steps (see ingenic_t31_isp_steps and
+ *   ingenic_t41_isp_steps).
  *
  * - The T32, T40 and T41 drivers request the ISP idle through 0x200 bit 0
  *   before they reconfigure, and spin until 0x204 bit 0 says so; frames
@@ -1615,9 +1616,8 @@ struct IngenicIspLayout {
     hwaddr first_frame, first_done; /* read 1 from the VIC's first frame */
                                     /* and the channels' first done after */
                                     /* a reset */
-    uint32_t start_lines;           /* the core's frame start comes these */
-                                    /* sensor lines after the VIC's bit; */
-                                    /* 0: with it */
+    uint32_t start_us;              /* the core's frame start comes this */
+                                    /* long after the VIC's bit; 0: with it */
     uint32_t end_stats;             /* statistics bits that come at the */
                                     /* frame's end (late_done) */
     hwaddr ch_busy;                 /* reads 0 */
@@ -1674,7 +1674,10 @@ struct IngenicIspLayout {
     IngenicIspTick dma;             /* its DMAs' frame done */
     IngenicIspTick lists[2];        /* lists 0-31's and 32-63's done */
     const IngenicIspStep *steps;    /* a frame's interrupts in order; none: */
-    unsigned nsteps;                /* they all rise as it is made */
+    unsigned nsteps;                /* they all rise as it is made. With */
+                                    /* late_done they are its end's */
+    uint32_t step_chans;            /* the channels' done, which come at */
+                                    /* their time however late the guest */
     const IngenicIspStats *stats;
     const IngenicIspOsd *osd;
     const IngenicIspChanRegs *chan;
@@ -1843,6 +1846,37 @@ static const IngenicIspResetVal ingenic_t31_isp_reset[] = {
     { 0x00114, 0x00777111 },
 };
 
+/*
+ * A T31X (gc4653, 2560x1440, 30 fps) counts 6.99 core interrupts a frame and
+ * one of the VIC. Polled every 1.4 us with the driver's handler thread kept
+ * off, its frame's end raises 31 (AF) some three lines before the VIC has
+ * counted the frame's last, and from there on, the same in every frame:
+ *
+ *   118 us  14, 26 (AE's zones), 30 (AWB), 27 (AE's histogram), 18 (ADR);
+ *           17 within 10 us
+ *   163 us  19, 20 (defog), 21, 22
+ *   240 us  24
+ *   307 us  25
+ *   328 us  1 and 0 (the channels' done), 23
+ *
+ * 16 comes within microseconds of 31. 13 (the frame's end), which the driver
+ * counts each frame, was not seen by itself anywhere in the frame, so it is
+ * taken to come with these two. What 14, 16, 17, 19 and 21 to 25 stand for
+ * is not known, and the driver takes no notice of them. 28 and 29 (AE1's)
+ * come in WDR only and are placed with AE0's.
+ */
+#define T31_CHANS_DONE      0x7
+#define T31_FRAME_END       BIT(13)
+
+static const IngenicIspStep ingenic_t31_isp_steps[] = {
+    { .core = BIT(31) | BIT(16) | T31_FRAME_END },
+    { .core = 0x7c064000, .us = 118 },
+    { .core = BIT(19) | BIT(20) | BIT(21) | BIT(22), .us = 45 },
+    { .core = BIT(24), .us = 77 },
+    { .core = BIT(25), .us = 67 },
+    { .core = BIT(23) | T31_CHANS_DONE, .us = 21 },
+};
+
 static const IngenicIspLayout ingenic_t31_isp_layout = {
     .reset = ingenic_t31_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t31_isp_reset),
@@ -1854,7 +1888,11 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
           .ch_en = 0x9804, .ch = 0x9900, .busy = 0x9808 },
     },
     .int_frame_start = BIT(12),
-    .int_frame_end = BIT(13),
+    .int_frame_end = T31_FRAME_END | BIT(14) | BIT(16) | BIT(17) | BIT(19) |
+                     BIT(21) | BIT(22) | BIT(23) | BIT(24) | BIT(25),
+    .steps = ingenic_t31_isp_steps,
+    .nsteps = ARRAY_SIZE(ingenic_t31_isp_steps),
+    .step_chans = T31_CHANS_DONE,
     /*
      * A T31X (gc2053, raptor) read from user space every 6 to 10 us over
      * fourteen starts of the streamer: both 0 after the soft reset tx-isp
@@ -1867,15 +1905,12 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
     .first_frame = 0x060,
     .first_done = 0x064,
     /*
-     * A T31X (gc2053, 1080p at 30 fps), its interrupts timed from user
-     * space at 130 us over 120 frames: the VIC's interrupt comes 1.8 to
-     * 2.1 ms after a frame's end and the core's frame start 0.53 to 0.79
-     * ms after it; the end's statistics, channel dones and frame end come
-     * as 6 to 9 interrupts within about 165 us, raised here together.
-     * start_lines is that 0.65 ms as lines of this one sensor and mode;
-     * whether the part counts lines or time was not shown.
+     * The core's frame start comes 706 to 708 us after the VIC's interrupt
+     * on a T31X with a gc4653 (1440p, 30 fps; 34 of its lines), 530 to 790
+     * on one with a gc2053 (1080p, 30 fps; 28 of its lines are 790), timed
+     * from user space at 130 us: a time, not lines.
      */
-    .start_lines = 28,
+    .start_us = 707,
     .end_stats = BIT(18) | BIT(20) | BIT(26) | BIT(27) | BIT(28) |
                  BIT(29) | BIT(30) | BIT(31),
     .stats = &ingenic_t31_isp_stats,
@@ -2872,7 +2907,7 @@ static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits)
     if (!bits) {
         return;
     }
-    if (s->txn && !s->raising) {
+    if ((s->txn || s->ending) && !s->raising) {
         /* a pass's bits show together, whatever the guest writes meanwhile */
         isp_raise_later(s, off, bits);
         return;
@@ -2883,7 +2918,7 @@ static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits)
     }
 }
 
-/* The T31's frame start, due a few lines after the VIC's bit */
+/* The T31's frame start, due a while after the VIC's bit */
 static void isp_start_timer(void *opaque)
 {
     IngenicIspState *s = opaque;
@@ -2916,6 +2951,20 @@ static bool isp_step_take(IngenicIspState *s, hwaddr off, uint32_t bits)
 {
     const IngenicIspLayout *l = isp_layout(s);
 
+    if (l->steps && l->late_done) {
+        /* its end's bits only */
+        uint32_t end = 0;
+
+        for (unsigned i = 0; i < l->nsteps; i++) {
+            end |= l->steps[i].core;
+        }
+        if (off != isp_step_reg(l, 0)) {
+            return false;
+        }
+        s->step_new[0] |= bits & end;
+        isp_raise(s, off, bits & ~end);
+        return true;
+    }
     for (unsigned w = 0; l->steps && w < ARRAY_SIZE(s->step_new); w++) {
         if (off == isp_step_reg(l, w)) {
             /* the VIC's errors do not wait */
@@ -2940,16 +2989,46 @@ static void isp_step_raise(IngenicIspState *s, const uint32_t *bits)
     isp_raise(s, isp_step_reg(l, 3), bits[3]);
 }
 
+/* The time between step @n and the one before */
+static int64_t isp_step_after(IngenicIspState *s, unsigned n)
+{
+    const IngenicIspStep *t = &isp_layout(s)->steps[n];
+
+    return MAX(t->lines * s->step_line + t->us * SCALE_US +
+               t->blank * s->step_blank / 100, 0);
+}
+
+/*
+ * Whether the channels' done are due, counted from the first step: a guest
+ * that is late with the steps before them would else have less time than on
+ * the part to queue the next frame's buffers, and lose frames
+ */
+static bool isp_step_chans_due(IngenicIspState *s)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    int64_t at = s->steps_at;
+
+    for (unsigned n = 0; n < l->nsteps; n++) {
+        at += n ? isp_step_after(s, n) : 0;
+        if (l->steps[n].core & l->step_chans) {
+            return at <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
+    }
+    return false;
+}
+
 /* The step a frame is at: its bits rise, and it goes on to the next */
 static void isp_step(IngenicIspState *s)
 {
+    uint32_t chans = isp_step_chans_due(s) ? isp_layout(s)->step_chans : 0;
     const IngenicIspLayout *l = isp_layout(s);
     const IngenicIspStep *t = &l->steps[s->step++];
     uint32_t bits[] = {
-        s->step_bits[0] & t->core, s->step_bits[1] & t->tick,
+        s->step_bits[0] & (t->core | chans), s->step_bits[1] & t->tick,
         s->step_bits[2] & t->dma, s->step_bits[3] & t->vic,
     };
 
+    s->step_bits[0] &= ~chans;
     s->core_started |= (bits[0] & l->int_frame_start) != 0;
     s->vic_started |= (bits[3] & l->vic_frame_start) != 0;
     isp_step_raise(s, bits);
@@ -2960,15 +3039,11 @@ static void isp_step_next(IngenicIspState *s)
     const IngenicIspLayout *l = isp_layout(s);
 
     if (s->step < l->nsteps) {
-        const IngenicIspStep *t = &l->steps[s->step];
-        int64_t wait = t->lines * s->step_line + t->us * SCALE_US +
-                       t->blank * s->step_blank / 100;
-
         /*
          * Counted from when the sensor sent the frame: those that the host's
          * time making it has overtaken come one after the other
          */
-        s->step_at += MAX(wait, 0);
+        s->step_at += isp_step_after(s, s->step);
         timer_mod(s->step_timer, s->step_at);
     }
 }
@@ -3029,7 +3104,7 @@ static void isp_steps_stop(IngenicIspState *s, bool vic)
     }
 }
 
-/* A frame is made, whose bits rise in steps from now on */
+/* A frame is made, or on a T31 has ended: its bits rise in steps now */
 static void isp_steps_start(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
@@ -3037,7 +3112,8 @@ static void isp_steps_start(IngenicIspState *s)
     uint32_t rate, lines, first[4] = { 0 };
     int64_t period;
 
-    if (!l->steps || !(s->step_new[3] & VIC_INT_FRAME_DONE)) {
+    if (!l->steps || !(l->late_done ? s->step_new[0] & T31_FRAME_END :
+                       s->step_new[3] & VIC_INT_FRAME_DONE)) {
         return;
     }
     /* what a frame made late left of the last one's */
@@ -3067,8 +3143,10 @@ static void isp_steps_start(IngenicIspState *s)
     s->step_line = rate ? NANOSECONDS_PER_SECOND / rate : 0;
     s->step_blank = MAX(period - lines * s->step_line, 0);
     s->step = 0;
-    s->step_at = s->frame_at;
+    s->step_at = l->late_done ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) :
+                 s->frame_at;
     s->step_waits = false;
+    s->steps_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     isp_step(s);
     isp_step_next(s);
 }
@@ -11093,6 +11171,7 @@ static void isp_late_end(IngenicIspState *s)
 
     timer_del(s->late_timer);
     s->late_pending = false;
+    s->ending = l->steps;
     if (chans & BIT(0)) {
         isp_raise(s, pipe->int_sta, l->int_ch0);
     }
@@ -11143,6 +11222,7 @@ static void isp_late_end(IngenicIspState *s)
     isp_raise(s, pipe->int_sta, s->held_stats);
     s->held_stats = 0;
     isp_frame_end_irq(s, 0);
+    s->ending = false;
     isp_update(s);
 }
 
@@ -11213,7 +11293,7 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
     if (!p) {
         isp_mdns_frame(s, sensor, frame);
     }
-    if (!l->start_lines || p) {
+    if (!l->start_us || p) {
         isp_raise(s, pipe->int_sta, l->int_frame_start);
     }
     isp_tick(s, &l->tick, l->tick.start);
@@ -11296,21 +11376,18 @@ static void isp_core_frame(IngenicIspState *s, ImageSensorState *sensor,
     if (!late) {
         isp_frame_end_irq(s, p);
     }
-    if (l->start_lines && !p) {
+    if (l->start_us && !p) {
         /*
-         * The core's frame start comes a few lines after the VIC's bit,
-         * which the caller raises now, once the frame is made: timed from
-         * here, so the host's time making it does not close the gap
+         * The core's frame start comes a while after the VIC's bit, which
+         * the caller raises now, once the frame is made: timed from here,
+         * so the host's time making it does not close the gap
          */
-        uint32_t rate = image_sensor_line_rate(sensor, l->raw_part);
-
         if (s->start_at >= 0) {
             /* the last frame's, still waiting */
             isp_raise(s, pipe->int_sta, l->int_frame_start);
         }
         s->start_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      (rate ? (int64_t)l->start_lines *
-                              NANOSECONDS_PER_SECOND / rate : 0);
+                      l->start_us * SCALE_US;
         if (!s->gated) {
             timer_mod(s->start_timer, s->start_at);
         }
@@ -11754,6 +11831,9 @@ static void isp_vic_stop(IngenicIspState *s, int vic)
     timer_del(s->vic[vic].timer);
     if (isp_layout(s)->steps) {
         isp_steps_stop(s, true);
+        /* nor does the core start a frame of which it gets no more */
+        timer_del(s->start_timer);
+        s->start_at = -1;
     }
     if (vic < isp_layout(s)->pipes) {
         s->msca_busy_at[vic] = 0;
@@ -11842,6 +11922,7 @@ static void isp_clock_now(void *opaque, int n, int level)
                       timer_expire_time_ns(s->late_timer) : -1;
         timer_del(s->late_timer);
         timer_del(s->start_timer);
+        timer_del(s->step_timer);
         return;
     }
     if (l->gate_holds) {
@@ -11856,6 +11937,12 @@ static void isp_clock_now(void *opaque, int n, int level)
         if (s->start_at >= 0) {
             s->start_at += d;
             timer_mod(s->start_timer, s->start_at);
+        }
+        if (s->step < l->nsteps) {
+            s->step_at += d;
+            s->steps_at += d;
+            s->step_waits = false;
+            timer_mod(s->step_timer, s->step_at);
         }
 
         for (unsigned p = 0; p < INGENIC_ISP_PIPES; p++) {
@@ -13810,10 +13897,23 @@ static bool isp_step_needed(void *opaque)
            s->core_started;
 }
 
+/* When the first came is not saved: no earlier than counted from the next */
+static int isp_step_post_load(void *opaque, int version_id)
+{
+    IngenicIspState *s = opaque;
+
+    s->steps_at = s->step_at;
+    for (unsigned n = 1; n <= s->step && n < isp_layout(s)->nsteps; n++) {
+        s->steps_at -= isp_step_after(s, n);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_ingenic_isp_step_sub = {
     .name = TYPE_INGENIC_ISP "/step",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = isp_step_post_load,
     .needed = isp_step_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(step_timer, IngenicIspState),
