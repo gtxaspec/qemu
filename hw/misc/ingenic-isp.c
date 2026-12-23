@@ -8653,7 +8653,6 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
     g_autofree IspT31Span *afs = g_new(IspT31Span, fw);
     g_autofree IspT31Span *dfs = g_new(IspT31Span, fw);
     unsigned naf, ndf;
-    g_autofree IspT31Row *r = g_new0(IspT31Row, 1);
     g_autofree IspT31Zone *af = g_new0(IspT31Zone, STATS_ZONES);
     g_autofree IspT31Zone *df =
         g_new0(IspT31Zone, T31_DEFOG_ROWS * T31_DEFOG_COLS);
