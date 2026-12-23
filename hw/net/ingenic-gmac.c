@@ -859,11 +859,14 @@ static void gmac_rx_store(IngenicGmacState *s, const uint8_t *data,
         done = off >= len;
         next = gmac_next_desc(s, base, addr, chain, end, des[3]);
 
+        /*
+         * The write that clears OWN comes last and once: a driver polls the
+         * ring while frames arrive, and takes the descriptor as it finds it
+         */
         st = (nd ? 0 : RDES0_FS) | (MIN(off, 0x3fff) << RDES0_FL_SHIFT);
-        gmac_desc_write_word(s, addr, 0, st);
         if (!done) {
             gmac_desc_read(s, next, nd_des);
-            trunc = !(nd_des[0] & RDES0_OWN);
+            trunc = next == addr || !(nd_des[0] & RDES0_OWN);
         }
         nd++;
         if (done || trunc) {
@@ -895,6 +898,7 @@ static void gmac_rx_store(IngenicGmacState *s, const uint8_t *data,
             s->dma_regs[DMA_IDX(DMA_CUR_RX_DESC)] = next;
             return;
         }
+        gmac_desc_write_word(s, addr, 0, st);
         addr = next;
     }
 }
