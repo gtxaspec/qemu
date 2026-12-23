@@ -72,8 +72,8 @@ static void ingenic_intc_input(void *opaque, int irq, int level)
     unsigned bank = irq / 32;
     uint32_t mask = 1u << (irq % 32);
 
-    if (bank >= INGENIC_INTC_NR_BANKS) {
-        return;
+    if (bank >= INGENIC_INTC_NR_BANKS || !(s->isr[bank] & mask) == !level) {
+        return;             /* not a source, or one that stays as it is */
     }
     if (level) {
         s->isr[bank] |= mask;
