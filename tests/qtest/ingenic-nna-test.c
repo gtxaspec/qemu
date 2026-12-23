@@ -23,6 +23,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
+#include "qemu/host-utils.h"
 #include "qemu/units.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
@@ -1309,15 +1310,22 @@ static void nn_wfcw_go(NnProg *g, unsigned len)
     add_word(g, NN_RWR, 0x51, 0);
 }
 
-static void nn_wfcw_lines(NnProg *g, unsigned port, unsigned first, unsigned n)
+/* halves @first to @end of the lines, a NNDWR each */
+static void nn_wfcw_halves(NnProg *g, unsigned port, unsigned first,
+                           unsigned end)
 {
-    for (unsigned i = 2 * first; i < 2 * (first + n); i++) {
+    for (unsigned i = first; i < end; i++) {
         NnRec *r = add(g, NN_DWR, 0x20 + port);
 
         for (unsigned ch = 0; ch < 4; ch++) {
             r->data[ch] = r->data[32 + ch] = (i / 2 + 1) >> (2 * ch) & 3;
         }
     }
+}
+
+static void nn_wfcw_lines(NnProg *g, unsigned port, unsigned first, unsigned n)
+{
+    nn_wfcw_halves(g, port, 2 * first, 2 * (first + n));
 }
 
 static void nn_wfcw_reads(NnProg *g, const uint16_t *want, unsigned n)
@@ -1479,34 +1487,47 @@ static void test_engine_f_wfcw_stuck(void)
 }
 
 /*
- * Make a saved state's ingenic-nna section one of version 4, which had
- * port_slot (the slots since NNCMD 0x60) where version 5 has its sequencer.
+ * Make a saved state's ingenic-nna section one of version 4 or 5. Version 6
+ * added port_limit and the 128 bytes a write waits for; version 4 had
+ * port_slot (the slots since NNCMD 0x60) where later ones have a sequencer.
  */
-static void nn_state_to_v4(const char *path, uint32_t slot)
+static void nn_state_to(unsigned version, const char *path, uint32_t slot)
 {
     static const char id[] = "\x0bingenic-nna";
     g_autofree gchar *file = NULL;
     gsize len;
-    char *v;
+    char *v, *end;
     /* window, nndma, reg, wfcw, 5 pointers, port_line, port_half */
     const size_t before = 64 * KiB + 8 * 4 + 0x80 * 4 + 32 + 5 * 4 + 8 + 8;
-    /* 3 pairs of bools, 5 pairs of words, 2 bools */
-    const size_t added = 3 * 2 + 5 * 8 + 2;
+    const size_t seq = 5 * 8;       /* port_pc to loop_left */
+    const size_t pair = 8 + 3 + 4 + 8 + 64;
 
     g_assert(g_file_get_contents(path, &file, &len, NULL));
+    file = g_realloc(file, len + 8);
+    end = file + len;
     for (v = file; memcmp(v, id, strlen(id)); v++) {
-        g_assert(v + strlen(id) + 8 + before + added < file + len);
+        g_assert(v + strlen(id) + 8 + before + 8 + seq + 2 + pair < end);
     }
     v += strlen(id) + 4;
-    g_assert_cmpuint(ldl_be_p(v), ==, 5);
-    stl_be_p(v, 4);
-    /* port_phase stays, after port_slot */
+    g_assert_cmpuint(ldl_be_p(v), ==, 6);
+    stl_be_p(v, version);
     v += 4 + before;
-    memmove(v + 16, v + 8 + added, file + len - (v + 8 + added));
-    memmove(v + 8, v, 8);
-    stl_be_p(v, slot);
-    stl_be_p(v + 4, 0);
-    len = len - added + 8;
+    if (version == 4) {
+        /* port_slot, port_phase, then what follows the pair */
+        memmove(v + 16, v + 8 + seq + 2 + pair,
+                end - (v + 8 + seq + 2 + pair));
+        memmove(v + 8, v, 8);
+        stl_be_p(v, slot);
+        stl_be_p(v + 4, 0);
+        len = len + 8 - seq - 2 - pair;
+    } else {
+        /* port_phase, port_first, port_odd and port_invert, the sequencer */
+        memmove(v + 8 + 6 + seq + 2, v + 8 + seq + 2 + pair,
+                end - (v + 8 + seq + 2 + pair));
+        memmove(v + 8 + 6, v + 8, seq + 2);
+        memset(v + 8, 0, 6);
+        len = len + 6 - pair;
+    }
     g_assert(g_file_set_contents(path, file, len, NULL));
 }
 
@@ -1529,11 +1550,12 @@ static void nn_wait_status(QTestState *qts, const char *cmd, const char *want)
 }
 
 /*
- * Stop after @first of @n lines, save, load and go on. @slot: as the version
- * 4 state with that position; negative: as saved.
+ * Stop after @first NNDWRs of @n lines, save, load as a state of @version (4:
+ * at @slot) and go on
  */
-static void nn_wfcw_saved(const uint16_t *prog, unsigned len, int slot,
-                          const uint16_t *want, unsigned first, unsigned n)
+static void nn_wfcw_saved(const uint16_t *prog, unsigned len, unsigned version,
+                          unsigned slot, const uint16_t *want, unsigned first,
+                          unsigned n)
 {
     g_autofree char *path = g_strdup_printf("%s/ingenic-nna-%d.state",
                                             g_get_tmp_dir(), getpid());
@@ -1544,9 +1566,9 @@ static void nn_wfcw_saved(const uint16_t *prog, unsigned len, int slot,
     QTestState *src, *dst;
 
     nn_wfcw_go(g, len);
-    nn_wfcw_lines(g, 0, 0, first);
+    nn_wfcw_halves(g, 0, 0, first);
     add(g, NN_WAIT, 0);
-    nn_wfcw_lines(g, 0, first, n - first);
+    nn_wfcw_halves(g, 0, first, 2 * n);
     nn_wfcw_reads(g, want, n);
     image = nn_image(g);
 
@@ -1558,8 +1580,8 @@ static void nn_wfcw_saved(const uint16_t *prog, unsigned len, int slot,
                              "{ 'uri': %s } }", uri);
     nn_wait_status(src, "query-migrate", "completed");
     qtest_quit(src);
-    if (slot >= 0) {
-        nn_state_to_v4(path, slot);
+    if (version < 6) {
+        nn_state_to(version, path, slot);
     }
 
     dst = qtest_initf("-machine ingenic-t41 -m 128 -kernel %s -accel tcg "
@@ -1598,13 +1620,16 @@ static void test_engine_f_wfcw_vmstate(void)
     /* version 4 has no place in 8 words: word 0 again after 5 lines */
     static const uint16_t again8[] = { 0, 1, 3, 5, 9, 13, 14, 16, 18, 22 };
 
-    nn_wfcw_saved(steps, 0, -1, steps8, 11, 17);
-    nn_wfcw_saved(loop, 7, -1, loop7, 12, 30);
-    nn_wfcw_saved(steps, 7, 11, steps7, 11, 17);
+    nn_wfcw_saved(steps, 0, 6, 0, steps8, 22, 17);
+    nn_wfcw_saved(steps, 0, 6, 0, steps8, 23, 17);
+    nn_wfcw_saved(loop, 7, 6, 0, loop7, 24, 30);
+    nn_wfcw_saved(steps, 0, 5, 0, steps8, 22, 17);
+    nn_wfcw_saved(loop, 7, 5, 0, loop7, 24, 30);
+    nn_wfcw_saved(steps, 7, 4, 11, steps7, 22, 17);
     /* the same place, 5 passes of 13 slots on */
-    nn_wfcw_saved(steps, 7, 11 + 5 * 13, steps7, 11, 17);
-    nn_wfcw_saved(loop, 7, 12, loop7, 12, 30);
-    nn_wfcw_saved(steps, 0, 5, again8, 5, 10);
+    nn_wfcw_saved(steps, 7, 4, 11 + 5 * 13, steps7, 22, 17);
+    nn_wfcw_saved(loop, 7, 4, 12, loop7, 24, 30);
+    nn_wfcw_saved(steps, 0, 4, 5, again8, 10, 10);
 }
 
 /* bit 10 of a word inverts the top bit of the values written with it */
@@ -1675,6 +1700,222 @@ static void test_engine_f_wfcw_leftover(void)
     for (unsigned p = 0; p < 8; p++) {
         g_assert_cmpint(ldl_le_p(&out[p * 128]), ==,
                         5 + 9 * (p < 4 ? 37 : 37 ^ 0x80));
+    }
+}
+
+/* every F line, 2 bits a channel, two lines to a NNDWR, zero or as @word */
+static void nn_f_fill(NnProg *g, uint32_t (*word)(unsigned px))
+{
+    add_word(g, NN_RWR, 0x3b, 0);
+    add_word(g, NN_RWR, 0x55, 0);
+    add_word(g, NN_RWR, 0x5b, 0);
+    add_word(g, NN_RWR, 0x58, 0);
+    add_word(g, NN_RWR, 0x59, 0x801);
+    add_word(g, NN_RWR, 0x5a, 1);
+    add(g, NN_CMD, 0x60);
+    add_word(g, NN_RWR, 0x50, 0);
+    for (unsigned px = 0; px < 4096; px += 8) {
+        NnRec *r = add(g, NN_DWR, 0x20);
+
+        for (unsigned i = 0; word && i < 8; i++) {
+            stl_le_p(&r->data[8 * i], word(px + i));
+        }
+    }
+}
+
+/* 8 pixels' channels, 2 bits each */
+static void nn_f_cells(NnProg *g, unsigned word)
+{
+    add_word(g, NN_RWR, 0x30, 150);
+    add_word(g, NN_MAC, 0, word);
+    add(g, NN_CMD, 0x83);
+    for (unsigned i = 0; i < 16; i++) {
+        add(g, NN_DRD, i);
+    }
+}
+
+/* a pixel's number, bit 13 set, in channels 0-6 */
+static uint32_t nn_f_number(unsigned px)
+{
+    return px | 1 << 13;
+}
+
+/* channel c's weight 1 for output c: W entry @entry */
+static void nn_w_identity(NnProg *g, unsigned entry)
+{
+    static const uint8_t quarter[4] = { 0x00, 0x02, 0x04, 0x07 };
+
+    add_word(g, NN_RWR, 0x5c, entry);
+    for (unsigned q = 0; q < 4; q++) {
+        NnRec *r = add(g, NN_DWR, quarter[q]);
+
+        for (unsigned c = 8 * q; c < 8 * q + 8; c++) {
+            r->data[c % 8 * 8 + c / 4] = 1 << (2 * (c % 4));
+        }
+    }
+}
+
+/*
+ * Where a MAC reads F, on layouts taken from 1000 random ones a T41LQ ran:
+ * each F cell holds 2 bits of its pixel's number, so a sum's bits 2k and
+ * 2k + 1 spell the pixel that slice k was read from. Only the last W group
+ * has weights, its last tap in the last plane. Plane k is 0x37 * ifbit / 2 *
+ * k pixels on, slice k 0x37 * k, whatever 0x55 says.
+ */
+static void test_engine_f_reads(void)
+{
+    static const struct {
+        uint8_t r3b, r55, imm, planes, r3a, r38;
+        uint16_t r37, r39, taps, r29, r2b, word;
+        uint16_t want[8];
+    } t[] = {
+        /* 2-bit features */
+        { 0, 0, 1, 5, 0x10, 0x12, 0xa8, 0x1c, 0x20, 0xfff, 0xfff, 3396,
+          { 170, 171, 172, 173, 226, 227, 228, 229 } },
+        { 0, 2, 1, 1, 0, 0x12, 0x180, 0x20, 0x1ff, 0xfff, 5, 3108,
+          { 3558, 3559, 3560, 3561, 3590, 3591, 3592, 3593 } },
+        { 0, 1, 3, 3, 0x11, 0x12, 0x40, 0x14, 0x10c, 0, 0, 1908,
+          { 2142, 2144, 2146, 2148, 2182, 2184, 2186, 2188 } },
+        /* 4-bit */
+        { 1, 1, 1, 4, 0x11, 0x13, 0xa0, 8, 0x20, 6, 1, 2800,
+          { 4090, 4092, 4094, 0, 10, 12, 14, 16 } },
+        { 1, 2, 1, 2, 0, 0, 0x1b8, 0x10, 0x20, 0, 0, 0,
+          { 1778, 1779, 1780, 1781, 1782, 1783, 1784, 1785 } },
+        { 1, 3, 0, 2, 0, 0x13, 0x40, 4, 0x102, 0xfff, 0, 2464,
+          { 2730, 2731, 2732, 2733, 2734, 2735, 2736, 2737 } },
+        /* 8-bit */
+        { 3, 2, 1, 3, 0x11, 1, 0x1f8, 0x20, 0x1ff, 0xfff, 0xfff, 13024,
+          { 2754, 2756, 2758, 2760, 2762, 2764, 2766, 2768 } },
+        { 3, 0, 0, 4, 0x11, 0x12, 0x130, 8, 0x40, 0xfff, 1, 324,
+          { 1108, 1110, 1112, 1114, 1124, 1126, 1128, 1130 } },
+    };
+    g_autofree NnProg *g = g_new0(NnProg, 1);
+    g_autofree uint8_t *out = NULL;
+
+    add(g, NN_CMD, 0);
+    nn_w_identity(g, 150);
+    nn_f_fill(g, nn_f_number);
+    for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+        unsigned last = ctpop16(t[i].taps) * (t[i].planes + 1) - 1;
+
+        add(g, NN_CMD, 0);
+        add_word(g, NN_RWR, 0x3b, t[i].r3b);
+        add_word(g, NN_RWR, 0x55, t[i].r55);
+        add_word(g, NN_RWR, t[i].imm & 2 ? 0x3d : 0x3c, t[i].planes);
+        add_word(g, NN_RWR, 0x3a, t[i].r3a);
+        add_word(g, NN_RWR, 0x38, t[i].r38);
+        add_word(g, NN_RWR, 0x37, t[i].r37);
+        add_word(g, NN_RWR, 0x39, t[i].r39);
+        add_word(g, NN_RWR, 0x3e, t[i].taps);
+        add_word(g, NN_RWR, 0x29, t[i].r29);
+        add_word(g, NN_RWR, 0x2b, t[i].r2b);
+        add_word(g, NN_RWR, 0x30, 150 - last);
+        add_word(g, NN_MAC, t[i].imm, t[i].word);
+        add(g, NN_CMD, 0x83);
+        for (unsigned p = 0; p < 8; p++) {
+            add(g, NN_DRD, 2 * p);
+        }
+    }
+    out = nn_read_on("ingenic-t41", g, ARRAY_SIZE(t) * 512);
+    for (unsigned i = 0; i < ARRAY_SIZE(t) * 8; i++) {
+        for (unsigned k = 0; k <= t[i / 8].r3b; k++) {
+            unsigned px = 0;
+
+            for (unsigned c = 0; c < 7; c++) {
+                px |= (ldl_le_p(&out[i * 64 + c * 4]) >> (2 * k) & 3) <<
+                      (2 * c);
+            }
+            g_assert_cmpuint(px, ==, 1 << 13 |
+                             (t[i / 8].want[i % 8] + k * t[i / 8].r37) % 4096);
+        }
+    }
+}
+
+/*
+ * How F writes land, by 0x55 (the width of a channel in the data), 0x5b (the
+ * lines to a step), ifbit and the ports: random data, then the 2-bit cells of
+ * 32 pixels from each of two places. In "seq" 0 and 1 are NNDWRs to a port,
+ * L is 0x50 = 40, M 0x51 = 60, C NNCMD 0x60 and W a word written again. The
+ * CRCs are a T41LQ's.
+ */
+static void test_engine_f_writes(void)
+{
+    static const struct {
+        uint8_t r3b, r55, r5b, r37;
+        const char *seq;
+        uint16_t word[2];
+        uint32_t crc;
+    } t[] = {
+        /* the ports share a pair, which goes where the first one's port is */
+        { 3, 2, 0, 0x20, "LM01011100", { 160, 240 }, 0xf97bf3b4 },
+        /* 0x50 and NNCMD 0x60 inside a pair are for the next one */
+        { 3, 2, 0, 0x20, "0L000C0M11", { 0, 160 }, 0x1eb7854e },
+        /* 4-bit data: two lines to a pair, and a jump stops the ports */
+        { 1, 1, 0, 0x20, "LM0101110000", { 160, 240 }, 0x9fcc1a3e },
+        { 1, 1, 0, 0x20, "L00W0000M11", { 160, 240 }, 0xacdac2c5 },
+        /* 2-bit data: two lines to a NNDWR */
+        { 0, 0, 0, 0x20, "LM01001", { 160, 240 }, 0xe35d041c },
+        /* 16-bit data: half a line to a pair */
+        { 7, 3, 1, 0x20, "LM00110000", { 160, 240 }, 0xdc119206 },
+        /* 4 lines to a step, and 8 on 4 lines */
+        { 3, 2, 2, 0x20, "L000000000000", { 160, 192 }, 0xb6afcd8b },
+        { 1, 1, 3, 0x20, "L000000000000", { 160, 192 }, 0xa28b217d },
+        /* 8 bits a feature from 4-bit data, on lines that meet */
+        { 3, 1, 0, 4, "L000000", { 160, 192 }, 0x1acdd7df },
+    };
+    static const uint16_t prog[] = {
+        0xc01, 0x1002, 0x3, 0x801, 0x7f01, 0x801, 0x802, 0x801,
+        0x801, 0x1402, 0x801, 0x801, 0x801, 0x801, 0x801, 0x801,
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+        g_autofree NnProg *g = g_new0(NnProg, 1);
+
+        g->rng = 0x23232323 + i;
+        add(g, NN_CMD, 0);
+        nn_w_identity(g, 150);
+        nn_f_fill(g, NULL);
+        add_word(g, NN_RWR, 0x3b, t[i].r3b);
+        add_word(g, NN_RWR, 0x55, t[i].r55);
+        add_word(g, NN_RWR, 0x5b, t[i].r5b);
+        add_word(g, NN_RWR, 0x37, t[i].r37);
+        add_word(g, NN_RWR, 0x58, 0);
+        for (unsigned k = 0; k < ARRAY_SIZE(prog); k++) {
+            add_word(g, NN_RWR, 0x59, prog[k]);
+        }
+        add_word(g, NN_RWR, 0x5a, 0x37);
+        add(g, NN_CMD, 0x60);
+        add_word(g, NN_RWR, 0x51, 0);
+        add_word(g, NN_RWR, 0x50, 0);
+        for (const char *q = t[i].seq; *q; q++) {
+            switch (*q) {
+            case 'L':
+                add_word(g, NN_RWR, 0x50, 40);
+                break;
+            case 'M':
+                add_word(g, NN_RWR, 0x51, 60);
+                break;
+            case 'C':
+                add(g, NN_CMD, 0x60);
+                break;
+            case 'W':
+                add_word(g, NN_RWR, 0x58, 15);
+                add_word(g, NN_RWR, 0x59, 0x802);
+                break;
+            default:
+                add_random(g, NN_DWR, 0x20 + *q - '0');
+                break;
+            }
+        }
+        add(g, NN_CMD, 0);
+        add_word(g, NN_RWR, 0x3e, 1);
+        add_word(g, NN_RWR, 0x38, 2);
+        add_word(g, NN_RWR, 0x29, 0);
+        add_word(g, NN_RWR, 0x2b, 0);
+        for (unsigned m = 0; m < 4; m++) {
+            nn_f_cells(g, t[i].word[m / 2] + 8 * (m % 2));
+        }
+        nn_run(g, 4096, t[i].crc);
     }
 }
 
@@ -1835,6 +2076,8 @@ int main(int argc, char **argv)
                    test_engine_f_wfcw_invert);
     qtest_add_func("ingenic/nna/engine/f-wfcw-leftover",
                    test_engine_f_wfcw_leftover);
+    qtest_add_func("ingenic/nna/engine/f-reads", test_engine_f_reads);
+    qtest_add_func("ingenic/nna/engine/f-writes", test_engine_f_writes);
     qtest_add_func("ingenic/nna/engine/out-order", test_engine_out_order);
     return g_test_run();
 }

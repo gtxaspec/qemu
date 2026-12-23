@@ -39,33 +39,31 @@
  *     YOLO layers run 2 with 0x28 at 2 (w - 2^(wbit-1)), Ingenic's sample 3
  *     with 3 (2w - (2^wbit-1)); a T41NQ measures every pairing.
  *   NNDWR 0x40 fills BT at BTR_WADDR (0x5e): per 32 oc, B[32] then T[32].
- *   NNDWR 0x20/0x21 write F through ports 0 and 1 into 1024 lines of 128
- *     bytes: one slot of a port's WFCW program (T32 words: count, step) per
- *     row of 4 pixels, its line from FR_WADDR (0x50, +0x51 for port 1).
- *     The RAM keeps 2-bit slices of each pixel's channels, ifbit / 2 to
- *     a feature: slice k goes 0x37 / 4 * k lines on, over what was there,
- *     and a read gathers back as many as its own width takes (a T41NQ's:
- *     8-bit at plane strides 0x10, 0x20 and 0x40, 4-bit with overlapping
- *     slices, and lines written in one width read in the other). Writing
- *     0x50 or
- *     0x51 moves the line only: the program's position carries on. With
- *     bit 0 of 0x5b (venus: stride - 1) at NNCMD 0x60 the slots go in
- *     pairs, on lines L and L + 1, and the program steps once a pair (a
- *     T41NQ's, on loops, jumps and 0x50 writes between pairs, and on 4
- *     layers of a venus stream run with 0x5b = 1). Bit 1 of 0x5b is another
- *     layout, not modelled.
- *     The WFCW rules are a T41LQ's, on 1500 random programs: 8 words a
- *     port (0x58 the write index, 0x59 the data, 0-7 port 0's), 0x5a the
- *     number each runs, in 3 bits, so 0 runs all 8: what earlier programs
- *     left there counts. A word is a step (bits 9:0, signed), bit 10
- *     (invert the data's top bits) and a count (14:11); count 0 is a jump,
+ *   NNDWR 0x20/0x21 write F through ports 0 and 1 into 1024 lines of 4
+ *     pixels by 32 channels, kept as 2-bit slices, ifbit / 2 to a feature:
+ *     slice k is 0x37 / 4 * k lines on. 0x55 is the data's layout, 2 <<
+ *     0x55 bits a channel, so 128 bytes are 4 lines of 2-bit data, 2 of
+ *     4-bit, 1 of 8-bit or half of one of 16-bit. Those 128 bytes are two
+ *     NNDWRs through either port: they go where the first one's port was, a
+ *     0x50 or NNCMD 0x60 between them being for the next, and are written
+ *     with the second (2-bit data with each). 0x50 and 0x51 set the ports'
+ *     lines, each alone, and leave the WFCW programs' positions, which step
+ *     them after every 1 << 0x5b lines (as NNCMD 0x60 found it; venus:
+ *     stride - 1), those being lines L, L + 1...; 3 is 8 lines, the second
+ *     4 over the first, or half a line of 16-bit data. (A T41LQ's, on 2500
+ *     random programs of all widths.)
+ *     The WFCW rules are a T41LQ's too: 8 words a port (0x58 the write
+ *     index, 0x59 the data, 0-7 port 0's), 0x5a the number each runs, in 3
+ *     bits, so 0 runs all 8: what earlier programs left there counts, its
+ *     bit 10 included (issue 23). A word is a step (bits 9:0, signed), bit 10
+ *     (invert each value's top bit) and a count (14:11); count 0 is a jump,
  *     its step taken with the one before, 15 starts a loop up to word
  *     10:8 (0: 8), bits 7:0 more passes. There is one loop at a time.
  *     NNCMD 0x60 starts the programs over and takes leading jumps; NNCMD 0
  *     keeps the words but makes every count 1. Until the next 0x60 after a
  *     write to 0x59 or a NNCMD 0, or with 5 jumps or LC words in a row (one,
- *     if it comes after an odd NNDWR: 4-bit lines), both ports repeat their
- *     current word's step for ever.
+ *     if it comes after the first line of two: 2- and 4-bit data), both
+ *     ports repeat the steps of their last 128 bytes for ever.
  *   NNMAC: 8 pixels (2 rows of 4 with 0x38 bit 4) x the taps of 0x3e (bit
  *     row * 3 + column a kernel position; their W groups follow in snake
  *     order: row 1 reversed) x 0x3c + 1 planes of 32 input
@@ -106,14 +104,14 @@
  *   NNDRD 0x00-0x07 (and 0x08-0x0f again) read the 128 sums. The CPU
  *     quantizes them; QSUM is not used.
  * Not modelled yet: on the T40, data other than 8 bits and what QSUM and
- * the register reads do; on both, 2- and 16-bit data, bit 3 of an output
- * order nibble (0x48, 0x49) and whether the order also holds for the sums
- * NNDRD 0x00-0x0f read, the lines of 4-bit data once the WFCW words are
- * stuck (they take two words' steps in turn), NNCMD 0x60 between the halves
- * of a line, the hang of a T41 when a single NNDWR 0x20 goes with 0x5a = 0,
- * what the WFCW words hold at power-on (0 here), what the registers
- * read back beyond what was written to them, and the output a NNDRD reads
- * before any QSUM (the previous contents).
+ * the register reads do; on both, 2- and 16-bit outputs, features of more
+ * than 8 bits from 8-bit data (0x55 = 2), bit 3 of an output order nibble
+ * (0x48, 0x49) and whether the order also holds for the sums NNDRD 0x00-0x0f
+ * read, the hang of a T41 when a single NNDWR 0x20 goes with
+ * 0x5a = 0, the junk the sums read as after two CPOCs in a row, what the
+ * WFCW words hold at power-on (0 here), what the registers read back beyond
+ * what was written to them, and the output a NNDRD reads before any QSUM
+ * (the previous contents).
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -256,9 +254,13 @@ static void nn_wfcw_pass(IngenicNnaState *s, unsigned p)
  */
 static void nn_wfcw_fetch(IngenicNnaState *s, unsigned p, bool follow)
 {
-    for (unsigned i = 0; i < NN_WFCW_CHAIN; i++) {
+    for (unsigned i = 0; ; i++) {
         unsigned ctrl = extract32(nn_wfcw(s, p), 11, 4);
 
+        s->port_limit[p] = ctrl;
+        if (i == NN_WFCW_CHAIN) {
+            break;
+        }
         if (ctrl && ctrl != NN_WFCW_LC) {
             return;
         }
@@ -291,13 +293,13 @@ static void nn_reset_engine(IngenicNnaState *s)
     s->wfcw_ptr = s->wr_w = s->bt_w = s->wr_r = s->wr_base = s->fline = 0;
     memset(s->port_line, 0, sizeof(s->port_line));
     memset(s->port_half, 0, sizeof(s->port_half));
-    memset(s->port_odd, 0, sizeof(s->port_odd));
-    memset(s->port_invert, 0, sizeof(s->port_invert));
+    s->pair_open = false;
     nn_wfcw_rewind(s);
     s->wfcw_stuck = true;       /* until NNCMD 0x60 */
     for (int i = 0; i < ARRAY_SIZE(s->wfcw); i++) {
         s->wfcw[i] = (s->wfcw[i] & 0x7ff) | 0x800;  /* count 1, step kept */
     }
+    s->port_limit[0] = s->port_limit[1] = 1;
     memset(s->sums, 0, sizeof(s->sums));
     memset(s->ocb, 0, sizeof(s->ocb));
     s->bt_valid = false;
@@ -306,21 +308,12 @@ static void nn_reset_engine(IngenicNnaState *s)
 
 /*
  * The F RAM keeps 2-bit slices of each channel of each pixel: a line holds
- * 4 pixels x 32 channels, and a feature of ifbit bits keeps ifbit / 2
- * slices, slice k going to the line 0x37 / 4 * k further on, over whatever
- * was there. A read gathers the slices its own width asks for, so 8-bit
- * data read as 4-bit gives the low 4 bits of each channel, and 4-bit data
- * read as 8-bit the 4 bits with whatever the upper slices' lines hold (a
- * T41NQ's, both ways). A write's bytes are pixels of vec (8 << 0x55) bytes,
- * a byte 8 / ifbit channels from bit 0; the T40 keeps 8 bits, 32 a pixel.
+ * 4 pixels x 32 channels, and slice k of a feature is on the line 0x37 / 4 *
+ * k further on, over whatever was there. A read gathers as many slices as
+ * its own width asks for, ifbit / 2: 8-bit data read as 4-bit gives the low
+ * 4 bits of each channel, and 4-bit data read as 8-bit the 4 bits with
+ * whatever the upper slices' lines hold. 0x55 has no part in reads.
  */
-static unsigned nn_fbits(IngenicNnaState *s)
-{
-    unsigned bits = s->t40 ? 8 : nn_ifbit(s);
-
-    return bits == 2 || bits == 4 ? bits : 8;
-}
-
 static uint8_t *nn_fcell(IngenicNnaState *s, int64_t line, unsigned slice,
                          unsigned px, unsigned ch)
 {
@@ -331,76 +324,137 @@ static uint8_t *nn_fcell(IngenicNnaState *s, int64_t line, unsigned slice,
     return &s->fram[line * NN_LINE + px * 32 + ch];
 }
 
-/* 64 bytes at byte o of the F RAM's lines (128 bytes each) */
-static void nn_fput(IngenicNnaState *s, uint32_t o, const uint8_t *data,
-                    bool invert)
+/*
+ * Write @n bytes from byte @o of a line on; not negative, @only is the one
+ * slice to write. 0x55 says how wide a channel is in them, 2 << 0x55 bits, 32
+ * channels a pixel. 2- and 4-bit channels are kept whole whatever ifbit is, of
+ * wider ones ifbit bits.
+ */
+static void nn_fput(IngenicNnaState *s, int64_t line, unsigned o,
+                    const uint8_t *data, unsigned n, bool invert, int only)
 {
-    unsigned bits = nn_fbits(s), per = 8 / bits;
-    unsigned vec = s->t40 ? 32 : nn_vec(s);
-    uint32_t line = o / NN_LINE;
+    unsigned wide = s->t40 ? 2 : s->reg[0x55], bits = 2 << wide;
+    unsigned slices = s->t40 ? 4 : wide < 2 ? 1 << wide :
+                      MIN(nn_ifbit(s), bits) / 2;
 
-    for (unsigned i = 0; i < 64; i++) {
-        unsigned b = o % NN_LINE + i, px = b / vec;
+    for (unsigned c = 0; c < n * 8 / bits; c++) {
+        unsigned at = o * 8 / bits + c, b = c * bits;
+        unsigned v = wide == 3 ? lduw_le_p(&data[b / 8]) :
+                                 data[b / 8] >> (b % 8);
 
-        for (unsigned j = 0; j < per; j++) {
-            unsigned ch = b % vec * per + j;
-            unsigned v = (data[i] >> (j * bits) & ((1 << bits) - 1)) ^
-                         invert << (bits - 1);
-
-            if (px >= 4 || ch >= 32) {
-                continue;
-            }
-            for (unsigned k = 0; k < bits / 2; k++) {
-                *nn_fcell(s, line, k, px, ch) = v >> (2 * k) & 3;
+        v ^= invert << (2 * slices - 1);
+        for (unsigned k = 0; k < slices; k++) {
+            if (only < 0 || k == only) {
+                *nn_fcell(s, line, k, at / 32, at % 32) = v >> (2 * k) & 3;
             }
         }
     }
 }
 
-static void nn_fwrite(IngenicNnaState *s, unsigned p, const uint8_t *data)
+/* port p's next line; @last: the last or only one of a pair */
+static uint32_t nn_fline(IngenicNnaState *s, unsigned p, bool last)
 {
-    unsigned slot = 4 * nn_vec(s);
-    uint32_t o = ((s->port_line[p] + s->port_phase[p]) * NN_LINE +
-                  s->port_half[p] * 64) % INGENIC_NNA_FRAM;
-    uint16_t w = nn_wfcw(s, p);
-    bool odd = s->port_odd[p];
+    /* 1, 2, 4 or 8 lines to a step, the 8 on 4 lines or a 16-bit half */
+    unsigned group = s->wfcw_group == 3 && s->reg[0x55] == 3 ? 0 :
+                     s->wfcw_group;
+    uint32_t line = (s->port_line[p] + s->port_phase[p] % 4) % NN_LINES;
 
-    if (s->wfcw_stuck && !s->stuck_logged) {
+    if (++s->port_phase[p] >> group) {
+        unsigned limit = s->port_limit[p];
+        bool up = s->port_count[p] + 1 >= limit;
+
+        s->port_phase[p] = 0;
+        nn_wfcw_step(s, p);
+        if (!s->wfcw_stuck) {
+            s->port_count[p] = up ? 0 : s->port_count[p] + 1;
+            if (up) {
+                nn_wfcw_next(s, p);
+                nn_wfcw_fetch(s, p, last);
+            }
+        } else if (!last && up && limit && limit != NN_WFCW_LC) {
+            nn_wfcw_next(s, p);     /* for the pair's second line alone */
+        }
+    }
+    return line;
+}
+
+/* The lines port p's next 128 bytes go to, and its program past them */
+static void nn_fpair(IngenicNnaState *s, unsigned p)
+{
+    uint16_t w = nn_wfcw(s, p);
+    bool stuck = s->wfcw_stuck;
+    uint32_t pc = s->port_pc[p], count = s->port_count[p];
+    uint32_t phase = s->port_phase[p], left = s->loop_left[p];
+
+    if (stuck && !s->stuck_logged) {
         s->stuck_logged = true;
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-nna: port %u writes F with "
                       "WFCW words changed since NNCMD 0x60, or too many jumps "
                       "in a row: it stays on word %u (0x%x)\n", p,
                       s->port_pc[p], w);
     }
-    if (!odd) {
-        s->port_invert[p] = extract32(w, 10, 1);
+    s->pair_invert = extract32(w, 10, 1);
+    s->pair_half = s->port_half[p];
+    s->port_half[p] = s->reg[0x55] == 3 && s->wfcw_group != 3 &&
+                      !s->port_half[p];
+    if (s->port_half[p]) {
+        s->pair_line[0] = (s->port_line[p] + s->port_phase[p] % 4) % NN_LINES;
+    } else if (s->reg[0x55] > 1) {
+        s->pair_line[0] = nn_fline(s, p, true);
+    } else {
+        s->pair_line[0] = nn_fline(s, p, false);
+        s->pair_line[1] = nn_fline(s, p, true);
     }
-    s->port_odd[p] = !odd;
-    nn_fput(s, o, data, s->port_invert[p]);
-    if (++s->port_half[p] * 64 < slot) {
+    if (stuck) {
+        s->port_half[p] = s->pair_half;
+        s->port_pc[p] = pc;
+        s->port_count[p] = count;
+        s->port_phase[p] = phase;
+        s->loop_left[p] = left;
+    }
+}
+
+/*
+ * F takes 128 bytes at a time, in two NNDWRs through either port: they go
+ * where the first one's port was, which moves on at once, and are written
+ * with the second. 2-bit data makes two lines of each NNDWR.
+ */
+static void nn_fwrite(IngenicNnaState *s, unsigned p, const uint8_t *data)
+{
+    unsigned wide = s->reg[0x55], o = s->pair_half * 128;
+
+    if (!wide) {
+        nn_fpair(s, p);
+        nn_fput(s, s->pair_line[0], 0, data, 32, s->pair_invert, 0);
+        nn_fput(s, s->pair_line[1], 0, data + 32, 32, s->pair_invert, 0);
         return;
     }
-    s->port_half[p] = 0;
-    if (s->port_first[p]) {
-        /* the pair's second slot is a line on; 0x50 keeps the phase */
-        if (!s->wfcw_stuck || slot == 64) {
-            s->port_first[p] = false;
-            s->port_phase[p] = 1;
+    if (!s->pair_open) {
+        if (wide == 2 && nn_ifbit(s) > 8) {
+            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-nna: %u-bit features "
+                          "written as 8-bit ones: only 8 bits are kept\n",
+                          nn_ifbit(s));
         }
+        nn_fpair(s, p);
+        memcpy(s->pair_data, data, 64);
+        s->pair_open = s->pair_held = true;
         return;
     }
-    nn_wfcw_step(s, p);
-    if (!s->wfcw_stuck || slot == 64) {
-        s->port_phase[p] = 0;
-        s->port_first[p] = s->wfcw_pairs;
-    }
-    if (s->wfcw_stuck) {
+    s->pair_open = false;
+    if (wide > 1) {
+        if (s->pair_held) {
+            nn_fput(s, s->pair_line[0], o, s->pair_data, 64, s->pair_invert,
+                    -1);
+        }
+        nn_fput(s, s->pair_line[0], o + 64, data, 64, s->pair_invert, -1);
         return;
     }
-    if (++s->port_count[p] >= extract32(w, 11, 4)) {
-        s->port_count[p] = 0;
-        nn_wfcw_next(s, p);
-        nn_wfcw_fetch(s, p, odd);
+    /* two lines: where they meet, a higher slice stays */
+    for (int k = 0; k < 2; k++) {
+        if (s->pair_held) {
+            nn_fput(s, s->pair_line[0], 0, s->pair_data, 64, s->pair_invert, k);
+        }
+        nn_fput(s, s->pair_line[1], 0, data, 64, s->pair_invert, k);
     }
 }
 
@@ -656,8 +710,8 @@ static void nn_cmd(IngenicNnaState *s, unsigned imm)
     if (imm == 0x60) {
         nn_wfcw_rewind(s);
         memset(s->port_phase, 0, sizeof(s->port_phase));
-        s->wfcw_pairs = extract32(s->reg[0x5b], 0, 1);
-        s->port_first[0] = s->port_first[1] = s->wfcw_pairs;
+        memset(s->port_half, 0, sizeof(s->port_half));
+        s->wfcw_group = s->reg[0x5b];
         nn_wfcw_fetch(s, 0, true);
         nn_wfcw_fetch(s, 1, true);
         return;
@@ -734,9 +788,7 @@ static void nn_rwr(IngenicNnaState *s, unsigned r, uint32_t v)
         break;
     case 0x50:
     case 0x51:
-        s->port_line[r & 1] = r == 0x50 ? v : (s->reg[0x50] + v) % NN_LINES;
-        s->port_half[r & 1] = 0;
-        s->port_odd[r & 1] = false;
+        s->port_line[r & 1] = v;
         break;
     case 0x58:
         s->wfcw_ptr = v;
@@ -761,7 +813,7 @@ static void nn_rwr(IngenicNnaState *s, unsigned r, uint32_t v)
 static void nn_fwrite_t40(IngenicNnaState *s, unsigned imm,
                           const uint8_t *data)
 {
-    nn_fput(s, s->fline * NN_LINE + (imm & 8 ? 64 : 0), data, false);
+    nn_fput(s, s->fline, imm & 8 ? 64 : 0, data, 64, false, -1);
     if (imm & 8) {
         s->fline = (s->fline + sextract32(s->reg[0x50 + (imm & 3)], 0, 10)) %
                    NN_LINES;
@@ -984,8 +1036,7 @@ static void nna_reset_hold(Object *obj, ResetType type)
 
     memset(s->nndma, 0, sizeof(s->nndma));
     memset(s->port_phase, 0, sizeof(s->port_phase));
-    memset(s->port_first, 0, sizeof(s->port_first));
-    s->wfcw_pairs = false;
+    s->wfcw_group = 0;
     nn_reset_engine(s);
 }
 
@@ -1023,7 +1074,7 @@ static unsigned nn_wfcw_walk(IngenicNnaState *s, unsigned p, unsigned slots)
 static void nn_wfcw_from_v4(IngenicNnaState *s)
 {
     s->wfcw_stuck = false;
-    s->wfcw_pairs = extract32(s->reg[0x5b], 0, 1);
+    s->wfcw_group = extract32(s->reg[0x5b], 0, 1);
     for (unsigned p = 0; p < 2; p++) {
         unsigned len = extract32(s->reg[0x5a], 4 * p, 3), pass;
         uint32_t line = s->port_line[p];
@@ -1044,11 +1095,29 @@ static void nn_wfcw_from_v4(IngenicNnaState *s)
         if (!s->port_slot[p]) {
             s->port_line[p] = line;     /* 0x50 may have followed 0x60 */
         }
-        s->port_first[p] = s->wfcw_pairs && !s->port_phase[p];
         /* a line of one NNDWR: even but for a pair's second */
         s->port_odd[p] = (4 * nn_vec(s) == 64 ? s->port_phase[p] :
                                                 s->port_half[p]) & 1;
         s->port_invert[p] = false;
+    }
+}
+
+/*
+ * Up to version 5 a NNDWR was written at once, and with 8-bit data the
+ * program stepped after the second of a pair.
+ */
+static void nn_fpair_from_v5(IngenicNnaState *s)
+{
+    for (unsigned p = 0; p < 2; p++) {
+        s->port_limit[p] = extract32(nn_wfcw(s, p), 11, 4);
+        s->port_half[p] = 0;
+        if (s->port_odd[p] && s->reg[0x55]) {
+            s->pair_open = true;
+            s->pair_held = false;
+            s->pair_invert = s->port_invert[p];
+            s->pair_half = 0;
+            s->pair_line[0] = s->pair_line[1] = nn_fline(s, p, true);
+        }
     }
 }
 
@@ -1059,6 +1128,11 @@ static int nna_post_load(void *opaque, int version_id)
     if (version_id < 5 && !s->t40) {
         nn_wfcw_from_v4(s);
     }
+    if (version_id < 6 && !s->t40) {
+        nn_fpair_from_v5(s);
+    }
+    s->wfcw_group &= 3;
+    s->pair_half &= 1;
     return 0;
 }
 
@@ -1067,9 +1141,14 @@ static bool nna_is_v4(void *opaque, int version_id)
     return version_id == 4;
 }
 
+static bool nna_is_v5(void *opaque, int version_id)
+{
+    return version_id == 5;
+}
+
 static const VMStateDescription vmstate_nna = {
     .name = TYPE_INGENIC_NNA,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 4,
     .post_load = nna_post_load,
     .fields = (const VMStateField[]) {
@@ -1087,16 +1166,25 @@ static const VMStateDescription vmstate_nna = {
         VMSTATE_UINT32_TEST(port_slot[0], IngenicNnaState, nna_is_v4),
         VMSTATE_UINT32_TEST(port_slot[1], IngenicNnaState, nna_is_v4),
         VMSTATE_UINT32_ARRAY(port_phase, IngenicNnaState, 2),
-        VMSTATE_BOOL_ARRAY_V(port_first, IngenicNnaState, 2, 5),
-        VMSTATE_BOOL_ARRAY_V(port_odd, IngenicNnaState, 2, 5),
-        VMSTATE_BOOL_ARRAY_V(port_invert, IngenicNnaState, 2, 5),
+        VMSTATE_UNUSED_TEST(nna_is_v5, 2),
+        VMSTATE_BOOL_TEST(port_odd[0], IngenicNnaState, nna_is_v5),
+        VMSTATE_BOOL_TEST(port_odd[1], IngenicNnaState, nna_is_v5),
+        VMSTATE_BOOL_TEST(port_invert[0], IngenicNnaState, nna_is_v5),
+        VMSTATE_BOOL_TEST(port_invert[1], IngenicNnaState, nna_is_v5),
         VMSTATE_UINT32_ARRAY_V(port_pc, IngenicNnaState, 2, 5),
         VMSTATE_UINT32_ARRAY_V(port_count, IngenicNnaState, 2, 5),
         VMSTATE_UINT32_ARRAY_V(loop_start, IngenicNnaState, 2, 5),
         VMSTATE_UINT32_ARRAY_V(loop_end, IngenicNnaState, 2, 5),
         VMSTATE_UINT32_ARRAY_V(loop_left, IngenicNnaState, 2, 5),
-        VMSTATE_BOOL_V(wfcw_pairs, IngenicNnaState, 5),
+        VMSTATE_UINT8_V(wfcw_group, IngenicNnaState, 5),
         VMSTATE_BOOL_V(wfcw_stuck, IngenicNnaState, 5),
+        VMSTATE_UINT32_ARRAY_V(port_limit, IngenicNnaState, 2, 6),
+        VMSTATE_BOOL_V(pair_open, IngenicNnaState, 6),
+        VMSTATE_BOOL_V(pair_held, IngenicNnaState, 6),
+        VMSTATE_BOOL_V(pair_invert, IngenicNnaState, 6),
+        VMSTATE_UINT32_V(pair_half, IngenicNnaState, 6),
+        VMSTATE_UINT32_ARRAY_V(pair_line, IngenicNnaState, 2, 6),
+        VMSTATE_UINT8_ARRAY_V(pair_data, IngenicNnaState, 64, 6),
         VMSTATE_UINT32(fline, IngenicNnaState),
         VMSTATE_INT64_ARRAY(sums, IngenicNnaState, 8 * 32),
         VMSTATE_INT64_ARRAY(ocb, IngenicNnaState, 8 * 32),

@@ -48,20 +48,27 @@ struct IngenicNnaState {
     uint32_t wr_r;              /* W read entry */
     uint32_t wr_base;
     uint32_t port_line[2];      /* F write line, per port */
-    uint32_t port_half[2];      /* 64-byte halves written into the slot */
-    uint32_t port_phase[2];     /* 1: the slot is the line after it (0x5b) */
-    bool port_first[2];         /* at the first slot of a pair */
-    bool port_odd[2];           /* an odd number of NNDWRs so far */
-    bool port_invert[2];        /* top bits inverted, for two NNDWRs */
+    uint32_t port_half[2];      /* 16-bit data: at the line's second half */
+    uint32_t port_phase[2];     /* lines past port_line, in a 0x5b group */
     uint32_t port_pc[2];        /* the port's WFCW word */
-    uint32_t port_count[2];     /* steps that word has made */
+    uint32_t port_count[2];     /* steps that word has made, */
+    uint32_t port_limit[2];     /* of this many: its count when it began */
     uint32_t loop_start[2];     /* the port's LC loop: its first word, */
     uint32_t loop_end[2];       /* the word after its last */
     uint32_t loop_left[2];      /* and the passes to come */
-    bool wfcw_pairs;            /* 0x5b bit 0 at the last NNCMD 0x60 */
+    uint8_t wfcw_group;         /* 0x5b at the last NNCMD 0x60 */
     bool wfcw_stuck;            /* both ports stay on their words */
     bool stuck_logged;
-    uint32_t port_slot[2];      /* only loaded: vmstate version 4's position */
+    bool pair_open;             /* the second NNDWR of 128 bytes is due */
+    bool pair_held;             /* the first is in pair_data */
+    bool pair_invert;           /* its top bits inverted */
+    uint32_t pair_half;         /* the 128 bytes go to a line's second half */
+    uint32_t pair_line[2];      /* or to these lines */
+    uint8_t pair_data[64];
+    /* only loaded: version 4's position, version 5's open pairs */
+    uint32_t port_slot[2];
+    bool port_odd[2];
+    bool port_invert[2];
     uint32_t fline;             /* T40: the F write line */
     int64_t sums[8 * 32];       /* [pixel][output channel] */
     int64_t ocb[8 * 32];        /* the sums CPOC copied */
