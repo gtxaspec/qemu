@@ -485,14 +485,15 @@ static gboolean uart_watch_cb(void *do_not_use, GIOCondition cond,
     return G_SOURCE_REMOVE;
 }
 
-static void uart_tx_kick(IngenicUartState *s)
+/* start: when the line is free for the next byte */
+static void uart_tx_start(IngenicUartState *s, int64_t start)
 {
     while (!s->tx_busy && uart_clock_runs(s) && !fifo8_is_empty(&s->tx_fifo)) {
         s->tsr = fifo8_pop(&s->tx_fifo);
         s->tx_busy = true;
         if (s->line_rate) {
-            timer_mod(s->tx_timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + uart_frame_ns(s));
+            s->tx_end = start + uart_frame_ns(s);
+            timer_mod(s->tx_timer, s->tx_end);
             break;
         }
         uart_tx_shift_out(s);
@@ -500,12 +501,37 @@ static void uart_tx_kick(IngenicUartState *s)
     uart_update_irq(s);
 }
 
+static void uart_tx_kick(IngenicUartState *s)
+{
+    uart_tx_start(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+/*
+ * Send the bytes whose time on the line is over. The timer runs late when
+ * the host is busy, several bytes' worth at times, so each byte starts
+ * where the one before it ended, and register accesses do this first:
+ * the vendor consoles wait for ULSR.TEMT before every byte, and a printk
+ * in an interrupt handler empties the whole log. Slowed by a late timer
+ * below the rate the other core logs at, it never returns.
+ */
+static void uart_tx_settle(IngenicUartState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while (s->tx_busy && timer_pending(s->tx_timer) && s->tx_end <= now) {
+        timer_del(s->tx_timer);
+        uart_tx_shift_out(s);
+        uart_tx_start(s, s->tx_end);
+    }
+}
+
 static void uart_tx_timer_cb(void *opaque)
 {
     IngenicUartState *s = opaque;
 
     uart_tx_shift_out(s);
-    uart_tx_kick(s);
+    uart_tx_start(s, s->tx_end);
+    uart_tx_settle(s);
 }
 
 static void uart_rx_timer_cb(void *opaque)
@@ -813,6 +839,7 @@ static uint64_t uart_bus_read(void *opaque, hwaddr addr, unsigned size)
     if (!locked) {
         bql_lock();
     }
+    uart_tx_settle(s);
     ret = s->gated ? 0 : uart_read(opaque, addr, size);
     if (!locked) {
         bql_unlock();
@@ -835,6 +862,7 @@ static void uart_bus_write(void *opaque, hwaddr addr, uint64_t val,
     if (!locked) {
         bql_lock();
     }
+    uart_tx_settle(s);
     if (!s->gated) {
         uart_write(opaque, addr, val, ier);
     }
@@ -921,6 +949,7 @@ static int uart_post_load(void *opaque, int version_id)
     if (s->tx_busy && !timer_pending(s->tx_timer)) {
         timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
+    s->tx_end = timer_expire_time_ns(s->tx_timer);
     return 0;
 }
 
@@ -1013,7 +1042,8 @@ static void uart_set_line_rate(Object *obj, bool on, Error **errp)
     }
     if (s->tx_busy && timer_pending(s->tx_timer)) {
         timer_del(s->tx_timer);
-        uart_tx_timer_cb(s);
+        uart_tx_shift_out(s);
+        uart_tx_kick(s);
     }
     if (s->rx_busy && timer_pending(s->rx_timer)) {
         timer_del(s->rx_timer);

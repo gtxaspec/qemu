@@ -57,6 +57,7 @@ struct IngenicUartState {
     uint8_t tsr;            /* the byte on the TX line */
     uint8_t rsr;            /* the byte coming in on the RX line */
     bool tx_busy;
+    int64_t tx_end;         /* when the byte in tsr has gone, tx_timer's time */
     bool rx_busy;
     bool timeout_pending;
     uint8_t rx_err_pos;     /* bytes to read until no break byte is left */

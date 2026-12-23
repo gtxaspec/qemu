@@ -1,5 +1,5 @@
 /*
- * QTest testcase for UIER writes from both cores of the Ingenic T40/T41
+ * QTest testcase for the Ingenic T40/T41's UART under running cores
  *
  * The vendor 4.4 ingenic_uart driver keeps UIER in a shadow and takes no
  * lock in its interrupt handler. CPU0 runs the handler's stop_tx and CPU1,
@@ -16,6 +16,11 @@
  * the same binary. So order/ prints its count and has no limit. What must
  * not happen is TCG leaving the block to redo the UIER store, which delays
  * it by microseconds each time: no-recompile/ fails on that.
+ *
+ * The vendor consoles wait for ULSR's TDRQ and TEMT before each byte. In
+ * tx-time/ CPU0 sends bursts and polls the same way: once the OST says a
+ * burst's time on the line is over, the ULSR read after it must have both,
+ * however late the host runs the model's timer.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -102,23 +107,68 @@ static const uint32_t program[] = {
     0x00000000,         /* e0: nop */
 };
 
-static char *image(void)
+#define TX_BURSTS       0x00
+#define TX_BYTES        0x04
+#define TX_LIMIT        0x08
+#define TX_LATE         0x0c
+#define TX_DONE         0x10
+#define TX_START        0x14
+
+static const uint32_t tx_program[] = {
+    0x3c108040,         /* 00: lui s0, 0x8040 */
+    0x3c11b003,         /* 04: lui s1, 0xb003 */
+    0x36311000,         /* 08: ori s1, s1, 0x1000 */
+    0x3c12b200,         /* 0c: lui s2, 0xb200 */
+    0x8e080014,         /* 10: lw t0, 20(s0) */
+    0x1100fffe,         /* 14: beq t0, zero, 10 */
+    0x00000000,         /* 18: nop */
+    0x8e130000,         /* 1c: lw s3, 0(s0) */
+    0x8e140004,         /* 20: lw s4, 4(s0) */
+    0x8e150008,         /* 24: lw s5, 8(s0) */
+    0x0000b025,         /* 28: or s6, zero, zero */
+    0x02804025,         /* 2c: or t0, s4, zero */
+    0x2508ffff,         /* 30: addiu t0, t0, -1 */
+    0x1500fffe,         /* 34: bne t0, zero, 30 */
+    0xae280000,         /* 38: sw t0, 0(s1) */
+    0x8e490010,         /* 3c: lw t1, 16(s2) */
+    0x00005025,         /* 40: or t2, zero, zero */
+    0x8e4b0010,         /* 44: lw t3, 16(s2) */
+    0x8e2c0014,         /* 48: lw t4, 20(s1) */
+    0x318c0060,         /* 4c: andi t4, t4, 0x60 */
+    0x398c0060,         /* 50: xori t4, t4, 0x60 */
+    0x11800004,         /* 54: beq t4, zero, 68 */
+    0x01695823,         /* 58: subu t3, t3, t1 */
+    0x02ab582b,         /* 5c: sltu t3, s5, t3 */
+    0x1000fff8,         /* 60: beq zero, zero, 44 */
+    0x014b5025,         /* 64: or t2, t2, t3 */
+    0x2673ffff,         /* 68: addiu s3, s3, -1 */
+    0x1660ffef,         /* 6c: bne s3, zero, 2c */
+    0x02cab021,         /* 70: addu s6, s6, t2 */
+    0xae16000c,         /* 74: sw s6, 12(s0) */
+    0x24080001,         /* 78: addiu t0, zero, 1 */
+    0xae080010,         /* 7c: sw t0, 16(s0) */
+    0x1000ffff,         /* 80: beq zero, zero, 80 */
+    0x00000000,         /* 84: nop */
+};
+
+static char *image(const uint32_t *code, unsigned words)
 {
-    uint8_t img[64 + sizeof(program)] = { 0 };
+    unsigned size = 4 * words;
+    g_autofree uint8_t *img = g_malloc0(64 + size);
     char *path;
     int fd = g_file_open_tmp("ingenic-uart-smp-XXXXXX", &path, NULL);
 
     stl_be_p(img, 0x27051956);
-    stl_be_p(img + 12, sizeof(program));
+    stl_be_p(img + 12, size);
     stl_be_p(img + 16, PROG_LOAD);
     stl_be_p(img + 20, PROG_LOAD);
     img[28] = 5;                        /* Linux */
     img[29] = 5;                        /* MIPS */
     img[30] = 2;                        /* kernel */
-    for (unsigned i = 0; i < ARRAY_SIZE(program); i++) {
-        stl_le_p(img + 64 + 4 * i, program[i]);
+    for (unsigned i = 0; i < words; i++) {
+        stl_le_p(img + 64 + 4 * i, code[i]);
     }
-    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    g_assert(write(fd, img, 64 + size) == 64 + size);
     close(fd);
     return path;
 }
@@ -147,7 +197,7 @@ static uint32_t run(const char *machine, const char *img, const char *log,
 
 static void test_ier_order(const void *machine)
 {
-    g_autofree char *img = image();
+    g_autofree char *img = image(program, ARRAY_SIZE(program));
     uint32_t bad = run(machine, img, NULL, ROUNDS);
 
     g_test_message("%u of %u rounds left UIER at the older write", bad,
@@ -157,7 +207,7 @@ static void test_ier_order(const void *machine)
 
 static void test_ier_no_recompile(const void *machine)
 {
-    g_autofree char *img = image();
+    g_autofree char *img = image(program, ARRAY_SIZE(program));
     g_autofree char *log = NULL;
     g_autofree char *text = NULL;
     int fd = g_file_open_tmp("ingenic-uart-smp-XXXXXX", &log, NULL);
@@ -167,6 +217,33 @@ static void test_ier_no_recompile(const void *machine)
     g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
     g_assert_null(strstr(text, "cpu_io_recompile"));
     unlink(log);
+    unlink(img);
+}
+
+/* 115200 8N1 from 24 MHz takes 2080 cycles a byte; 8 are for rounding */
+static void test_tx_time(const void *machine)
+{
+    static const struct {
+        uint32_t bursts, bytes;
+    } runs[] = { { 2000, 1 }, { 40, 100 } };
+    g_autofree char *img = image(tx_program, ARRAY_SIZE(tx_program));
+
+    for (int i = 0; i < ARRAY_SIZE(runs); i++) {
+        QTestState *qts = qtest_initf("-machine %s -smp 2 -m 128 -kernel %s "
+                                      "-accel tcg", (const char *)machine,
+                                      img);
+
+        qtest_writel(qts, MB_PA + TX_BURSTS, runs[i].bursts);
+        qtest_writel(qts, MB_PA + TX_BYTES, runs[i].bytes);
+        qtest_writel(qts, MB_PA + TX_LIMIT, runs[i].bytes * 2080 + 8);
+        qtest_writel(qts, MB_PA + TX_START, 1);
+        for (int t = 0; t < 6000 && !qtest_readl(qts, MB_PA + TX_DONE); t++) {
+            g_usleep(10 * 1000);
+        }
+        g_assert_cmpuint(qtest_readl(qts, MB_PA + TX_DONE), ==, 1);
+        g_assert_cmpuint(qtest_readl(qts, MB_PA + TX_LATE), ==, 0);
+        qtest_quit(qts);
+    }
     unlink(img);
 }
 
@@ -181,5 +258,9 @@ int main(int argc, char **argv)
                         test_ier_no_recompile);
     qtest_add_data_func("ingenic-uart-smp/no-recompile/t41", "ingenic-t41",
                         test_ier_no_recompile);
+    qtest_add_data_func("ingenic-uart-smp/tx-time/t40", "ingenic-t40",
+                        test_tx_time);
+    qtest_add_data_func("ingenic-uart-smp/tx-time/t41", "ingenic-t41",
+                        test_tx_time);
     return g_test_run();
 }
