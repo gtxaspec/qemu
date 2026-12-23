@@ -4658,7 +4658,8 @@ static int hevc_merge_list(const HevcEnc *e, int x0, int y0, int n,
 /* The two AMVP candidates of a block (8.6.2.6) */
 static void hevc_amvp(const HevcEnc *e, int x0, int y0, int n, HevcMv *cand)
 {
-    HevcMv a0, a1, b0, b1, b2, a = { 0, 0 }, b = { 0, 0 }, t;
+    HevcMv a0 = { 0, 0 }, a1 = { 0, 0 }, b0 = { 0, 0 }, b1 = { 0, 0 };
+    HevcMv b2 = { 0, 0 }, a = { 0, 0 }, b = { 0, 0 }, t;
     bool fa0 = hevc_nb(e, x0 - 1, y0 + n, &a0);
     bool fa1 = hevc_nb(e, x0 - 1, y0 + n - 1, &a1);
     bool fb0 = hevc_nb(e, x0 + n, y0 - 1, &b0);
