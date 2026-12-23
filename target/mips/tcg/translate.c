@@ -6084,6 +6084,27 @@ cp0_unimplemented:
     gen_mfc0_unimplemented(ctx, arg);
 }
 
+/*
+ * Registers that only hold operands of later instructions (TLBWI, TLBWR,
+ * ERET, MFC0): writing one changes neither the mode nor the interrupts.
+ */
+static bool mtc0_is_operand(int reg, int sel)
+{
+    switch (reg) {
+    case CP0_REGISTER_00: /* Index */
+    case CP0_REGISTER_02: /* EntryLo0 */
+    case CP0_REGISTER_03: /* EntryLo1 */
+    case CP0_REGISTER_04: /* Context */
+    case CP0_REGISTER_05: /* PageMask */
+    case CP0_REGISTER_14: /* EPC */
+        return sel == 0;
+    case CP0_REGISTER_31: /* KScratch1 to 6 */
+        return sel >= 2;
+    default:
+        return false;
+    }
+}
+
 static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 {
     const char *register_name = "invalid";
@@ -6095,7 +6116,7 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 
     /* A CP0 write can change what the performance counters count */
     gen_pmu_count(ctx, true);
-    icount = translator_io_start(&ctx->base);
+    icount = !mtc0_is_operand(reg, sel) && translator_io_start(&ctx->base);
 
     switch (reg) {
     case CP0_REGISTER_00:
@@ -15682,6 +15703,32 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
 }
 
+/*
+ * Go back to the main loop if it would take an interrupt now, and else
+ * straight on to the next TB. One raised from here on stops that TB.
+ */
+static void gen_exit_for_interrupt(DisasContext *ctx)
+{
+#ifndef CONFIG_USER_ONLY
+    if (!(tb_cflags(ctx->base.tb) & CF_USE_ICOUNT)) {
+        TCGLabel *stay = gen_new_label();
+        TCGv_i32 t = tcg_temp_new_i32();
+
+        tcg_gen_ld_i32(t, tcg_env,
+                       offsetof(CPUState, interrupt_request) -
+                       sizeof(CPUState));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, stay);
+        gen_helper_interrupt_due(t, tcg_env);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, stay);
+        tcg_gen_exit_tb(NULL, 0);
+        gen_set_label(stay);
+        tcg_gen_lookup_and_goto_ptr();
+        return;
+    }
+#endif
+    tcg_gen_exit_tb(NULL, 0);
+}
+
 static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
@@ -15699,7 +15746,7 @@ static void mips_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
         break;
     case DISAS_EXIT:
         gen_pmu_count(ctx, false);
-        tcg_gen_exit_tb(NULL, 0);
+        gen_exit_for_interrupt(ctx);
         break;
     case DISAS_NORETURN:
         break;

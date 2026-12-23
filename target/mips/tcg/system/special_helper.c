@@ -116,6 +116,15 @@ static inline void exception_return(CPUMIPSState *env)
     debug_post_eret(env);
 }
 
+/* Whether mips_cpu_exec_interrupt() or the main loop has something to do */
+uint32_t HELPER(interrupt_due)(CPUMIPSState *env)
+{
+    return (qatomic_read(&env_cpu(env)->interrupt_request) &
+            ~CPU_INTERRUPT_HARD) ||
+           (cpu_mips_hw_interrupts_enabled(env) &&
+            cpu_mips_hw_interrupts_pending(env));
+}
+
 void HELPER(eret)(CPUMIPSState *env)
 {
     exception_return(env);
