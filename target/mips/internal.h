@@ -185,7 +185,20 @@ struct r4k_tlb_t {
 
 struct CPUMIPSTLBContext {
     uint32_t nb_tlb;
-    uint32_t tlb_in_use;
+    uint32_t tlb_in_use;            /* nb_tlb; in the snapshots */
+    /*
+     * Shadow entries, which the guest cannot tell are there: what TLBWR
+     * replaced, for which the guest would only take a refill exception.
+     * Sets of MIPS_SHADOW_WAYS by the address, all of PageMask shadow_mask.
+     */
+    uint32_t nb_shadow;             /* 0 without */
+    uint32_t shadow_used;
+    uint32_t shadow_next;           /* way that goes next in a full set */
+    uint32_t shadow_mask;
+    r4k_tlb_t *shadow;
+    /* By VTLB and FTLB entry: written by TLBWI since the shadows last went */
+    uint32_t nb_tlbwi_done;
+    uint8_t *tlbwi_done;
     /*
      * With random_step set, Random is a counter that only TLBWR moves, by
      * random_step between Wired and the last VTLB entry. Otherwise each use
@@ -230,6 +243,15 @@ static inline void r4k_ftlb_invalidate_all(CPUMIPSTLBContext *tlb)
         tlb->ftlb_lru[i] = i / tlb->nb_ftlb_sets;
     }
     tlb->ftlb_clock = tlb->nb_ftlb / MAX(tlb->nb_ftlb_sets, 1);
+}
+
+static inline void r4k_shadow_reset(CPUMIPSTLBContext *t)
+{
+    for (int i = 0; i < t->nb_shadow; i++) {
+        t->shadow[i].EHINV = 1;
+    }
+    t->shadow_used = 0;
+    memset(t->tlbwi_done, 0, t->nb_tlbwi_done);
 }
 
 void sync_c0_status(const CPUMIPSState *env, CPUMIPSState *cpu, int tc);

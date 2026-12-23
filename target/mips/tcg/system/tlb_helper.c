@@ -33,15 +33,69 @@
 
 static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
                                int use_extra);
+static bool r4k_tlb_matches(const CPUMIPSState *env, const r4k_tlb_t *tlb,
+                            target_ulong va, uint32_t mmid, bool mi);
 
 /* TLB management */
-static void r4k_mips_tlb_flush_extra(CPUMIPSState *env, int first)
+
+#define MIPS_SHADOW_WAYS    8
+#define MIPS_SHADOW_ENTRIES 1024
+
+static void r4k_drop_shadow(CPUMIPSState *env, r4k_tlb_t *shadow)
 {
-    /* Discard entries from env->tlb[first] onwards.  */
-    while (env->tlb->tlb_in_use > first) {
-        r4k_invalidate_tlb(env, &env->tlb->mmu.r4k.tlb[--env->tlb->tlb_in_use],
-                           0);
+    if (!shadow->EHINV) {
+        r4k_invalidate_tlb(env, shadow, 0);
+        shadow->EHINV = 1;
+        env->tlb->shadow_used--;
     }
+}
+
+static void r4k_drop_shadows(CPUMIPSState *env)
+{
+    CPUMIPSTLBContext *t = env->tlb;
+
+    if (t->shadow_used > MIPS_SHADOW_ENTRIES / 16) {
+        tlb_flush(env_cpu(env));
+    } else if (t->shadow_used) {
+        for (int i = 0; i < t->nb_shadow; i++) {
+            r4k_drop_shadow(env, &t->shadow[i]);
+        }
+    }
+    r4k_shadow_reset(t);
+}
+
+/* The set of shadow entries that may map @va */
+static r4k_tlb_t *r4k_shadow_set(const CPUMIPSTLBContext *t, target_ulong va)
+{
+    uint32_t pair = va / ((target_ulong)t->shadow_mask + 2 * TARGET_PAGE_SIZE);
+    uint32_t set = (pair ^ (pair >> 7)) % (t->nb_shadow / MIPS_SHADOW_WAYS);
+
+    return &t->shadow[set * MIPS_SHADOW_WAYS];
+}
+
+/* TLBWR has replaced @tlb: keep it as a shadow, which may drop another */
+static void r4k_add_shadow(CPUMIPSState *env, const r4k_tlb_t *tlb)
+{
+    CPUMIPSTLBContext *t = env->tlb;
+    r4k_tlb_t *set;
+    int way;
+
+    if (tlb->PageMask != t->shadow_mask) {
+        r4k_drop_shadows(env);
+        t->shadow_mask = tlb->PageMask;
+    }
+    set = r4k_shadow_set(t, tlb->VPN);
+    for (way = 0; way < MIPS_SHADOW_WAYS; way++) {
+        if (set[way].EHINV) {
+            break;
+        }
+    }
+    if (way == MIPS_SHADOW_WAYS) {
+        way = t->shadow_next++ % MIPS_SHADOW_WAYS;
+        r4k_drop_shadow(env, &set[way]);
+    }
+    set[way] = *tlb;
+    t->shadow_used++;
 }
 
 static inline uint64_t get_tlb_pfn_from_entrylo(uint64_t entrylo)
@@ -179,6 +233,50 @@ static bool r4k_ftlb_mcheck(CPUMIPSState *env, bool random)
            (idx - t->nb_tlb) % t->nb_ftlb_sets;
 }
 
+/* Drop the shadow entries of the pair of pages EntryHi and EntryLo* name */
+static void r4k_drop_shadow_pair(CPUMIPSState *env)
+{
+    CPUMIPSTLBContext *t = env->tlb;
+    bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
+    uint32_t MMID = mi ? env->CP0_MemoryMapID :
+                    (uint32_t)(env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask);
+    bool G = env->CP0_EntryLo0 & env->CP0_EntryLo1 & 1;
+    r4k_tlb_t *set;
+
+    if (!t->shadow_used) {
+        return;
+    }
+    if (env->CP0_PageMask > t->shadow_mask) {
+        r4k_drop_shadows(env);          /* it can cover several */
+        return;
+    }
+    set = r4k_shadow_set(t, env->CP0_EntryHi);
+    for (int i = 0; i < MIPS_SHADOW_WAYS; i++) {
+        if (r4k_tlb_matches(env, &set[i], env->CP0_EntryHi,
+                            !G ? MMID : mi ? set[i].MMID : set[i].ASID, mi)) {
+            r4k_drop_shadow(env, &set[i]);
+        }
+    }
+}
+
+/*
+ * TLBWI replaces entry @idx. To the guest what a shadow entry maps may still
+ * sit in any entry it has not written since, so the shadows stay until it
+ * has written all of them (but the wired ones), as a flush of the TLB does.
+ */
+static void r4k_tlbwi_done(CPUMIPSState *env, uint32_t idx)
+{
+    CPUMIPSTLBContext *t = env->tlb;
+
+    if (t->shadow_used) {
+        t->tlbwi_done[idx] = 1;
+        if (!memchr(t->tlbwi_done + env->CP0_Wired, 0,
+                    t->nb_tlbwi_done - env->CP0_Wired)) {
+            r4k_drop_shadows(env);
+        }
+    }
+}
+
 /* The VTLB or FTLB entry that Index selects */
 static r4k_tlb_t *r4k_indexed_tlb(CPUMIPSState *env, int *ftlb_idx)
 {
@@ -282,7 +380,9 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
         (!tlb->XI0 && XI0) || (!tlb->RI0 && RI0) ||
         (tlb->V1 && !V1) || (tlb->D1 && !D1) ||
         (!tlb->XI1 && XI1) || (!tlb->RI1 && RI1)) {
-        r4k_mips_tlb_flush_extra(env, env->tlb->nb_tlb);
+        r4k_drop_shadow_pair(env);
+        r4k_tlbwi_done(env, ftlb_idx < 0 ? tlb - env->tlb->mmu.r4k.tlb :
+                                           env->tlb->nb_tlb + ftlb_idx);
     }
 
     r4k_invalidate_tlb(env, tlb, 0);
@@ -294,10 +394,6 @@ static void r4k_helper_tlbwi(CPUMIPSState *env)
 
 static void r4k_helper_tlbwr(CPUMIPSState *env)
 {
-    bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
-    uint32_t MMID = mi ? env->CP0_MemoryMapID :
-                    (uint32_t)(env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask);
-    bool G = env->CP0_EntryLo0 & env->CP0_EntryLo1 & 1;
     r4k_tlb_t *entry;
 
     /*
@@ -305,21 +401,7 @@ static void r4k_helper_tlbwr(CPUMIPSState *env)
      * (r4k_map_address skips shadows it may not use). Drop such shadows,
      * or one could later match ahead of this entry's own shadow.
      */
-    for (int i = env->tlb->nb_tlb; i < env->tlb->tlb_in_use; i++) {
-        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
-        target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-        target_ulong tag = env->CP0_EntryHi & ~mask;
-        target_ulong VPN = tlb->VPN & ~mask;
-        uint32_t tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
-
-#if defined(TARGET_MIPS64)
-        tag &= env->SEGMask;
-#endif
-        if (VPN == tag && (G || tlb->G == 1 || tlb_mmid == MMID)) {
-            r4k_mips_tlb_flush_extra(env, i);
-            break;
-        }
-    }
+    r4k_drop_shadow_pair(env);
 
     if (r4k_tlbwr_ftlb(env)) {
         unsigned i = r4k_ftlb_victim(env, r4k_ftlb_set(env, env->CP0_EntryHi));
@@ -374,20 +456,12 @@ static void r4k_helper_tlbp(CPUMIPSState *env)
     }
     if (i == env->tlb->nb_tlb) {
         /* No match.  Discard any shadow entries, if any of them match.  */
-        for (i = env->tlb->nb_tlb; i < env->tlb->tlb_in_use; i++) {
-            tlb = &env->tlb->mmu.r4k.tlb[i];
-            /* 1k pages are not supported. */
-            mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-            tag = env->CP0_EntryHi & ~mask;
-            VPN = tlb->VPN & ~mask;
-#if defined(TARGET_MIPS64)
-            tag &= env->SEGMask;
-#endif
-            tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
-            /* Check ASID/MMID, virtual page number & size */
-            if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag) {
-                r4k_mips_tlb_flush_extra(env, i);
-                break;
+        if (env->tlb->shadow_used) {
+            tlb = r4k_shadow_set(env->tlb, env->CP0_EntryHi);
+            for (i = 0; i < MIPS_SHADOW_WAYS; i++) {
+                if (r4k_tlb_matches(env, &tlb[i], env->CP0_EntryHi, MMID, mi)) {
+                    r4k_drop_shadow(env, &tlb[i]);
+                }
             }
         }
 
@@ -427,7 +501,7 @@ static void r4k_helper_tlbr(CPUMIPSState *env)
         cpu_mips_tlb_flush(env);
     }
 
-    r4k_mips_tlb_flush_extra(env, env->tlb->nb_tlb);
+    r4k_drop_shadows(env);
 
     if (tlb->EHINV) {
         env->CP0_EntryHi = 1 << CP0EnHi_EHINV;
@@ -604,35 +678,52 @@ static int r4k_tlb_access(r4k_tlb_t *tlb, hwaddr *physical, int *prot,
     return TLBRET_MATCH;
 }
 
+/* Whether @tlb is valid and maps @va for @mmid */
+static bool r4k_tlb_matches(const CPUMIPSState *env, const r4k_tlb_t *tlb,
+                            target_ulong va, uint32_t mmid, bool mi)
+{
+    /* 1k pages are not supported. */
+    target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+    target_ulong tag = va & ~mask;
+    uint32_t tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
+
+#if defined(TARGET_MIPS64)
+    tag &= env->SEGMask;
+#endif
+    /* Check ASID/MMID, virtual page number & size */
+    return (tlb->VPN & ~mask) == tag && (tlb->G || tlb_mmid == mmid) &&
+           !tlb->EHINV;
+}
+
 /* MIPS32/MIPS64 R4000-style MMU emulation */
 static int r4k_map_address(const CPUMIPSState *env, hwaddr *physical, int *prot,
                            target_ulong address, MMUAccessType access_type)
 {
+    CPUMIPSTLBContext *t = env->tlb;
     uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
-    uint32_t MMID = env->CP0_MemoryMapID;
     bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
-    uint32_t tlb_mmid;
+    uint32_t MMID = mi ? env->CP0_MemoryMapID : (uint32_t) ASID;
     int i;
 
-    MMID = mi ? MMID : (uint32_t) ASID;
+    for (i = 0; i < t->nb_tlb; i++) {
+        r4k_tlb_t *tlb = &t->mmu.r4k.tlb[i];
 
-    for (i = 0; i < env->tlb->tlb_in_use; i++) {
-        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
-        /* 1k pages are not supported. */
-        target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
-        target_ulong tag = address & ~mask;
-        target_ulong VPN = tlb->VPN & ~mask;
-#if defined(TARGET_MIPS64)
-        tag &= env->SEGMask;
-#endif
+        if (r4k_tlb_matches(env, tlb, address, MMID, mi)) {
+            return r4k_tlb_access(tlb, physical, prot, address, access_type);
+        }
+    }
+    if (t->nb_ftlb) {
+        i = r4k_ftlb_find(env, address, MMID, mi);
+        if (i >= 0) {
+            r4k_ftlb_touch(env, i);
+            return r4k_tlb_access(&t->ftlb[i], physical, prot,
+                                  address, access_type);
+        }
+    }
+    if (t->shadow_used) {
+        r4k_tlb_t *set = r4k_shadow_set(t, address);
 
-        /* Check ASID/MMID, virtual page number & size */
-        tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
-        if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
-            /* TLB match */
-            int ret = r4k_tlb_access(tlb, physical, prot, address,
-                                     access_type);
-
+        for (i = 0; i < MIPS_SHADOW_WAYS; i++) {
             /*
              * The guest believes a shadow entry was replaced, so a shadow
              * may satisfy an access but must never fault one. A fault has
@@ -641,22 +732,13 @@ static int r4k_map_address(const CPUMIPSState *env, hwaddr *physical, int *prot,
              * TLBR/TLBWI a stale Index, writing one page's frames under
              * another VPN.
              */
-            if (ret != TLBRET_MATCH && i >= env->tlb->nb_tlb) {
-                continue;
-            }
-            if (i >= env->tlb->nb_tlb) {
-                trace_mips_tlb_shadow_hit(address, i,
+            if (r4k_tlb_matches(env, &set[i], address, MMID, mi) &&
+                r4k_tlb_access(&set[i], physical, prot, address,
+                               access_type) == TLBRET_MATCH) {
+                trace_mips_tlb_shadow_hit(address, &set[i] - t->shadow,
                                           access_type == MMU_DATA_STORE);
+                return TLBRET_MATCH;
             }
-            return ret;
-        }
-    }
-    if (env->tlb->nb_ftlb) {
-        i = r4k_ftlb_find(env, address, MMID, mi);
-        if (i >= 0) {
-            r4k_ftlb_touch(env, i);
-            return r4k_tlb_access(&env->tlb->ftlb[i], physical, prot,
-                                  address, access_type);
         }
     }
     return TLBRET_NOMATCH;
@@ -699,6 +781,11 @@ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
         env->tlb->ftlb_lru = g_new0(uint64_t, sets * ways);
         r4k_ftlb_invalidate_all(env->tlb);
     }
+    env->tlb->nb_shadow = MIPS_SHADOW_ENTRIES;
+    env->tlb->shadow = g_new0(r4k_tlb_t, MIPS_SHADOW_ENTRIES);
+    env->tlb->nb_tlbwi_done = env->tlb->nb_tlb + env->tlb->nb_ftlb;
+    env->tlb->tlbwi_done = g_new0(uint8_t, env->tlb->nb_tlbwi_done);
+    r4k_shadow_reset(env->tlb);
     env->tlb->map_address = &r4k_map_address;
     env->tlb->helper_tlbwi = r4k_helper_tlbwi;
     env->tlb->helper_tlbwr = r4k_helper_tlbwr;
@@ -735,6 +822,7 @@ void cpu_mips_tlb_flush(CPUMIPSState *env)
     /* Flush qemu's TLB and discard all shadowed entries.  */
     tlb_flush(env_cpu(env));
     env->tlb->tlb_in_use = env->tlb->nb_tlb;
+    r4k_shadow_reset(env->tlb);
 }
 
 static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
@@ -1661,24 +1749,27 @@ static void r4k_invalidate_tlb(CPUMIPSState *env, r4k_tlb_t *tlb,
 
     MMID = mi ? MMID : (uint32_t) ASID;
 
+    if (tlb->EHINV) {
+        return;
+    }
+    if (use_extra && env_archcpu(env)->tlb_shadow) {
+        /*
+         * For tlbwr, we can shadow the discarded entry into
+         * a new (fake) TLB entry, as long as the guest can not
+         * tell that it's there.
+         */
+        if (tlb->V0 || tlb->V1) {
+            r4k_add_shadow(env, tlb);
+        }
+        return;
+    }
+
     /*
      * The qemu TLB is flushed when the ASID/MMID changes, so no need to
      * flush these entries again.
      */
     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
     if (tlb->G == 0 && tlb_mmid != MMID) {
-        return;
-    }
-
-    if (use_extra && env_archcpu(env)->tlb_shadow &&
-        env->tlb->tlb_in_use < MIPS_TLB_MAX) {
-        /*
-         * For tlbwr, we can shadow the discarded entry into
-         * a new (fake) TLB entry, as long as the guest can not
-         * tell that it's there.
-         */
-        env->tlb->mmu.r4k.tlb[env->tlb->tlb_in_use] = *tlb;
-        env->tlb->tlb_in_use++;
         return;
     }
 

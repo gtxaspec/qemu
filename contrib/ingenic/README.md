@@ -2425,7 +2425,10 @@ Guest time follows the host clock and the CPU clock comes from the CPM,
 so U-Boot and Linux delays last as long as on the boards. Code runs at
 QEMU's own speed, measured against T21, T31 and T41 silicon: integer code
 1.5-3x faster than the chip, FPU code 2-5x slower, code that misses the
-guest TLB 7-25x slower (each refill is an exception).
+guest TLB 7-25x slower (each refill is an exception). QEMU goes on using up
+to 1024 entries that the guest's TLB replaced, so only code that goes through
+more than about 8 MiB takes those refills; `-global mips-cpu.tlb-shadow=off`
+has them all taken.
 
 The `ips` plugin caps the instruction rate (it only slows QEMU down):
 

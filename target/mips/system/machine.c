@@ -342,10 +342,55 @@ static const VMStateDescription vmstate_tlb_random = {
     }
 };
 
+static bool mips_tlb_shadow_needed(void *opaque)
+{
+    CPUMIPSTLBContext *tlb = opaque;
+
+    return tlb->shadow_used != 0;
+}
+
+static const VMStateDescription vmstate_tlb_shadow = {
+    .name = "cpu/tlb/shadow",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mips_tlb_shadow_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(nb_shadow, CPUMIPSTLBContext),
+        VMSTATE_UINT32(shadow_used, CPUMIPSTLBContext),
+        VMSTATE_UINT32(shadow_next, CPUMIPSTLBContext),
+        VMSTATE_UINT32(shadow_mask, CPUMIPSTLBContext),
+        VMSTATE_VARRAY_UINT32(shadow, CPUMIPSTLBContext, nb_shadow, 0,
+                              vmstate_info_tlb, r4k_tlb_t),
+        VMSTATE_VARRAY_UINT32(tlbwi_done, CPUMIPSTLBContext, nb_tlbwi_done, 0,
+                              vmstate_info_uint8, uint8_t),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int mips_tlb_pre_load(void *opaque)
+{
+    r4k_shadow_reset(opaque);
+    return 0;
+}
+
+static int mips_tlb_post_load(void *opaque, int version_id)
+{
+    CPUMIPSTLBContext *tlb = opaque;
+
+    /*
+     * Older snapshots have shadow entries after the VTLB's. Without them
+     * the guest takes refill exceptions, no more.
+     */
+    tlb->tlb_in_use = tlb->nb_tlb;
+    return 0;
+}
+
 static const VMStateDescription vmstate_tlb = {
     .name = "cpu/tlb",
     .version_id = 3,
     .minimum_version_id = 3,
+    .pre_load = mips_tlb_pre_load,
+    .post_load = mips_tlb_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(nb_tlb, CPUMIPSTLBContext),
         VMSTATE_UINT32(tlb_in_use, CPUMIPSTLBContext),
@@ -355,6 +400,7 @@ static const VMStateDescription vmstate_tlb = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ftlb,
         &vmstate_tlb_random,
+        &vmstate_tlb_shadow,
         NULL
     }
 };
