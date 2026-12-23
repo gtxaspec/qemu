@@ -621,6 +621,40 @@ static const VMStateDescription mips_vmstate_mxu3 = {
     }
 };
 
+/*
+ * A CPU stopped between a branch and its delay slot, which a page's end can
+ * part, or in MIPS16: compute_hflags() does not have that from elsewhere
+ */
+#define MIPS_HFLAG_SAVED (MIPS_HFLAG_BMASK | MIPS_HFLAG_M16)
+
+static bool mips_hflags_needed(void *opaque)
+{
+    MIPSCPU *cpu = opaque;
+
+    return cpu->env.hflags & MIPS_HFLAG_SAVED;
+}
+
+static int mips_hflags_post_load(void *opaque, int version_id)
+{
+    MIPSCPU *cpu = opaque;
+
+    /* cpu_post_load() works out the others */
+    cpu->env.hflags &= MIPS_HFLAG_SAVED;
+    return 0;
+}
+
+static const VMStateDescription mips_vmstate_hflags = {
+    .name = "cpu/hflags",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = mips_hflags_needed,
+    .post_load = mips_hflags_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.hflags, MIPSCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_mips_cpu = {
     .name = "cpu",
     .version_id = 21,
@@ -746,6 +780,7 @@ const VMStateDescription vmstate_mips_cpu = {
         &mips_vmstate_sram_alias,
         &mips_vmstate_perfcnt0,
         &mips_vmstate_btbctl,
+        &mips_vmstate_hflags,
         NULL
     }
 };

@@ -5,7 +5,8 @@
  * machine loads it: what the guest left in the interrupt controller, the
  * GPIO masks, the OS timer's enables and compare must read back the same
  * there. qtest's virtual clock starts at 0 in each QEMU, so the counts are
- * left to the boots of the regression's snap suite.
+ * left to the boots of the regression's snap suite. A program run under TCG
+ * is moved the same way, too, to find the CPU's state whole.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -13,6 +14,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "libqtest.h"
 #include "qobject/qdict.h"
 
@@ -106,9 +108,77 @@ static void test_migrate(const void *data)
     unlink(path);
 }
 
+/*
+ * A loop whose branch is the last word of a page: its delay slot is in a
+ * block of its own, and a CPU stopped before that must still take the branch
+ * once loaded elsewhere.
+ */
+static void test_delay_slot(void)
+{
+    static const struct {
+        uint32_t addr, insn;
+    } prog[] = {
+        { 0x10000, 0x08004400 },        /* j 0x80011000 */
+        { 0x10004, 0x3c118020 },        /* lui s1,0x8020 */
+        { 0x11000, 0x080047ff },        /* j 0x80011ffc */
+        { 0x11004, 0xae300000 },        /* sw s0,0(s1) */
+        { 0x11ffc, 0x08004400 },        /* j 0x80011000 */
+        { 0x12000, 0x26100001 },        /* addiu s0,s0,1 */
+        { 0x12004, 0xae310004 },        /* sw s1,4(s1): not to be reached */
+        { 0x12008, 0x1000ffff },        /* b . */
+        { 0x1200c, 0 },
+    };
+    g_autofree char *path = g_strdup_printf("%s/ingenic-migrate-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    g_autofree char *img = NULL;
+    g_autofree char *args = NULL;
+    uint8_t *file = g_malloc0(64 + 0x2010);
+    uint32_t count, last = 0;
+    QTestState *qts;
+    int fd = g_file_open_tmp("ingenic-migrate-XXXXXX", &img, NULL);
+
+    stl_be_p(file, 0x27051956);
+    stl_be_p(file + 12, 0x2010);
+    stl_be_p(file + 16, 0x80010000);
+    stl_be_p(file + 20, 0x80010000);
+    file[28] = 5;                       /* Linux */
+    file[29] = 5;                       /* MIPS */
+    file[30] = 2;                       /* kernel */
+    for (int i = 0; i < ARRAY_SIZE(prog); i++) {
+        stl_le_p(file + 64 + prog[i].addr - 0x10000, prog[i].insn);
+    }
+    g_assert(write(fd, file, 64 + 0x2010) == 64 + 0x2010);
+    close(fd);
+    g_free(file);
+    args = g_strdup_printf("-machine ingenic-t31 -m 64 -kernel %s -accel tcg",
+                           img);
+
+    qts = qtest_init(args);
+    for (int i = 0; i < 12; i++) {
+        g_usleep(20 * 1000);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+        count = qtest_readl(qts, 0x200000);
+        g_assert_cmphex(qtest_readl(qts, 0x200004), ==, 0);
+        g_assert_cmpuint(count, !=, last);
+        last = count;
+        qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', 'arguments': "
+                                 "{ 'uri': %s } }", uri);
+        wait_status(qts, "query-migrate", "active");
+        qtest_quit(qts);
+        qts = qtest_initf("%s -incoming %s", args, uri);
+        wait_status(qts, "query-status", "inmigrate");
+        qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    }
+    qtest_quit(qts);
+    unlink(path);
+    unlink(img);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    qtest_add_func("ingenic/migrate/delay-slot", test_delay_slot);
     for (int i = 0; i < ARRAY_SIZE(cases); i++) {
         g_autofree char *name = g_strdup_printf("ingenic/migrate/%s",
                                                 cases[i].machine + 8);
