@@ -329,8 +329,6 @@ struct IngenicIspState {
     bool khz_ok;
     bool hold_pass;                     /* this frame keeps the BQL */
     bool from_loop;                     /* it is the main loop's own */
-    uint32_t hold_left;                 /* frames that will, after late ones */
-    uint16_t late_hist;                 /* the last frames', late or not */
     /* tests: x-poke, x-pass-delay-ms, x-act, and what they counted */
     char *poke;
     char *act;                          /* "save" or "reset" in a pass */

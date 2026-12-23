@@ -3764,9 +3764,7 @@ static bool isp_ldc_on(IngenicIspState *s, unsigned pipe, uint32_t *w,
  * an access of a device that waits for its block backend (aio_poll()).
  */
 #define ISP_BANDS           4
-#define ISP_LATE_FRAMES     16      /* the frames whose lateness is kept */
-#define ISP_LATE_MAX        4       /* late in them that has the BQL held */
-#define ISP_HOLD_FRAMES     256     /* frames held, before one is tried */
+#define ISP_BQL_SHARE       4       /* chosen: a frame's under it, 1 in this */
 #define MDNS_BAND_PIXELS    (1 << 17)       /* chosen: fewer go in one band */
 
 static const IngenicIspLoads *isp_loads(IngenicIspState *s);
@@ -3858,29 +3856,6 @@ static void isp_frame_due(IngenicIspState *s, unsigned bit)
  * held: the ISP's clock from the CGU, here; the IR cut and LEDs' pins by the
  * sensor, which image_sensor_hold() freezes as the first pass starts
  */
-/*
- * A frame that ran past the sensor's period (isp_frame_run() puts the next
- * back by the work it took, which loses frames) is noted: with the BQL
- * released, the guest's CPU takes the bands' cores on a small host, and a
- * heavy stream (a 4 MP sensor) loses a frame in each of a few. When
- * ISP_LATE_MAX of the last ISP_LATE_FRAMES were late the next ISP_HOLD_FRAMES
- * hold the BQL, in all the bands, and one run of ISP_LATE_FRAMES released
- * is tried after them. A frame late now and then, as a boot's are, costs
- * the stream none.
- */
-static void isp_note_late(IngenicIspState *s, bool late)
-{
-    if (!isp_unlocks(s) || s->hold_pass) {
-        return;
-    }
-    s->late_hist = (s->late_hist << 1 | late) &
-                   MAKE_64BIT_MASK(0, ISP_LATE_FRAMES);
-    if (ctpop16(s->late_hist) >= ISP_LATE_MAX) {
-        s->hold_left = ISP_HOLD_FRAMES;
-        s->late_hist = 0;
-    }
-}
-
 static void isp_txn_begin(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
@@ -3888,10 +3863,7 @@ static void isp_txn_begin(IngenicIspState *s)
     bool own = s->from_loop || (qtest_driver() && !current_cpu);
 
     if (!s->txn++ && isp_unlocks(s)) {
-        s->hold_pass = !own || s->hold_left > 0;
-        if (s->hold_left > 0 && !--s->hold_left) {
-            s->late_hist = 0;
-        }
+        s->hold_pass = !own;
         s->khz_cdr[0] = l->scdr ?: l->ispcdr;
         s->khz_cdr[1] = l->ispcdr;
         /* only a layout with line-load limits reads the clock */
@@ -3969,8 +3941,9 @@ static void isp_unlock(IngenicIspState *s)
 
 static void isp_relock(IngenicIspState *s)
 {
-    s->out_us += g_get_monotonic_time();
     bql_lock();
+    /* the wait for it, too, leaves the guest's CPUs to go on */
+    s->out_us += g_get_monotonic_time();
     s->unlocked = false;
     isp_step_poll(s);
 }
@@ -11803,7 +11776,7 @@ static void isp_frame_run(IngenicIspVic *v)
     ImageSensorState *sensor = isp_vic_sensor(s, v->n);
     const char *held;
     bool waited = v->waiting;
-    int64_t next, began, now, host;
+    int64_t next, began, now, host, shut;
 
     if (!(s->vic_running & BIT(v->n)) || s->gated) {
         return;
@@ -11942,19 +11915,19 @@ static void isp_frame_run(IngenicIspVic *v)
     }
     isp_update(s);
     /*
-     * A frame that takes the host longer than its period (two 4K sensors
-     * on a busy host) would otherwise rearm the timer already due and
-     * keep the main loop, and the BQL with it, from the guest's CPUs:
-     * after such a frame the next comes no sooner than the work took
+     * The next frame comes a period on, or at once after one that took the
+     * host longer, but always late enough for the guest's CPUs: what this
+     * one did with the BQL held, which keeps them from every register, is
+     * no more than its share of the time between the two. The rest of its
+     * work runs beside them and is not counted: a wait for that as well
+     * would halve the rate of a stream a little too large for the host.
      */
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    host = g_get_monotonic_time() - host;
     trace_ingenic_isp_frame_time(v->n, began, v->next ? began - v->next : 0,
-                                 now - began, g_get_monotonic_time() - host,
-                                 s->out_us);
-    isp_note_late(s, now >= next);
-    if (now >= next) {
-        next = now + (now - began);
-    }
+                                 now - began, host, s->out_us);
+    shut = now - began - MIN(s->out_us * SCALE_US, now - began);
+    next = MAX(MAX(next, now), began + ISP_BQL_SHARE * shut);
     v->next = next;
     timer_mod(v->timer, next);
 }
