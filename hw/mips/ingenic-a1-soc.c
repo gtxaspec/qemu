@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
@@ -90,14 +91,23 @@ static const MemoryRegionOps ingenic_a1_harb0_ops = {
 /* G_OSTCCR divides EXTCLK by 1, 4 or 16 */
 static uint64_t a1_gost_count(IngenicA1State *s)
 {
-    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
-                      s->gost_state.base_ns;
+    unsigned seq;
+    uint64_t count;
 
-    return s->gost_state.base_count +
-           muldiv64(elapsed, G_OST_FREQ >> (2 * (s->gost_state.ccr & 3)),
-                    NANOSECONDS_PER_SECOND);
+    do {
+        int64_t elapsed;
+
+        seq = seqlock_read_begin(&s->gost_lock);
+        elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                  s->gost_state.base_ns;
+        count = s->gost_state.base_count +
+                muldiv64(elapsed, G_OST_FREQ >> (2 * (s->gost_state.ccr & 3)),
+                         NANOSECONDS_PER_SECOND);
+    } while (seqlock_read_retry(&s->gost_lock, seq));
+    return count;
 }
 
+/* Reads take no BQL: the kernels read the time from here all the time */
 static uint64_t ingenic_a1_gost_read(void *opaque, hwaddr offset,
                                      unsigned size)
 {
@@ -126,10 +136,14 @@ static void ingenic_a1_gost_write(void *opaque, hwaddr offset,
                                   uint64_t value, unsigned size)
 {
     IngenicA1State *s = opaque;
+    uint64_t count;
 
+    BQL_LOCK_GUARD();
+    count = a1_gost_count(s);
+    seqlock_write_begin(&s->gost_lock);
     switch (offset) {
     case 0x00: /* G_OSTCCR */
-        s->gost_state.base_count = a1_gost_count(s);
+        s->gost_state.base_count = count;
         s->gost_state.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         s->gost_state.ccr = (uint32_t)value;
         break;
@@ -147,6 +161,7 @@ static void ingenic_a1_gost_write(void *opaque, hwaddr offset,
         }
         break;
     }
+    seqlock_write_end(&s->gost_lock);
 }
 
 static const MemoryRegionOps ingenic_a1_gost_ops = {
@@ -997,6 +1012,7 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
      */
     memory_region_init_io(&s->gost, OBJECT(dev), &ingenic_a1_gost_ops,
                           s, "ingenic-a1-gost", 0x20);
+    memory_region_enable_lockless_io(&s->gost);
     memory_region_add_subregion(get_system_memory(),
                                 s->memmap[INGENIC_A1_DEV_G_OST], &s->gost);
     s->gost_state.base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);

@@ -9,6 +9,7 @@
 #ifndef HW_MIPS_INGENIC_A1_H
 #define HW_MIPS_INGENIC_A1_H
 
+#include "qemu/seqlock.h"
 #include "qom/object.h"
 #include "hw/mips/mips.h"
 #include "target/mips/cpu.h"
@@ -202,6 +203,7 @@ struct IngenicA1State {
     qemu_irq cost_irq[2];
     QEMUTimer *cost_timer[2];
     IngenicA1Gost gost_state;
+    QemuSeqLock gost_lock;      /* gost_state is read without the BQL */
     IngenicA1Cost cost_state[2];
 
     char *soc_variant;

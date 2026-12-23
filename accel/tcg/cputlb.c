@@ -1299,10 +1299,12 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
     /*
      * A lockless region never changes the address space, so without icount
      * its access need not end the TB. The microseconds a recompile takes
-     * would reorder two vCPUs' accesses against their RAM stores.
+     * would reorder two vCPUs' accesses against their RAM stores. What a
+     * subpage leads to is not known here.
      */
     if (!cpu->neg.can_do_io &&
-        (icount_enabled() || !section->mr->lockless_io)) {
+        (icount_enabled() || !section->mr->lockless_io ||
+         section->mr->subpage)) {
         cpu_io_recompile(cpu, retaddr);
     }
 

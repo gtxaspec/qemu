@@ -2991,6 +2991,8 @@ static subpage_t *subpage_init(FlatView *fv, hwaddr base)
     memory_region_init_io(&mmio->iomem, NULL, &subpage_ops, mmio,
                           NULL, TARGET_PAGE_SIZE);
     mmio->iomem.subpage = true;
+    /* flatview_read() and flatview_write() lock for the region they reach */
+    memory_region_enable_lockless_io(&mmio->iomem);
     trace_subpage_init(mmio, base, TARGET_PAGE_SIZE);
 
     return mmio;

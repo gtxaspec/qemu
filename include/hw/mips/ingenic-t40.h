@@ -9,6 +9,7 @@
 #ifndef HW_MIPS_INGENIC_T40_H
 #define HW_MIPS_INGENIC_T40_H
 
+#include "qemu/seqlock.h"
 #include "qom/object.h"
 #include "hw/mips/ingenic-boot.h"
 #include "hw/mips/mips.h"
@@ -219,6 +220,7 @@ struct IngenicT40State {
     qemu_irq cost_irq[2];
     QEMUTimer *cost_timer[2];
     IngenicT40Gost gost_state;
+    QemuSeqLock gost_lock;      /* gost_state is read without the BQL */
     IngenicT40Cost cost_state[2];
 
     char *soc_variant;

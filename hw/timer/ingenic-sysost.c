@@ -27,6 +27,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -163,12 +164,28 @@ static void sysost_t1_fire(void *opaque)
 static uint64_t ingenic_sysost_read(void *opaque, hwaddr offset,
                                     unsigned size)
 {
-    IngenicSysOstState *s = INGENIC_SYSOST(opaque);
+    IngenicSysOstState *s = opaque;
     uint64_t count;
 
     if (sysost_gated(s)) {
         return 0;
     }
+    /*
+     * The guest reads the time all the time: T2 goes without the BQL. Only
+     * the CPU itself writes what that depends on, and these parts have one.
+     */
+    switch (offset & (INGENIC_SYSOST_IOSIZE - 1)) {
+    case OST_T2CNTL:
+        count = sysost_count(s, CH_T2);
+        s->t2_high_buf = count >> 32;
+        return (uint32_t)count;
+    case OST_T2CNTH:
+        return sysost_count(s, CH_T2) >> 32;
+    case OST_TCNT2HBUF:
+        return s->t2_high_buf;
+    }
+
+    BQL_LOCK_GUARD();
     switch (offset & (INGENIC_SYSOST_IOSIZE - 1)) {
     case OST_TCCR:
         return s->tccr;
@@ -182,14 +199,6 @@ static uint64_t ingenic_sysost_read(void *opaque, hwaddr offset,
         return s->t1dfr;
     case OST_T1CNT:
         return sysost_count(s, CH_T1);
-    case OST_T2CNTL:
-        count = sysost_count(s, CH_T2);
-        s->t2_high_buf = count >> 32;
-        return (uint32_t)count;
-    case OST_T2CNTH:
-        return sysost_count(s, CH_T2) >> 32;
-    case OST_TCNT2HBUF:
-        return s->t2_high_buf;
     default:
         return 0;
     }
@@ -202,6 +211,8 @@ static void ingenic_sysost_write(void *opaque, hwaddr offset,
     uint32_t v = value;
     uint32_t change;
     bool t2 = false;            /* T2's rate changes or its count restarts */
+
+    BQL_LOCK_GUARD();
 
     if (sysost_gated(s)) {
         return;
@@ -313,6 +324,7 @@ static void ingenic_sysost_realize(DeviceState *dev, Error **errp)
     }
     memory_region_init_io(&s->iomem, OBJECT(dev), &ingenic_sysost_ops, s,
                           TYPE_INGENIC_SYSOST, s->size);
+    memory_region_enable_lockless_io(&s->iomem);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     s->t1_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sysost_t1_fire, s);
 }
