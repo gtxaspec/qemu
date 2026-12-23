@@ -479,10 +479,14 @@ static const ImageSensorLineTime image_sensor_sc431hai_line = {
  * 0x380a (1.2 GHz) and the line length HMAX 0x3021:0x3020 (1242) are what
  * the init table writes, the frame length VMAX 0x301d:0x301c is 3624 at 15
  * fps. set_fps keeps sclk = 1242 x 3624 x 15 and rewrites VMAX. The
- * driver's numbers, not measured.
+ * driver's numbers, not measured. The T33 demo firmware's own table (0x3808
+ * 0x49, HMAX 1106, VMAX 1320, logged as 25 fps: 33000 lines a second, then
+ * VMAX 2640 and 3960) is the firmware's numbers, not an SDK driver's and not
+ * measured.
  */
 static const ImageSensorLineMode image_sensor_cv2005_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 1242, 54360, { 0x64, 0x02 } },
+    { IMAGE_SENSOR_PART_NONE, 1106, 33000, { 0x49, 0x02 } },
 };
 
 static const ImageSensorLineTime image_sensor_cv2005_line = {

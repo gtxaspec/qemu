@@ -166,6 +166,10 @@ static void test_cv2005(void)
     check_cv2005(0x64, 1242, 7248, 7.5);
     /* the line rate follows the line length: twice HMAX, half the lines */
     check_cv2005(0x64, 2484, 3624, 7.5);
+    /* the T33 demo firmware's table: HMAX 1106, VMAX 1320 is 25 fps */
+    check_cv2005(0x49, 1106, 1320, 25);
+    check_cv2005(0x49, 1106, 2640, 12.5);
+    check_cv2005(0x49, 1106, 3960, 25.0 / 3);
     /* another PLL is none of the driver's: the "fps" property's 30 stands */
     check_cv2005(0x65, 1242, 3624, 30);
 }
