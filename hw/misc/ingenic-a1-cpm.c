@@ -52,7 +52,6 @@
 #define CPM_I2S1RCDR        0x108
 #define CPM_MSC0CDR         0x98
 #define CPM_MSC1CDR         0x9C
-#define CPM_MAC0PHYC        0xC8    /* MAC0's PHY interface, no TXCLK_SEL */
 #define CPM_CPCSR_A1        0xEC    /* Clock status (A1) */
 #define CPM_PWMCDR          0xFC    /* the PWM block clock */
 #define CPM_SRBC0           0xF0    /* soft resets and bus stops */
@@ -346,11 +345,6 @@ static void ingenic_a1_cpm_write(void *opaque, hwaddr offset,
     case CPM_USB0PCR1 + 2 * CPM_USB_STRIDE:
         /* PHY controls, no divider: bit 28 is USB0PCR1's, set by the kernel */
         s->regs[idx] = value;
-        break;
-
-    case CPM_MAC0PHYC:
-        /* A1N: the kernel's write of bit 31 reads back clear */
-        s->regs[idx] = value & 0x7fffffff;
         break;
 
     case CPM_MSC0CDR:

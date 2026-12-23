@@ -306,11 +306,11 @@ static void test_a1_mac0phyc(const void *data)
 {
     QTestState *qts = qtest_init("-machine ingenic-a1");
 
-    /* the kernel's write of bit 31 reads back clear on an A1N */
+    /* an A1N keeps bit 31, as the vendor kernel's driver writes it */
     qtest_writel(qts, CPM + 0xc8, 0x80020202);
-    g_assert_cmphex(qtest_readl(qts, CPM + 0xc8), ==, 0x00020202);
+    g_assert_cmphex(qtest_readl(qts, CPM + 0xc8), ==, 0x80020202);
     qtest_writel(qts, CPM + 0xc8, 0x80000002);
-    g_assert_cmphex(qtest_readl(qts, CPM + 0xc8), ==, 0x00000002);
+    g_assert_cmphex(qtest_readl(qts, CPM + 0xc8), ==, 0x80000002);
     qtest_quit(qts);
 }
 
