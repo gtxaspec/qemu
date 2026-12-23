@@ -566,6 +566,59 @@ void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
 
 #ifndef CONFIG_USER_ONLY
 /*
+ * Physical addresses of instructions caught doing I/O inside a TB. The
+ * translator ends a TB after them, so that each costs one recompile and
+ * not one per access. A hint only: a stale or lost entry costs time.
+ */
+#define IO_INSN_BITS 12
+
+static tb_page_addr_t io_insns[1 << IO_INSN_BITS];
+
+static tb_page_addr_t *io_insn_slot(tb_page_addr_t addr)
+{
+    return &io_insns[(addr ^ (addr >> IO_INSN_BITS)) &
+                     (ARRAY_SIZE(io_insns) - 1)];
+}
+
+bool tb_insn_did_io(const TranslationBlock *tb, vaddr pc_first, vaddr pc)
+{
+    tb_page_addr_t addr = tb_page_addr0(tb);
+
+    if (addr == -1) {
+        return false;
+    }
+    if (((pc ^ pc_first) & TARGET_PAGE_MASK) == 0) {
+        addr += pc - pc_first;
+    } else {
+        addr = (tb_page_addr1(tb) & TARGET_PAGE_MASK) |
+               (pc & ~TARGET_PAGE_MASK);
+    }
+    /* 0 is an empty slot, too: that instruction is only not remembered */
+    return addr && qatomic_read(io_insn_slot(addr)) == addr;
+}
+
+/* Remember the instruction at @pc and drop @tb, which did not end there */
+static void io_insn_add(TranslationBlock *tb, vaddr pc)
+{
+    tb_page_addr_t addr = tb_page_addr0(tb);
+    tb_page_addr_t offset = pc & ~TARGET_PAGE_MASK;
+
+    if (addr == -1) {
+        return;
+    }
+    if (offset < (addr & ~TARGET_PAGE_MASK)) {
+        /* Before the TB's start in its page, so in its second page */
+        addr = tb_page_addr1(tb);
+    }
+    addr = (addr & TARGET_PAGE_MASK) | offset;
+
+    if (addr) {
+        qatomic_set(io_insn_slot(addr), addr);
+        tb_phys_invalidate(tb, -1);
+    }
+}
+
+/*
  * Instructions doing device I/Os must happen at the end
  * of the TB as they can change system state affecting following
  * instructions. When we detect mid-block IO we trigger a re-compile
@@ -596,6 +649,8 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
         cc->tcg_ops->io_recompile_replay_branch(cpu, tb)) {
         cpu->neg.icount_decr.u16.low++;
         n = 2;
+    } else {
+        io_insn_add(tb, cc->get_pc(cpu));
     }
 
     /*

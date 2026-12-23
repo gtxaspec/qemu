@@ -42,6 +42,9 @@ static inline void tb_unlock_pages(TranslationBlock *tb) { }
 void tb_lock_page1(tb_page_addr_t, tb_page_addr_t);
 void tb_unlock_page1(tb_page_addr_t, tb_page_addr_t);
 void tb_unlock_pages(TranslationBlock *);
+
+/* Whether the instruction at @pc in @tb, which starts at @pc_first, did I/O */
+bool tb_insn_did_io(const TranslationBlock *tb, vaddr pc_first, vaddr pc);
 #endif
 
 #ifdef CONFIG_SOFTMMU

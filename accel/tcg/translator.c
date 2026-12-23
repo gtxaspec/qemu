@@ -193,6 +193,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->plugin_enabled = plugin_enabled;
 
     while (true) {
+#ifndef CONFIG_USER_ONLY
+        vaddr insn_pc = db->pc_next;
+#endif
+
         *max_insns = ++db->num_insns;
         ops->insn_start(db, cpu);
         db->insn_start = tcg_last_op();
@@ -239,6 +243,14 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
             db->is_jmp = DISAS_TOO_MANY;
             break;
         }
+
+#ifndef CONFIG_USER_ONLY
+        /* I/O must be the last thing a TB does, see cpu_io_recompile() */
+        if (tb_insn_did_io(tb, db->pc_first, insn_pc)) {
+            db->is_jmp = DISAS_TOO_MANY;
+            break;
+        }
+#endif
     }
 
     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
