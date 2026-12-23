@@ -704,6 +704,7 @@ typedef struct IngenicIspStep {
     uint32_t core, tick, dma, vic;
     uint8_t lines;                  /* the sensor's */
     uint8_t blank;                  /* percent of its blanking */
+    uint8_t rows;                   /* the core's (isp_step_row()) */
     int16_t us;
 } IngenicIspStep;
 
@@ -1694,6 +1695,8 @@ struct IngenicIspLayout {
     unsigned nsteps;                /* they all rise as it is made. With */
                                     /* late_done they are its end's */
     uint32_t step_start;            /* the core's frame start among them */
+    uint32_t step_near_us;          /* steps closer than this rise as one; */
+                                    /* 0: each by itself */
     uint32_t step_chans;            /* the channels' done, which come at */
                                     /* their time however late the guest */
     bool step_gated;                /* a bit of the core's word meets its */
@@ -1871,23 +1874,34 @@ static const IngenicIspResetVal ingenic_t31_isp_reset[] = {
 };
 
 /*
- * A T31X (gc4653, 2560x1440, 30 fps) counts 6.99 core interrupts a frame and
- * one of the VIC. Polled every 1.4 us with the driver's handler thread kept
- * off, its frame's end raises 31 (AF) some three lines before the VIC has
- * counted the frame's last, and from there on, the same in every frame:
+ * A T31X's (gc4653, 2560x1440, 30 fps) frame end, polled every microsecond
+ * with the driver's handler thread kept off, at five ISP clocks. 31 (AF)
+ * rises three sensor lines before the last, and from the last on the bits
+ * follow in rows of the core's own, 2660 ISP clocks for 2560 pixels at each
+ * of 300, 240, 200, 150 and 133 MHz:
  *
- *   118 us  14, 26 (AE's zones), 30 (AWB), 27 (AE's histogram), 18 (ADR);
- *           17 within 10 us
- *   163 us  19, 20 (defog), 21, 22
- *   240 us  24
- *   307 us  25
- *   328 us  1 and 0 (the channels' done), 23
+ *   2   16
+ *   5   14, 26 (AE's zones), 30 (AWB), 27 (AE's histogram), 18 (ADR)
+ *   6   17
+ *   10  19, 20 (defog), 21, 22
+ *   17  24
+ *   23  25
+ *   25  1 and 0 (the channels' done), 23
  *
- * 16 comes within microseconds of 31. 13 (the frame's end), which the driver
- * counts each frame, was not seen by itself anywhere in the frame, so it is
- * taken to come with these two. What 14, 16, 17, 19 and 21 to 25 stand for
- * is not known, and the driver takes no notice of them. 28 and 29 (AE1's)
- * come in WDR only and are placed with AE0's.
+ * AE's, AWB's, ADR's and defog's buffers turn with their bits. 13 (the
+ * frame's end) was never seen, as the driver's handler takes it first: it
+ * comes within 92 us after 31, by when the line is masked for the handler's
+ * thread, which no other callback up to then asks for. It is placed with 16,
+ * as the counts below have no interrupt to spare for it. What 14, 16, 17, 19
+ * and 21 to 25 stand for is not known, and the driver takes no notice of
+ * them: they interrupt all the same. 28 and 29 (AE1's) come in WDR only and
+ * are placed with AE0's.
+ *
+ * So the core's interrupts a frame follow its clock: 5.9 at 300 MHz, 6.7 at
+ * 240, 7.1 at 200, 7.7 at 150, 7.9 at 133 and 8.0 at 120, fewer on a busy
+ * CPU (5.4 to 5.7 at 240), of the VIC one always. Steps closer than about
+ * what the handler takes (near_us, CHOSEN to give 6, 7, 7, 8, 8 and 8) rise
+ * as one, at the last one's time.
  */
 /* s->ram_new: the GSM's two histograms and the LCE's bank */
 #define RAM_GSM             (BIT(1) | BIT(0))
@@ -1900,12 +1914,14 @@ static const IngenicIspResetVal ingenic_t31_isp_reset[] = {
 #define T31_FRAME_END       BIT(13)
 
 static const IngenicIspStep ingenic_t31_isp_steps[] = {
-    { .core = BIT(31) | BIT(16) | T31_FRAME_END },
-    { .core = 0x7c064000, .us = 118 },
-    { .core = BIT(19) | BIT(20) | BIT(21) | BIT(22), .us = 45 },
-    { .core = BIT(24), .us = 77 },
-    { .core = BIT(25), .us = 67 },
-    { .core = BIT(23) | T31_CHANS_DONE, .us = 21 },
+    { .core = BIT(31) },
+    { .core = BIT(16) | T31_FRAME_END, .lines = 3, .rows = 2 },
+    { .core = 0x7c044000, .rows = 3 },
+    { .core = BIT(17), .rows = 1 },
+    { .core = BIT(19) | BIT(20) | BIT(21) | BIT(22), .rows = 4 },
+    { .core = BIT(24), .rows = 7 },
+    { .core = BIT(25), .rows = 6 },
+    { .core = BIT(23) | T31_CHANS_DONE, .rows = 2 },
 };
 
 static const IngenicIspLayout ingenic_t31_isp_layout = {
@@ -1923,6 +1939,7 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
                      BIT(21) | BIT(22) | BIT(23) | BIT(24) | BIT(25),
     .steps = ingenic_t31_isp_steps,
     .nsteps = ARRAY_SIZE(ingenic_t31_isp_steps),
+    .step_near_us = 30,
     .step_chans = T31_CHANS_DONE,
     /*
      * A T31X (gc2053, raptor) read from user space every 6 to 10 us over
@@ -2874,6 +2891,8 @@ static uint32_t isp_pop(uint32_t *fifo, uint32_t *rd, uint32_t *n)
 static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits);
 static bool isp_step_take(IngenicIspState *s, hwaddr off, uint32_t bits);
 static void isp_steps_start(IngenicIspState *s);
+static void isp_frame_size(IngenicIspState *s, uint32_t *w, uint32_t *h);
+static uint32_t isp_clock_khz(IngenicIspState *s, hwaddr cdr);
 static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n);
 static int64_t isp_period(IngenicIspState *s, ImageSensorState *sensor);
 
@@ -3109,13 +3128,36 @@ static void isp_step_raise(IngenicIspState *s, const uint32_t *bits)
     isp_raise(s, isp_step_reg(l, 3), bits[3]);
 }
 
+/*
+ * A row of the frame through the core: its width and 100 clocks of the ISP,
+ * as measured at one width, 2560, on a T31X
+ */
+static int64_t isp_step_row(IngenicIspState *s)
+{
+    uint32_t w, h;
+
+    isp_frame_size(s, &w, &h);
+    return ((uint64_t)w + 100) * SCALE_MS /
+           MAX(isp_clock_khz(s, isp_layout(s)->ispcdr), 1);
+}
+
 /* The time between step @n and the one before */
 static int64_t isp_step_after(IngenicIspState *s, unsigned n)
 {
     const IngenicIspStep *t = &isp_layout(s)->steps[n];
 
     return MAX(t->lines * s->step_line + t->us * SCALE_US +
+               (t->rows ? t->rows * isp_step_row(s) : 0) +
                t->blank * s->step_blank / 100, 0);
+}
+
+/* Whether step @n is so close behind the one before that they rise as one */
+static bool isp_step_near(IngenicIspState *s, unsigned n)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+
+    return l->step_near_us && n < l->nsteps &&
+           isp_step_after(s, n) < l->step_near_us * SCALE_US;
 }
 
 /*
@@ -3126,8 +3168,16 @@ static int64_t isp_step_after(IngenicIspState *s, unsigned n)
 static bool isp_step_chans_due(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
-    int64_t at = s->steps_at;
+    int64_t at;
 
+    if (s->steps_at < 0) {
+        /* loaded: when the first came is no earlier than by the next */
+        s->steps_at = s->step_at;
+        for (unsigned n = 1; n <= s->step && n < l->nsteps; n++) {
+            s->steps_at -= isp_step_after(s, n);
+        }
+    }
+    at = s->steps_at;
     for (unsigned n = 0; n < l->nsteps; n++) {
         at += n ? isp_step_after(s, n) : 0;
         if (l->steps[n].core & l->step_chans) {
@@ -3172,18 +3222,22 @@ static void isp_ram_show(IngenicIspState *s, unsigned what)
     }
 }
 
-/* The step a frame is at: its bits rise, and it goes on to the next */
+/* The step a frame is at, and those near it: its bits rise */
 static void isp_step(IngenicIspState *s)
 {
     uint32_t chans = isp_step_chans_due(s) ? isp_layout(s)->step_chans : 0;
     const IngenicIspLayout *l = isp_layout(s);
-    const IngenicIspStep *t = &l->steps[s->step++];
-    uint32_t bits[] = {
-        s->step_bits[0] & (t->core | chans), s->step_bits[1] & t->tick,
-        s->step_bits[2] & t->dma, s->step_bits[3] & t->vic,
-    };
+    uint32_t bits[4] = { s->step_bits[0] & chans };
 
     s->step_bits[0] &= ~chans;
+    do {
+        const IngenicIspStep *t = &l->steps[s->step++];
+
+        bits[0] |= s->step_bits[0] & t->core;
+        bits[1] |= s->step_bits[1] & t->tick;
+        bits[2] |= s->step_bits[2] & t->dma;
+        bits[3] |= s->step_bits[3] & t->vic;
+    } while (isp_step_near(s, s->step));
     if (l->stats->t40) {
         /* a T40XP's rise with the bits */
         isp_ram_show(s, (bits[0] & BIT(7) ? RAM_GSM : 0) |
@@ -3208,6 +3262,9 @@ static void isp_step_next(IngenicIspState *s)
          * time making it has overtaken come one after the other
          */
         s->step_at += isp_step_after(s, s->step);
+        for (unsigned n = s->step + 1; isp_step_near(s, n); n++) {
+            s->step_at += isp_step_after(s, n);
+        }
         timer_mod(s->step_timer, s->step_at);
     }
 }
@@ -3799,7 +3856,6 @@ static const IngenicIspLoads *isp_loads(IngenicIspState *s);
 static void isp_write_now(IngenicIspState *s, hwaddr off, uint32_t v);
 static void isp_poke(IngenicIspState *s);
 static void isp_act_start(IngenicIspState *s);
-static uint32_t isp_clock_khz(IngenicIspState *s, hwaddr cdr);
 
 /* Whether this device's passes run without the BQL: its layout, unless x-held */
 static bool isp_unlocks(IngenicIspState *s)
@@ -12340,7 +12396,9 @@ static void isp_clock_now(void *opaque, int n, int level)
         }
         if (s->step < l->nsteps) {
             s->step_at += d;
-            s->steps_at += d;
+            if (s->steps_at >= 0) {
+                s->steps_at += d;
+            }
             s->step_waits = false;
             timer_mod(s->step_timer, s->step_at);
         }
@@ -14326,21 +14384,23 @@ static bool isp_step_needed(void *opaque)
            s->core_started;
 }
 
-/* When the first came is not saved: no earlier than counted from the next */
 static int isp_step_post_load(void *opaque, int version_id)
 {
+    static const uint8_t t31_v1[] = { 0, 2, 4, 5, 6, 7, 8 };
     IngenicIspState *s = opaque;
+    const IngenicIspLayout *l = isp_layout(s);
 
-    s->steps_at = s->step_at;
-    for (unsigned n = 1; n <= s->step && n < isp_layout(s)->nsteps; n++) {
-        s->steps_at -= isp_step_after(s, n);
+    /* version 1 had a T31's frame end in six steps */
+    if (version_id < 2 && l->late_done && s->step < ARRAY_SIZE(t31_v1)) {
+        s->step = t31_v1[s->step];
     }
+    s->steps_at = -1;
     return 0;
 }
 
 static const VMStateDescription vmstate_ingenic_isp_step_sub = {
     .name = TYPE_INGENIC_ISP "/step",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = isp_step_post_load,
     .needed = isp_step_needed,

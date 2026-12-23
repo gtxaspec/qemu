@@ -621,16 +621,18 @@ last one, so a guest slower than the part counts most of them (6.0 to 6.5
 of the core on a host that keeps up, 4 on one that does not), and a
 frame's buffers are handed over a few milliseconds after they are filled.
 
-A T31's core raises the end of a frame in six steps within 0.33 ms, and its
-start 0.7 ms after the VIC's interrupt, as a T31X does, which counts 6.99
-core interrupts a frame; the guest counts 7.0. They wait for the guest in
-the same way, but the channels' done come at their time whatever it has
-served, as the driver has only until the next frame to queue a buffer. The
-start waits for the VIC's interrupt to be served, as the core's handler would
-else clear it: a slow guest counted as few as 7 of the VIC's a second. A
-T40's first pipeline takes the steps of a T40XP, six of the core and two of
-the VIC; that part counts 6.4 to 7.0 of the core, the guest 6.8. The other
-parts' cores raise a frame's bits together (`ingenic-isp-irq-test`).
+A T31's core raises the end of a frame in steps that follow its clock, as they
+come rows of its own apart, and its start 0.7 ms after the VIC's interrupt. A
+T31X at 1440p and 30 fps counts 5.9 core interrupts a frame with the ISP at
+300 MHz, 6.7 at 240, 7.1 at 200, 7.7 at 150 and 7.9 at 133, and one of the
+VIC; the guest counts 6, 7, 7, 8 and 8. The steps wait for the guest in the
+same way, but the channels' done come at their time whatever it has served, as
+the driver has only until the next frame to queue a buffer. The start waits
+for the VIC's interrupt to be served, as the core's handler would else clear
+it: a slow guest counted as few as 7 of the VIC's a second. A T40's first
+pipeline takes the steps of a T40XP, six of the core and two of the VIC; that
+part counts 6.4 to 7.0 of the core, the guest 6.8. The other parts' cores
+raise a frame's bits together (`ingenic-isp-irq-test`).
 
 A T40's and a T41's channel queues each finished frame's address until the
 driver reads it, five at most. Their tx-isp reads one an interrupt for some

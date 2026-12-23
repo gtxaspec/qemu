@@ -5,7 +5,8 @@
  * A T31X's (gc2053, 1080p, and gc4653, 1440p, both at 30 fps): the VIC's
  * interrupt (isp-w02) once a frame, as it takes the frame in, and the core's
  * frame start 0.7 ms after it; at the frame's end its statistics, channel
- * dones, frame end and other bits in six steps within 0.33 ms (isp-m0).
+ * dones, frame end and other bits in steps that follow the ISP's clock, six
+ * at 200 and 240 MHz (isp-m0).
  * tx-isp serves every one of its blocks from either line, so a VIC bit
  * raised with the core's is cleared before the VIC's line is taken.
  *
@@ -19,7 +20,9 @@
 #include "qobject/qdict.h"
 
 #define ISP             0x13300000
+#define CPM_CPMPCR      0x10000014
 #define CPM_CLKGR0      0x10000020
+#define CPM_ISPCDR      0x10000080
 #define INT_EN          0x0b0
 #define INT_STA         0x0b4
 #define INT_CLR         0x0b8
@@ -35,6 +38,7 @@
 #define BUF             0x00400000
 #define AE_BUF          0x01030000
 #define AWB_BUF         0x01080000      /* 4 buffers of 4 KiB */
+#define AF_BUF          0x01090000
 
 #define FRAME_START     (1u << 12)
 #define FRAME_END       (1u << 13)
@@ -42,8 +46,9 @@
 #define AE_ZONES        (1u << 26)
 #define AE_HIST         (1u << 27)
 #define AWB             (1u << 30)
-/* a frame's end by the time its first bits rise, and those with no name */
-#define END_FIRST       (FRAME_END | 1u << 16)
+#define AF              (1u << 31)
+/* the end's second step, and its bits with no name */
+#define END_SECOND       (FRAME_END | 1u << 16)
 #define END_US          328
 #define END_REST        0x03ea4000
 #define END_STEPS       6
@@ -51,12 +56,21 @@
 #define T31_ARGS        "-machine ingenic-t31 -device image-sensor," \
                         "model=jxq03,bus=i2c0,fps=25"
 
-static QTestState *start(void)
+static QTestState *start_on(const char *args, uint32_t size)
 {
-    QTestState *qts = qtest_init(T31_ARGS);
+    QTestState *qts = qtest_init(args);
 
     qtest_writel(qts, CPM_CLKGR0, 0);
-    qtest_writel(qts, ISP + 0x4, 1920 << 16 | 1080);
+    qtest_writel(qts, ISP + 0x4, size);
+    /* AF: 8x8 zones of 238x134 */
+    qtest_writel(qts, ISP + 0xb804, 0x80018003);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, ISP + 0xb808 + i * 4, 0xeeeeeeee);
+        qtest_writel(qts, ISP + 0xb818 + i * 4, 0x86868686);
+        qtest_writel(qts, ISP + 0xb8a8 + i * 4, AF_BUF + i * 0x1000);
+    }
+    qtest_writel(qts, ISP + 0xb828, 0xc8f1);
+    qtest_writel(qts, ISP + 0xb8b8, 3);
     /* AE: its zones and histogram */
     qtest_writel(qts, ISP + 0xa004, 0xf001f001);
     for (int i = 0; i < 4; i++) {
@@ -84,6 +98,11 @@ static QTestState *start(void)
     qtest_writel(qts, ISP + CH0 + 0x84, BUF + 0x1000);
     qtest_writel(qts, ISP + CH_EN, 1);
     return qts;
+}
+
+static QTestState *start(void)
+{
+    return start_on(T31_ARGS, 1920 << 16 | 1080);
 }
 
 static uint32_t sta(QTestState *qts)
@@ -131,10 +150,10 @@ static void test_end(void)
     qtest_clock_step(qts, END_NS - 2 * MS - US);
     g_assert_cmphex(sta(qts), ==, 0);
     qtest_clock_step(qts, US);
-    g_assert_cmphex(sta(qts), ==, END_FIRST);
+    g_assert_cmphex(sta(qts), ==, AF);
     qtest_clock_step(qts, END_US * US);
     g_assert_cmphex(sta(qts), ==, AE_ZONES | AE_HIST | AWB | CH0_DONE |
-                                  END_FIRST | END_REST);
+                                  AF | END_SECOND | END_REST);
     qtest_writel(qts, ISP + INT_CLR, sta(qts));
     /* the next frame: the VIC's bit first, again */
     qtest_clock_step(qts, FRAME_NS - END_NS - END_US * US);
@@ -260,8 +279,9 @@ static unsigned t31_run(QTestState *qts, int64_t ns, uint32_t *bits,
 }
 
 static const uint32_t t31_steps[END_STEPS] = {
-    END_FIRST, 1u << 14 | 1u << 17 | AE_ZONES | AE_HIST | AWB,
-    1u << 19 | 1u << 21 | 1u << 22, 1u << 24, 1u << 25, 1u << 23 | CH0_DONE,
+    AF, END_SECOND, 1u << 14 | 1u << 17 | AE_ZONES | AE_HIST | AWB,
+    1u << 19 | 1u << 21 | 1u << 22, 1u << 24,
+    1u << 25 | 1u << 23 | CH0_DONE,
 };
 
 /* The channel's done read and its buffer given again */
@@ -273,10 +293,14 @@ static void t31_push(QTestState *qts)
     qtest_writel(qts, ISP + CH0 + 0x84, BUF + 0x1000);
 }
 
-/* Served at once, a frame is seven interrupts of the core, at their times */
+/*
+ * Served at once, a frame is seven interrupts of the core, at their times: 3
+ * lines of the sensor (25 us each) after AF's bit, and 2, 6, 10, 17 and 25 of
+ * the core's rows (2020 clocks at 200 MHz, 10.1 us) after that
+ */
 static void test_steps(void)
 {
-    static const int64_t us[END_STEPS] = { 0, 118, 163, 240, 307, 328 };
+    static const int64_t us[END_STEPS] = { 0, 95, 135, 176, 246, 327 };
     QTestState *qts = start();
     uint32_t bits[16];
     int64_t at[16];
@@ -297,6 +321,51 @@ static void test_steps(void)
         }
         t31_push(qts);
         qtest_clock_step(qts, FRAME_NS - END_NS - MS);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * The end's bits follow the ISP's clock, as set in mid-stream: closer
+ * together they are fewer interrupts. A T31X (gc4653 at 1440p) counts 5.9,
+ * 6.7, 7.1, 7.7 and 7.9 at these
+ */
+static void test_clock(void)
+{
+    static const struct {
+        unsigned mhz, n, rows_us;
+    } c[] = {
+        { 300, 6, 221 }, { 240, 7, 277 }, { 200, 7, 332 },
+        { 150, 8, 443 }, { 133, 8, 498 }, { 300, 6, 221 },
+    };
+    const int64_t period = 33333333;
+    QTestState *qts = start_on("-machine ingenic-t31 -device image-sensor,"
+                               "model=gc4653,bus=i2c0,fps=30",
+                               2560 << 16 | 1440);
+    uint32_t bits[16];
+    int64_t at[16];
+
+    /* the MPLL at 1200 MHz */
+    qtest_writel(qts, CPM_CPMPCR, 100u << 20 | 1u << 14 | 2u << 11 | 1u << 8 |
+                 9);
+    qtest_writel(qts, ISP + INT_EN, ~0u);
+    qtest_writel(qts, ISP + VIC_CTRL, 1);
+    for (unsigned i = 0; i < ARRAY_SIZE(c); i++) {
+        int64_t end = period / 16 * 15, last;
+        unsigned n;
+
+        qtest_writel(qts, CPM_ISPCDR, 1u << 30 | 1u << 29 |
+                     (1200 / c[i].mhz - 1));
+        n = t31_run(qts, end + MS, bits, at, ARRAY_SIZE(bits));
+        g_assert_cmpuint(n, ==, c[i].n);
+        g_assert_cmphex(bits[0], ==, FRAME_START);
+        g_assert_cmphex(bits[1], ==, AF);
+        g_assert_cmphex(bits[n - 1] & CH0_DONE, ==, CH0_DONE);
+        last = at[n - 1] - end;
+        g_assert_cmpint(last, >=, (62 + c[i].rows_us) * US - 10 * US);
+        g_assert_cmpint(last, <=, (62 + c[i].rows_us) * US + 60 * US);
+        t31_push(qts);
+        qtest_clock_step(qts, period - QEMU_ALIGN_UP(end + MS, 10 * US));
     }
     qtest_quit(qts);
 }
@@ -336,11 +405,12 @@ static void test_unserved(void)
     qtest_clock_step(qts, 2 * MS);
     qtest_writel(qts, ISP + INT_CLR, sta(qts));
     qtest_clock_step(qts, END_NS - 2 * MS + MS);
-    g_assert_cmphex(sta(qts), ==, END_FIRST);
+    g_assert_cmphex(sta(qts), ==, AF);
     qtest_clock_step(qts, FRAME_NS / 2);
     qtest_writel(qts, ISP + VIC_CLR, 1);
     g_assert_cmphex(sta(qts), ==, FRAME_START | AE_ZONES | AE_HIST | AWB |
-                                  CH0_DONE | END_FIRST | END_REST);
+                                  CH0_DONE | AF | END_SECOND |
+                                  END_REST);
     qtest_quit(qts);
 }
 
@@ -988,6 +1058,7 @@ int main(int argc, char **argv)
     qtest_add_data_func("/ingenic-isp-irq/t31/migrate-late", (void *)true,
                         test_migrate);
     qtest_add_func("/ingenic-isp-irq/t31/steps", test_steps);
+    qtest_add_func("/ingenic-isp-irq/t31/clock", test_clock);
     qtest_add_func("/ingenic-isp-irq/t31/late", test_late);
     qtest_add_func("/ingenic-isp-irq/t31/unserved", test_unserved);
     qtest_add_data_func("/ingenic-isp-irq/t31/gate", (void *)true,
