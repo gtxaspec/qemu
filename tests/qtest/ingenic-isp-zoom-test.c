@@ -480,6 +480,27 @@ static void test_t31_input(void)
 }
 
 /*
+ * Channel 0 with its scaler off is held to the frame's width, not to the
+ * scaler's limit: a jxq03's 2304x1296 (1600 lines at 25 fps) at 100 MHz is
+ * 0.92 of the clock and streams, and stalls at 92 MHz (1.00). The same size
+ * through the scaler, past its 2084 pixels a line there, stalls at 100 MHz.
+ */
+static void test_t31_unscaled(void)
+{
+    QTestState *qts = start_on("jxq03", 25);
+
+    qtest_writel(qts, ISP + 0x4, 2304 << 16 | 1296);
+    qtest_writel(qts, ISP + 0xe0000, 1);
+    set_clock(qts, 100);
+    g_assert_true(streams(qts, 2304, 1296, true));
+    g_assert_false(streams_on(qts, 0, 2304, 1296, false));
+    g_assert_true(streams(qts, 2304, 1296, true));
+    set_clock(qts, 92);
+    g_assert_false(streams(qts, 2304, 1296, true));
+    qtest_quit(qts);
+}
+
+/*
  * The T21's: the vendor driver's ISP at 900 MHz over a divider, scaled sizes
  * past what the clock keeps up with at an ov2735b's 1595 lines at 25 fps; a
  * sensor with another line rate has its own, a frame rate none
@@ -1410,6 +1431,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-isp-zoom/line-time", test_line_time);
     qtest_add_func("ingenic-isp-zoom/unscaled", test_unscaled);
     qtest_add_func("ingenic-isp-zoom/t31-input", test_t31_input);
+    qtest_add_func("ingenic-isp-zoom/t31-unscaled", test_t31_unscaled);
     qtest_add_func("ingenic-isp-zoom/t21-input", test_t21_input);
     qtest_add_func("ingenic-isp-zoom/t21-load", test_t21_load);
     qtest_add_func("ingenic-isp-zoom/t23-load", test_t23_load);

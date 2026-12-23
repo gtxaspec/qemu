@@ -1216,6 +1216,10 @@ typedef struct IngenicIspLoads {
  * MHz (0.922) and stalled at 120 (1.024); with channel 0 at 1280x720 and
  * channel 1 off it did the same, 150 and 133.3 streaming and 120 not. The
  * edge is CHOSEN at 0.973, between the two; no clock lies between.
+ *
+ * The first row's pair is the unscaled 1080p, which streamed (0.82), and
+ * AutoZoom's first step past it, which did not: it limits a channel that is
+ * scaled. Channel 0 with its scaler off is held to the frame's width alone.
  */
 static const IngenicIspLoad ingenic_t31_isp_load_rows[] = {
     { 100000, 1960, 2290 },
@@ -7468,7 +7472,8 @@ static int64_t isp_period(IngenicIspState *s, ImageSensorState *sensor)
  * that enlarges a window under an unscaled 1080p channel finds; and on any
  * part a channel whose line load is past the limit, for the window the
  * channel takes (its own on the T40 and T41, the front crop's elsewhere) at
- * the MSCA's clock. A limit of 0 is one not measured: no stall.
+ * the MSCA's clock; a T31's channel 0 with its scaler off has none but the
+ * frame's width. A limit of 0 is one not measured: no stall.
  */
 static const char *isp_overload(IngenicIspState *s, ImageSensorState *sensor,
                                 unsigned p)
@@ -7490,7 +7495,7 @@ static const char *isp_overload(IngenicIspState *s, ImageSensorState *sensor,
         hwaddr base = l->pipe[p].ch + n * 0x100;
         uint32_t size = R(base + l->chan->size);
         uint32_t lim, wx, wy;
-        bool fc;
+        bool fc, unscaled = !n && (chans & l->unscaled_bit);
         uint64_t load;
 
         if (!(chans & BIT(n)) || !size) {
@@ -7498,13 +7503,16 @@ static const char *isp_overload(IngenicIspState *s, ImageSensorState *sensor,
         }
         fc = isp_chan_win(s, n, &x, &y, &wx, &wy);
         lim = isp_load_limit(ld, khz, fc);
-        if (l->unscaled_bit && fc && !n && (chans & l->unscaled_bit) &&
+        if (unscaled && fc &&
             (wx < (size >> 16) || wy < (size & 0xffff))) {
             return "front crop under an unscaled channel";
         }
         if (ld->in_pm && (uint64_t)fw * (rate ? rate : ld->line_rate) >
             (uint64_t)khz * ld->in_pm) {
             return "scaler input too wide";
+        }
+        if (unscaled) {
+            continue;
         }
         load = (uint64_t)(size >> 16) * (size & 0xffff) / (fc ? wy : fh);
         if (lim && load * (rate ? rate : ld->line_rate) >
