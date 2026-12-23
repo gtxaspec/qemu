@@ -2353,11 +2353,14 @@ static const IngenicIspLayout ingenic_t40_isp_layout = {
     .step_start = T40_CORE_START,
     .step_chans = T40_CHANS_DONE,
     /*
-     * Not measured for this word, but the modules' latches enabled bits
-     * alone, as do a T41NQ's and a T32LQ's. The driver writes 0 here as it
-     * stops the first of two sensors and frees what its handler works on,
-     * then goes by the status alone as the second's interrupts come: a bit
-     * of a frame made meanwhile would have it work on nothing.
+     * A bit that rises while disabled is not latched: a T40XP's channel 1
+     * done off for 60 ms, two frames at 25 fps, left both their entries
+     * unread, where a latched one would have had one of them read. The
+     * modules' word, a T41NQ's and a T32LQ's work the same. The driver
+     * writes 0 here as it stops the first of two sensors and frees what its
+     * handler works on, then goes by the status alone as the second's
+     * interrupts come: a bit of a frame made meanwhile would have it work
+     * on nothing.
      */
     .step_gated = true,
     .chans_at_start = true,
