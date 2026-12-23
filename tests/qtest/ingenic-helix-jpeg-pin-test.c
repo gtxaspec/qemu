@@ -9,6 +9,10 @@
  * written: a regression pin for speeding the encoder up, not a hardware
  * measurement. With HELIX_PIN_PRINT set, the table is printed instead.
  *
+ * The core's picture is read during the job: mid-read/ stops, saves, resets
+ * and takes the picture away at random moments of a job, and has a picture
+ * that lies half in RAM and half past its end, which reads as 0.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -17,6 +21,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define CL_VLD          (1u << 31)
 #define CL_TERM         (1u << 30)
@@ -205,20 +210,11 @@ static void draw(const Case *c, uint8_t *pic)
     }
 }
 
-static void test_case(const void *data)
+static void start(QTestState *qts, const Case *c, uint32_t y, uint32_t uv)
 {
-    const Case *c = data;
     const Part *p = &parts[c->part];
-    size_t ny = (size_t)c->w * c->h, n = ny * 3 / 2;
-    g_autofree uint8_t *pic = g_malloc(n);
-    g_autofree uint8_t *out = NULL;
     g_autofree List *l = g_new0(List, 1);
-    QTestState *qts = qtest_initf("-machine %s", p->machine);
-    uint32_t stat = 0, len;
 
-    draw(c, pic);
-    qtest_memwrite(qts, SRC_Y, pic, ny);
-    qtest_memwrite(qts, SRC_C, pic + ny, n - ny);
     for (int i = 0; i < 128; i++) {
         put(l, p, p->jpgc + JPGC_QMEM_OFF + 4 * i, qmem[i]);
     }
@@ -227,8 +223,8 @@ static void test_case(const void *data)
     put_huff(l, p, dc_luma, false, 352);
     put_huff(l, p, dc_chroma, false, 368);
     put(l, p, p->efe + 0x04, (c->h / 16 - 1) << 16 | (c->w / 16 - 1));
-    put(l, p, p->efe + 0x10, SRC_Y);
-    put(l, p, p->efe + 0x14, SRC_C);
+    put(l, p, p->efe + 0x10, y);
+    put(l, p, p->efe + 0x14, uv);
     put(l, p, p->efe + 0x38, c->w << 16 | c->w);
     put(l, p, p->jpgc + 0x04, 1);
     put(l, p, p->jpgc + 0x0c, BS);
@@ -236,23 +232,153 @@ static void test_case(const void *data)
     put(l, p, p->efe, 0x400b);
     l->v[l->n - 1] |= cpu_to_le32(CL_TERM);
     qtest_memwrite(qts, LIST, l->v, l->n * 4);
-
     qtest_writel(qts, p->jpeg + p->taskrg, LIST | 1);
+}
+
+static uint32_t status(QTestState *qts, const Case *c)
+{
+    const Part *p = &parts[c->part];
+
+    return qtest_readl(qts, p->jpeg + p->jpgc + JPGC_STAT_OFF);
+}
+
+/* The job's length and CRC32, once it is done */
+static uint32_t finish(QTestState *qts, const Case *c, uint32_t *crc)
+{
+    g_autofree uint8_t *out = NULL;
+    uint32_t stat = status(qts, c), len;
+
     for (int i = 0; i < 200000 && !(stat & 0x80000000u); i++) {
         g_usleep(500);
-        stat = qtest_readl(qts, p->jpeg + p->jpgc + JPGC_STAT_OFF);
+        stat = status(qts, c);
     }
     g_assert_true(stat & 0x80000000u);
     len = stat & 0xffffff;
     out = g_malloc(len);
     qtest_memread(qts, BS, out, len);
+    *crc = crc32_le(out, len);
+    return len;
+}
+
+static void test_case(const void *data)
+{
+    const Case *c = data;
+    size_t ny = (size_t)c->w * c->h, n = ny * 3 / 2;
+    g_autofree uint8_t *pic = g_malloc(n);
+    QTestState *qts = qtest_initf("-machine %s", parts[c->part].machine);
+    uint32_t crc, len;
+
+    draw(c, pic);
+    qtest_memwrite(qts, SRC_Y, pic, ny);
+    qtest_memwrite(qts, SRC_C, pic + ny, n - ny);
+    start(qts, c, SRC_Y, SRC_C);
+    len = finish(qts, c, &crc);
     if (getenv("HELIX_PIN_PRINT")) {
         printf("    { %d, %s, %u, %u, %u, 0x%08x },\n", c->part,
-               c->smooth ? "true" : "false", c->w, c->h, len,
-               crc32_le(out, len));
+               c->smooth ? "true" : "false", c->w, c->h, len, crc);
     } else {
         g_assert_cmpuint(len, ==, c->len);
-        g_assert_cmphex(crc32_le(out, len), ==, c->crc);
+        g_assert_cmphex(crc, ==, c->crc);
+    }
+    qtest_quit(qts);
+}
+
+/* Save @qts to a file, stopped or not, and load that in a new QEMU */
+static QTestState *move(QTestState *qts, const char *args, bool stopped)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *to;
+    int fd = g_file_open_tmp("ingenic-helix-XXXXXX", &path, NULL);
+
+    close(fd);
+    if (stopped) {
+        qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    }
+    uri = g_strconcat("file:", path, NULL);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    for (const char *s = ""; strcmp(s, "completed"); g_usleep(1000)) {
+        QDict *r = qtest_qmp_assert_success_ref(qts, "{ 'execute': "
+                                                "'query-migrate' }");
+
+        s = g_intern_string(qdict_get_try_str(r, "status") ?: "");
+        g_assert_cmpstr(s, !=, "failed");
+        qobject_unref(r);
+    }
+    qtest_quit(qts);
+    to = qtest_initf("%s -incoming file:%s", args, path);
+    for (const char *s = "inmigrate"; !strcmp(s, "inmigrate");
+         g_usleep(1000)) {
+        QDict *r = qtest_qmp_assert_success_ref(to, "{ 'execute': "
+                                                "'query-status' }");
+
+        s = g_intern_string(qdict_get_str(r, "status"));
+        qobject_unref(r);
+    }
+    qtest_qmp_assert_success(to, "{ 'execute': 'cont' }");
+    unlink(path);
+    return to;
+}
+
+static void test_mid_read(const void *data)
+{
+    const Case *c = data;
+    size_t ny = (size_t)c->w * c->h, n = ny * 3 / 2;
+    g_autofree uint8_t *pic = g_malloc(n);
+    g_autofree uint8_t *zero = g_malloc0(n);
+    g_autofree char *args = g_strdup_printf("-machine %s -m 128",
+                                            parts[c->part].machine);
+    QTestState *qts = qtest_init(args);
+    uint32_t crc, half_crc, end = 128 * 1024 * 1024 - ny / 2;
+
+    draw(c, pic);
+    /* each reset clears the last job's end */
+    for (int i = 0; i < 24; i++) {
+        qtest_system_reset(qts);
+        qtest_memwrite(qts, SRC_Y, pic, ny);
+        qtest_memwrite(qts, SRC_C, pic + ny, n - ny);
+        start(qts, c, SRC_Y, SRC_C);
+        g_usleep(g_test_rand_int_range(0, 3000));
+        switch (i % 4) {
+        case 0:
+        case 1:
+            /* a job under way at a save is over in what is loaded */
+            qts = move(qts, args, i % 4);
+            g_assert_cmpuint(finish(qts, c, &crc), ==, c->len);
+            g_assert_cmphex(crc, ==, c->crc);
+            break;
+        case 2:
+            qtest_system_reset(qts);
+            g_assert_cmphex(status(qts, c), ==, 0);
+            break;
+        case 3:
+            /* the stream ends and its buffers go to others */
+            qtest_memwrite(qts, SRC_Y, zero, ny);
+            qtest_memwrite(qts, SRC_C, zero, n - ny);
+            finish(qts, c, &crc);
+            break;
+        }
+    }
+
+    /* what lies past the RAM reads as 0 */
+    memset(pic + ny / 2, 0, ny / 2);
+    qtest_system_reset(qts);
+    qtest_memwrite(qts, SRC_Y, pic, ny);
+    qtest_memwrite(qts, SRC_C, pic + ny, n - ny);
+    start(qts, c, SRC_Y, SRC_C);
+    finish(qts, c, &half_crc);
+    for (int i = 0; i < 6; i++) {
+        qtest_system_reset(qts);
+        qtest_memwrite(qts, end, pic, ny / 2);
+        qtest_memwrite(qts, SRC_C, pic + ny, n - ny);
+        start(qts, c, end, SRC_C);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+        g_assert_true(status(qts, c) & 0x80000000u);
+        finish(qts, c, &crc);
+        g_assert_cmphex(crc, ==, half_crc);
+        qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+        start(qts, c, end, SRC_C);
     }
     qtest_quit(qts);
 }
@@ -270,6 +396,13 @@ int main(int argc, char **argv)
                                                 c->w, c->h);
 
         qtest_add_data_func(path, c, test_case);
+        if (!c->smooth && c->w == 1920) {
+            g_autofree char *mid = g_strdup_printf("ingenic/helix-jpeg-pin/"
+                                                   "%s/mid-read",
+                                                   parts[c->part].machine);
+
+            qtest_add_data_func(mid, c, test_mid_read);
+        }
     }
     return g_test_run();
 }
