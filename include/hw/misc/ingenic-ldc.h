@@ -17,6 +17,10 @@
 OBJECT_DECLARE_SIMPLE_TYPE(IngenicLdcState, INGENIC_LDC)
 
 #define INGENIC_LDC_LUT 256
+#define INGENIC_LDC_LINES 32     /* the T32's line buffer */
+#define INGENIC_LDC_LINE 128
+
+typedef struct LdcPlan LdcPlan;
 
 struct IngenicLdcState {
     SysBusDevice parent_obj;
@@ -49,6 +53,11 @@ struct IngenicLdcState {
     uint32_t addr[4];           /* Y in, Y out, UV in, UV out */
     uint32_t stride[4];
     uint32_t lut[2][INGENIC_LDC_LUT];
+
+    /* T32: what the last job left in the line buffer and of each table */
+    uint8_t ring[INGENIC_LDC_LINES][INGENIC_LDC_LINE];
+    uint32_t entry[2];
+    LdcPlan *plan[2];           /* each plane's settings worked out */
 };
 
 /* The T32's online mode: the ISP feeds the engine its core frames */

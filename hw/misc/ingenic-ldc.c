@@ -23,8 +23,8 @@
  *   its fill values (0x24: Y bits 23:16, U 15:8, V 7:0), but for the
  *   second tap of the pixel at x = -1, see ldc_row(). Past the right end
  *   of a row the T32 reads on into the next one as the input address
- *   runs; left of it a T32LQ answers from its line buffer's 128 byte
- *   slots, see ldc_left_addr().
+ *   runs; left of it, and wherever a line is not the one asked for, a
+ *   T32LQ answers from its line buffer, see INGENIC_LDC_LINES below.
  *
  * - On the T32, a job that would take the input from above row 0 or from
  *   row h - 1 or below (either plane), or whose LEN_COEF read burst lengths
@@ -37,24 +37,15 @@
  *   part of one.
  *
  * - The row shift tables (0x1000 and 0x3000; 0x100 and 0x500 on the T30)
- *   and the write burst lengths only schedule which input lines the
- *   engine holds: tables that do not fit the job corrupt both parts'
- *   output in bursts of 8 pixels, and on the T30X stopped jobs that ran
- *   with zeroed tables. The model takes every table as fitting, but for
- *   the hang of ldc_t30_table_hangs().
+ *   move the line buffer's windows on the T32, which is modelled. On the
+ *   T30X tables that do not fit the job corrupt the output in bursts of 8
+ *   pixels, and zeroed ones stopped jobs that ran; the model takes them as
+ *   fitting, but for the hang of ldc_t30_table_hangs().
  *
- * - The line buffer keeps its contents from one job to the next, and the
- *   model has none. A T32LQ's k2-alone job (zoom 1900) shows it: its first
- *   and last rows, whose source lines (the first and last 8) the engine
- *   does not fetch, show lines an earlier job left, and so differ from run
- *   to run (they are not bytes the engine leaves unwritten, as on the
- *   T30: an output buffer of noise is overwritten there too, and neither
- *   the soft reset nor the clock gate clears them; the first lines of the
- *   chroma plane an earlier job ended on, and the job's own earlier lines,
- *   are what they show). That is not modelled; the test pins the rest.
- *   Across the middle the pixel 112 from the centre on each side wraps in
- *   its chunk's line window, see ldc_window(). The T30X's Y table
- *   entries can hang a job, see ldc_t30_table_hangs().
+ * - The T32's line buffer keeps its contents from one job to the next, as
+ *   does the model's. A T41's is not known to do any of this: its two
+ *   measured jobs ask nothing of it, and the model gives the T41 only
+ *   ldc_left_addr() and ldc_window(), taken from the T32.
  *
  * - Online (0x08 = 1 with WORK_EN set, as tx-isp leaves it for the SDK's
  *   online sample, the strides and buffers set from the lookup table's
@@ -105,6 +96,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
 #include "qemu/host-utils.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
@@ -119,6 +111,7 @@
 
 /* The largest picture the model corrects, past which a job is dropped */
 #define LDC_MAX_PIXELS      (16 * MiB)
+#define LDC_MAX_INPUT       (64 * MiB)
 #define LDC_TIMEOUT_HZ      400000000
 
 #define ST_DONE             BIT(0)
@@ -205,14 +198,15 @@ static uint8_t ldc_fill(const IngenicLdcState *s, unsigned bpp, unsigned b)
 }
 
 /*
- * Where the T32's line buffer answers for a pixel left of the picture
+ * T41, by the T32's rule (the T32 itself has the whole line buffer, below):
+ * where the line buffer answers for a pixel left of the picture
  * (ix < 0): the tap sits in a 128 byte slot of the line buffer, (ix * bpp)
  * & 127, of the row the tap is on, holding that row's byte of the same
  * number; the second tap of the pair (dx 1) follows on in the buffer, and
  * from the last slot it runs into the next line, the row after on the
  * picture's upper half and the row before on its lower half (the engine
  * works outwards from the centre). Measured to 8 columns left of the
- * picture; the rows where a line was loaded twice are not reproduced.
+ * picture on a T32LQ.
  */
 static int64_t ldc_left_addr(int32_t ix, int32_t row, int dx, unsigned bpp,
                              unsigned b, uint32_t st, bool lower)
@@ -223,18 +217,14 @@ static int64_t ldc_left_addr(int32_t ix, int32_t row, int dx, unsigned bpp,
 }
 
 /*
- * The T32's line buffer holds each chunk of a row (104 pixels from d = 8,
- * 112, 216 out from the centre, either side) as a 128 byte line starting at
- * X, which is fixed from the chunk's inner pixel in the half's outermost
- * row: its ix rounded down to 8 on the right, and floor8(ix - 119) on the
- * left (not below 0). A tap's position in the line is (ix - X) & 127 and the
- * pair's second tap is the next byte, which past the last one is byte 0 of
- * the next line: the next row on the upper half, the previous on the lower.
- * Only the pixels whose ix falls outside the line (the chunk's inner pixel
- * when the rows' ix differs from the outermost row's, at d = 112 for one)
- * see it. Of 3686 such pixels on a T32LQ's k2-alone sweep 3620 came out
- * exact; the rest read a line the buffer had not loaded yet, which is not
- * modelled.
+ * T41, by the T32's rule: the line buffer holds each chunk of a row (104
+ * pixels from d = 8, 112, 216 out from the centre, either side) as a 128 byte
+ * line starting at X, which is fixed from the chunk's inner pixel in the
+ * half's outermost row: its ix rounded down to 8 on the right, and
+ * floor8(ix - 119) on the left (not below 0). A tap's position in the line
+ * is (ix - X) & 127 and the pair's second tap is the next byte, which past
+ * the last one is byte 0 of the next line: the next row on the upper half,
+ * the previous on the lower.
  */
 static bool ldc_window(const LdcPlane *p, const int32_t *px, uint32_t x,
                        bool lower, int32_t *win)
@@ -423,7 +413,7 @@ static void ldc_remap(IngenicLdcState *s, const LdcPlane *p, int in, int out,
         }
     }
     len = hi - lo;
-    if (len > 64 * MiB) {
+    if (len > LDC_MAX_INPUT) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-ldc: %ux%u input too large\n",
                       w, h);
         return;
@@ -772,6 +762,445 @@ static bool ldc_t30_r_wraps(const LdcPlane *yp)
 }
 
 /*
+ * The T32's line buffer: 32 lines of 128 bytes that everything it reads
+ * passes through. A plane is worked in four sweeps, the upper half's left
+ * side, its right side, then the lower half's, and a sweep in chunks from
+ * the picture's edge in, each over the half's whole height from the
+ * outermost row to the middle. A chunk is LEN_COEF bits 20:16 + 1 beats of 8
+ * bytes, the one at the centre what is left of the half row, B bytes. It
+ * loads the source lines from the one its inner pixel takes in the first
+ * row, S, on to the last its rows ask for and one ahead (the upper half not
+ * past row h / 2, the lower not past its own), line u, counted from the
+ * half's outer edge, into slot (u - S) % 32: 128 bytes from the chunk's
+ * window, which starts at X, the inner pixel's column in the first row
+ * rounded down to 8 bytes on the right, that of the pair's second tap less
+ * 120 bytes on the left, not below 0. Then
+ *
+ * - a tap reads byte (ix - X) % 128 of its line's slot, whatever that slot
+ *   holds: lines before S, which a k2 or a zoom can ask for in the first
+ *   rows, are never loaded, and show what an earlier chunk, plane or job
+ *   left there. Neither the soft reset nor the clock gate clears it;
+ * - a pair's second tap past the line's last byte runs on into the next
+ *   line's first bytes, or, when that line was not in yet as its own line
+ *   was first read, reads its own line's last 8 bytes again. That is so for
+ *   the chunk's first two lines, the lower half's last, and on the right
+ *   of the centre in a chunk of 16 to 48 bytes (97 to 99 % of its lines; at 56
+ *   and 64 it was 40 to 60 %). Elsewhere it is a race the part loses for
+ *   0 to 5 % of the lines, others on each run; the model takes it as won;
+ * - the tables move the windows: ldc_ring_entry().
+ *
+ * Measured on a T32LQ against a simulator of these rules run beside it:
+ * of 310 random jobs (sizes, zooms, k1, k2 and tables, each after another
+ * one) 297 had every byte right but for the race. The other 13 had 1 to 32
+ * bytes wrong, 82 in all; the 54 looked at are pairs that run past the end
+ * of line S - 1, which the chunk did not load (slot 31 on into slot 0):
+ * what comes then is not known. The vendor's own tables for 1920 x 1080,
+ * 1280 x 720 and 640 x 480 came out byte for byte.
+ *
+ * LEN_COEF's byte 3 is the centre chunk's length, B / 8 - 1. With another
+ * value there the part spoils columns round the centre in a way not found;
+ * the model works as if it fitted.
+ */
+#define RING_OLD    INT32_MIN   /* and up: a byte in the buffer already */
+
+/* Where a pixel's first tap is, from the plane's address, and its fractions */
+typedef struct LdcPos {
+    int32_t at;
+    uint16_t fx, fy;
+} LdcPos;
+
+/* An output byte whose taps are not where the picture has them */
+typedef struct LdcPatch {
+    uint32_t at;
+    int32_t tap[4];
+} LdcPatch;
+
+/*
+ * What a plane's job reads for its settings: worked out once, as a stream
+ * repeats them for every frame
+ */
+struct LdcPlan {
+    /* the settings */
+    uint32_t w, h, coef, zoom, r2, len, stride, first;
+    uint32_t lut[INGENIC_LDC_LUT];
+
+    bool ends;
+    int64_t lo, hi;                     /* the input it reads */
+    LdcPos *pos;
+    GArray *patch;                      /* of LdcPatch, in output order */
+    int32_t line[INGENIC_LDC_LINES];    /* the buffer it leaves */
+    uint32_t last;
+};
+
+/*
+ * A table is a list of the source lines from which on a chunk's window moves
+ * 8 bytes away from the centre, one or more to a chunk, a 0 ending
+ * each chunk's; every sweep starts at the first. An entry is taken when the
+ * line loaded is the one it names; a chunk's end steps on from the entry it
+ * stands at, a 0 or one that never came. As a chunk starts the entry read
+ * lags: its line S is not compared, S + 1 is with the entry the chunk before
+ * ended at (@prev; for a plane's first chunk, that plane's last job's) and
+ * S + 2 with the one it starts at (@own).
+ */
+static bool ldc_ring_entry(const LdcPlan *pl, unsigned i, uint32_t line,
+                           uint32_t start, uint32_t prev, uint32_t own)
+{
+    uint32_t v;
+
+    if (line == start) {
+        return false;
+    }
+    if (line == start + 1) {
+        v = prev;
+    } else if (line == start + 2) {
+        v = own;
+    } else {
+        v = i < INGENIC_LDC_LUT ? pl->lut[i] : 0;
+    }
+    return v && v == line;
+}
+
+static gint ldc_patch_cmp(gconstpointer a, gconstpointer b)
+{
+    const LdcPatch *p = a, *q = b;
+
+    return p->at < q->at ? -1 : p->at > q->at;
+}
+
+/* The positions; false if the job reads a line that hangs it */
+static bool ldc_plan_pos(LdcPlan *pl, const LdcPlane *p, unsigned bpp)
+{
+    uint32_t cx = p->w / 2, cy = p->h / 2;
+    int32_t top = INT32_MAX, bottom = INT32_MIN;
+
+    for (uint32_t y = 0; y < p->h; y++) {
+        int64_t e = y >= cy ? y - cy : cy - 1 - y;
+
+        for (uint32_t x = 0; x < p->w; x++) {
+            int64_t d = x >= cx ? x - cx : cx - 1 - x;
+            int32_t px = ldc_pos(p, 0, d, e, x >= cx, cx);
+            int32_t py = ldc_pos(p, 1, e, d, y >= cy, cy);
+            int32_t at = (py >> 10) * (int32_t)pl->stride +
+                         (px >> 10) * (int32_t)bpp;
+
+            top = MIN(top, py);
+            bottom = MAX(bottom, py);
+            pl->lo = MIN(pl->lo, at);
+            pl->hi = MAX(pl->hi, (int64_t)at + pl->stride + 2 * bpp);
+            pl->pos[(size_t)y * p->w + x] = (LdcPos) {
+                at, px & 1023, py & 1023
+            };
+        }
+    }
+    return top >= 0 && bottom < (int32_t)((p->h - 1) << 10);
+}
+
+/* One chunk, output columns d0 to d1 - 1 out from the centre */
+typedef struct LdcChunk {
+    uint32_t d0, d1;
+    bool left, lower, centre;
+} LdcChunk;
+
+static unsigned ldc_plan_chunk(LdcPlan *pl, const LdcPlane *p, unsigned bpp,
+                               const LdcChunk *c, unsigned entry)
+{
+    uint32_t cx = p->w / 2, cy = p->h / 2, h = p->h;
+    uint32_t bytes = (c->d1 - c->d0) * bpp, start = 0, line = 0;
+    uint32_t prev = pl->last;
+    uint32_t own = entry < INGENIC_LDC_LUT ? pl->lut[entry] : 0;
+    bool narrow = c->centre && !c->left && bytes >= 16 && bytes <= 48;
+    int32_t win[INGENIC_LDC_LINES], x0 = 0;
+    g_autofree int32_t *ixs = g_new(int32_t, c->d1 - c->d0);
+    g_autofree int32_t *iys = g_new(int32_t, c->d1 - c->d0);
+
+    for (uint32_t r = 0; r < cy; r++) {
+        uint32_t y = c->lower ? h - 1 - r : r;
+        int64_t e = cy - 1 - r + (c->lower ? h - 2 * cy : 0);
+        uint32_t need = 0;
+
+        for (uint32_t d = c->d0; d < c->d1; d++) {
+            int32_t ix = ldc_pos(p, 0, d, e, !c->left, cx) >> 10;
+            int32_t iy = ldc_pos(p, 1, e, d, c->lower, cy) >> 10;
+
+            ixs[d - c->d0] = ix * (int32_t)bpp;
+            iys[d - c->d0] = iy;
+            need = MAX(need, c->lower ? h - 2 - iy : iy);
+        }
+        need = MIN(need + 2, c->lower ? h - 1 - cy : cy);
+        if (!r) {
+            start = c->lower ? h - 2 - iys[0] : iys[0];
+            line = start - 1;
+            x0 = ixs[0];
+            x0 = c->left ? MAX(0, ROUND_DOWN(x0 + (int)bpp - 120, 8))
+                         : ROUND_DOWN(x0, 8);
+            for (int i = 0; i < INGENIC_LDC_LINES; i++) {
+                win[i] = x0;
+            }
+        }
+        while ((int32_t)line < (int32_t)need) {
+            unsigned slot = (++line - start) % INGENIC_LDC_LINES;
+
+            if (ldc_ring_entry(pl, entry, line, start, prev, own)) {
+                entry++;
+                x0 = (x0 + (c->left ? -8 : 8)) & 0xfff;
+            }
+            win[slot] = x0;
+            pl->line[slot] = (int32_t)((c->lower ? h - 1 - line : line) *
+                                       pl->stride) + x0;
+            pl->lo = MIN(pl->lo, pl->line[slot]);
+            pl->hi = MAX(pl->hi, pl->line[slot] + INGENIC_LDC_LINE);
+        }
+        for (uint32_t d = c->d0; d < c->d1; d++) {
+            uint32_t x = c->left ? cx - 1 - d : cx + d;
+            int32_t ix = ixs[d - c->d0], iy = iys[d - c->d0];
+            int32_t tap[4];
+            bool same = true;
+
+            for (int t = 0; t < 4; t++) {
+                int32_t row = iy + (t >> 1);
+                int32_t u = c->lower ? (int32_t)h - 1 - row : row;
+                unsigned slot = (u - start) % INGENIC_LDC_LINES;
+                uint32_t q = ((ix - win[slot]) & (INGENIC_LDC_LINE - 1)) +
+                             (t & 1) * bpp;
+
+                if (q >= INGENIC_LDC_LINE) {
+                    if (u < (int32_t)start + 2 || narrow ||
+                        (c->lower && u >= (int32_t)(h - 1 - cy))) {
+                        q -= 8;
+                    } else {
+                        q -= INGENIC_LDC_LINE;
+                        slot = (slot + 1) % INGENIC_LDC_LINES;
+                    }
+                }
+                tap[t] = pl->line[slot] + q;
+                same &= tap[t] == row * (int32_t)pl->stride + ix +
+                                  (t & 1) * (int32_t)bpp;
+            }
+            for (unsigned b = 0; b < bpp && !same; b++) {
+                LdcPatch patch = { (y * p->w + x) * bpp + b };
+
+                for (int t = 0; t < 4; t++) {
+                    patch.tap[t] = tap[t] + b;
+                }
+                g_array_append_val(pl->patch, patch);
+            }
+        }
+    }
+    pl->last = entry < INGENIC_LDC_LUT ? pl->lut[entry] : 0;
+    return entry;
+}
+
+static void ldc_plan_chunks(LdcPlan *pl, const LdcPlane *p, unsigned bpp)
+{
+    uint32_t len = (extract32(pl->len, 16, 5) + 1) * 8;
+    uint32_t side = (extract32(pl->len, 24, 5) + 1) * 8;
+    uint32_t half = p->w / 2 * bpp;
+    uint32_t centre, n;
+
+    if (!half || p->h < 2) {
+        return;
+    }
+    if (side > half || (half - side) % len || (side == half && side != len) ||
+        len > INGENIC_LDC_LINE) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-ldc: LEN_COEF 0x%08x does not fit "
+                      "%u bytes a row, the part would spoil the centre\n",
+                      pl->len, half * 2);
+        len = 104;
+    }
+    centre = (half - 1) % len + 1;
+    n = (half - centre) / len + 1;
+    for (int sweep = 0; sweep < 4; sweep++) {
+        unsigned entry = 0;
+
+        for (int i = n - 1; i >= 0; i--) {
+            LdcChunk c = {
+                .d0 = i ? (centre + len * (i - 1)) / bpp : 0,
+                .d1 = (centre + len * i) / bpp,
+                .left = !(sweep & 1),
+                .lower = sweep >= 2,
+                .centre = !i,
+            };
+
+            entry = ldc_plan_chunk(pl, p, bpp, &c, entry) + 1;
+        }
+    }
+    g_array_sort(pl->patch, ldc_patch_cmp);
+}
+
+static void ldc_plan_free(LdcPlan *pl)
+{
+    if (pl) {
+        g_free(pl->pos);
+        g_array_free(pl->patch, true);
+        g_free(pl);
+    }
+}
+
+/* The plan of plane @c for the registers as they stand */
+static LdcPlan *ldc_plan_get(IngenicLdcState *s, int c, uint32_t w,
+                             uint32_t h, uint32_t stride)
+{
+    LdcPlan *pl = s->plan[c];
+    LdcPlane p;
+
+    if (pl && pl->w == w && pl->h == h &&
+        pl->coef == s->coef[0] && pl->zoom == s->zoom && pl->r2 == s->r2 &&
+        pl->len == s->len && pl->stride == stride &&
+        pl->first == s->entry[c] &&
+        !memcmp(pl->lut, s->lut[c], sizeof(pl->lut))) {
+        return pl;
+    }
+    ldc_plan_free(pl);
+    pl = s->plan[c] = g_new0(LdcPlan, 1);
+    pl->w = w;
+    pl->h = h;
+    pl->coef = s->coef[0];
+    pl->zoom = s->zoom;
+    pl->r2 = s->r2;
+    pl->len = s->len;
+    pl->stride = stride;
+    pl->first = pl->last = s->entry[c];
+    memcpy(pl->lut, s->lut[c], sizeof(pl->lut));
+    pl->lo = INT64_MAX;
+    pl->hi = INT64_MIN;
+    pl->pos = g_new(LdcPos, (size_t)w * h);
+    pl->patch = g_array_new(false, false, sizeof(LdcPatch));
+    for (int i = 0; i < INGENIC_LDC_LINES; i++) {
+        pl->line[i] = RING_OLD + i * INGENIC_LDC_LINE;
+    }
+    ldc_plane_setup(s, &p, w, h, c);
+    pl->ends = ldc_plan_pos(pl, &p, c + 1);
+    if (pl->ends) {
+        ldc_plan_chunks(pl, &p, c + 1);
+    }
+    return pl;
+}
+
+static inline uint8_t ldc_mix(const uint8_t v[4], uint32_t fx, uint32_t fy)
+{
+    uint32_t w11 = fx * fy >> 10;
+
+    return (v[0] * (1024 - fx - fy + w11) + v[1] * (fx - w11) +
+            v[2] * (fy - w11) + v[3] * w11) >> 10;
+}
+
+/* One output row, as the picture has it; @src is the plane's address */
+static inline void ldc_plan_row(const LdcPlan *pl, const LdcPos *pos,
+                                const uint8_t *src, unsigned bpp,
+                                uint8_t *row)
+{
+    for (uint32_t x = 0; x < pl->w; x++) {
+        const uint8_t *a = src + pos[x].at, *b = a + pl->stride;
+
+        for (unsigned i = 0; i < bpp; i++) {
+            const uint8_t v[4] = { a[i], a[bpp + i], b[i], b[bpp + i] };
+
+            row[x * bpp + i] = ldc_mix(v, pos[x].fx, pos[x].fy);
+        }
+    }
+}
+
+static uint8_t ldc_plan_tap(const IngenicLdcState *s, const uint8_t *src,
+                            int32_t tap)
+{
+    return tap < RING_OLD + (int)sizeof(s->ring) ?
+           s->ring[0][tap - RING_OLD] : src[tap];
+}
+
+/* Correct plane @c as its plan has it, and leave the line buffer so */
+static void ldc_plan_run(IngenicLdcState *s, int c, const LdcMem *mem)
+{
+    const LdcPlan *pl = s->plan[c];
+    unsigned bpp = c + 1;
+    int in = c ? UV_IN : Y_IN, out = c ? UV_OUT : Y_OUT;
+    size_t len = pl->hi - pl->lo, n = (size_t)pl->w * bpp;
+    int64_t size = (int64_t)(pl->h - 1) * pl->stride + n;
+    uint8_t ring[INGENIC_LDC_LINES][INGENIC_LDC_LINE];
+    g_autofree uint8_t *buf = NULL;
+    g_autofree uint8_t *row = g_malloc(n);
+    const uint8_t *src;
+    guint k = 0;
+
+    if (mem && pl->lo >= 0 && pl->hi <= size) {
+        src = mem->in;
+    } else {
+        buf = g_malloc0(len);
+        src = buf - pl->lo;
+        if (mem) {
+            int64_t a = MAX(pl->lo, 0), b = MIN(pl->hi, size);
+
+            if (b > a) {
+                memcpy(buf + (a - pl->lo), mem->in + a, b - a);
+            }
+        } else {
+            address_space_read(&address_space_memory, s->addr[in] + pl->lo,
+                               MEMTXATTRS_UNSPECIFIED, buf, len);
+        }
+    }
+    for (uint32_t y = 0; y < pl->h; y++) {
+        const LdcPos *pos = pl->pos + (size_t)y * pl->w;
+        size_t first = y * n;
+
+        if (c) {
+            ldc_plan_row(pl, pos, src, 2, row);
+        } else {
+            ldc_plan_row(pl, pos, src, 1, row);
+        }
+        for (; k < pl->patch->len; k++) {
+            const LdcPatch *p = &g_array_index(pl->patch, LdcPatch, k);
+            uint8_t v[4];
+
+            if (p->at >= first + n) {
+                break;
+            }
+            for (int t = 0; t < 4; t++) {
+                v[t] = ldc_plan_tap(s, src, p->tap[t]);
+            }
+            pos = pl->pos + p->at / bpp;
+            row[p->at - first] = ldc_mix(v, pos->fx, pos->fy);
+        }
+        if (mem) {
+            memcpy(mem->out + (size_t)y * pl->stride, row, n);
+        } else {
+            address_space_write(&address_space_memory,
+                                s->addr[out] + (uint64_t)y * s->stride[out],
+                                MEMTXATTRS_UNSPECIFIED, row, n);
+        }
+    }
+    for (int i = 0; i < INGENIC_LDC_LINES; i++) {
+        for (int b = 0; b < INGENIC_LDC_LINE; b++) {
+            ring[i][b] = ldc_plan_tap(s, src, pl->line[i] + b);
+        }
+    }
+    memcpy(s->ring, ring, sizeof(s->ring));
+    s->entry[c] = pl->last;
+}
+
+/* A T32's picture, both planes; false if the job never ends */
+static bool ldc_correct_t32(IngenicLdcState *s, uint32_t w, uint32_t h,
+                            const LdcMem *my, const LdcMem *muv)
+{
+    for (int c = 0; c < 2; c++) {
+        const LdcMem *mem = c ? muv : my;
+        uint32_t stride = mem ? mem->stride : s->stride[c ? UV_IN : Y_IN];
+        const LdcPlan *pl;
+
+        if ((uint64_t)stride * h > LDC_MAX_INPUT) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "ingenic-ldc: %ux%u input too large\n", w, h);
+            return true;
+        }
+        pl = ldc_plan_get(s, c, w >> c, h >> c, stride);
+        if (!pl->ends) {
+            return false;
+        }
+    }
+    ldc_plan_run(s, 0, my);
+    ldc_plan_run(s, 1, muv);
+    return true;
+}
+
+/*
  * Correct a w x h picture: from the job's memory, or from and to the planes
  * of the ISP's own picture. False if the job never ends.
  */
@@ -807,6 +1236,13 @@ static bool ldc_correct(IngenicLdcState *s, uint32_t w, uint32_t h,
             ldc_hang(s);
             return false;
         }
+    }
+    if (!s->t30 && !s->t41) {
+        if (!ldc_correct_t32(s, w, h, my, muv)) {
+            ldc_hang(s);
+            return false;
+        }
+        return true;
     }
     ldc_plane_setup(s, &yp, w, h, false);
     ldc_plane_setup(s, &cp, w / 2, h / 2, true);
@@ -875,12 +1311,15 @@ bool ingenic_ldc_online(IngenicLdcState *s, uint32_t *w, uint32_t *h)
 bool ingenic_ldc_online_frame(IngenicLdcState *s, uint8_t *luma, uint8_t *uv,
                               uint32_t w, uint32_t h)
 {
-    g_autofree uint8_t *in = g_malloc((size_t)w * h * 3 / 2);
-    LdcMem my = { in, luma, w };
-    LdcMem muv = { in + (size_t)w * h, uv, w };
+    size_t n = (size_t)w * h;
+    g_autofree uint8_t *in = NULL;
+    LdcMem my, muv;
 
-    memcpy(in, luma, (size_t)w * h);
-    memcpy(in + (size_t)w * h, uv, (size_t)w * h / 2);
+    in = g_malloc(n * 3 / 2);
+    memcpy(in, luma, n);
+    memcpy(in + n, uv, n / 2);
+    my = (LdcMem) { in, luma, w };
+    muv = (LdcMem) { in + n, uv, w };
     return ldc_correct(s, w, h, &my, &muv);
 }
 
@@ -1185,6 +1624,8 @@ static void ldc_reset_hold(Object *obj, ResetType type)
 
     ldc_reset_regs(s);
     memset(s->lut, 0, sizeof(s->lut));
+    memset(s->ring, 0, sizeof(s->ring));
+    memset(s->entry, 0, sizeof(s->entry));
     qemu_set_irq(s->irq, 0);
 }
 
@@ -1197,6 +1638,28 @@ static int ldc_post_load(void *opaque, int version_id)
     }
     return 0;
 }
+
+/* What the jobs before left in the T32's line buffer */
+static bool ldc_ring_needed(void *opaque)
+{
+    IngenicLdcState *s = opaque;
+
+    return s->entry[0] || s->entry[1] ||
+           !buffer_is_zero(s->ring, sizeof(s->ring));
+}
+
+static const VMStateDescription vmstate_ldc_ring = {
+    .name = TYPE_INGENIC_LDC "/ring",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ldc_ring_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_2DARRAY(ring, IngenicLdcState, INGENIC_LDC_LINES,
+                              INGENIC_LDC_LINE),
+        VMSTATE_UINT32_ARRAY(entry, IngenicLdcState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ldc = {
     .name = TYPE_INGENIC_LDC,
@@ -1225,6 +1688,10 @@ static const VMStateDescription vmstate_ldc = {
         VMSTATE_UINT32_2DARRAY(lut, IngenicLdcState, 2, INGENIC_LDC_LUT),
         VMSTATE_TIMER_PTR(timeout, IngenicLdcState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ldc_ring,
+        NULL
     }
 };
 
@@ -1267,6 +1734,15 @@ static void ldc_init(Object *obj)
     s->timeout = timer_new_ns(QEMU_CLOCK_VIRTUAL, ldc_timeout, s);
 }
 
+static void ldc_finalize(Object *obj)
+{
+    IngenicLdcState *s = INGENIC_LDC(obj);
+
+    for (int i = 0; i < 2; i++) {
+        ldc_plan_free(s->plan[i]);
+    }
+}
+
 static const Property ldc_properties[] = {
     DEFINE_PROP_STRING("model", IngenicLdcState, model),
 };
@@ -1288,6 +1764,7 @@ static const TypeInfo ldc_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(IngenicLdcState),
     .instance_init = ldc_init,
+    .instance_finalize = ldc_finalize,
     .class_init = ldc_class_init,
 };
 

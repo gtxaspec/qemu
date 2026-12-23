@@ -22,6 +22,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define T32_LDC         0x13040000
 #define T32_LDC_IRQ     38
@@ -336,6 +337,202 @@ static void test_t32_two_jobs(void)
         g_assert_cmpuint(same, <, LEN / 128);
         qtest_quit(qts);
     }
+}
+
+/*
+ * What the T32's line buffer does to a picture, by CRC32 of a T32LQ's
+ * output: k2 jobs that show the lines of the one before (with zoom alone, of
+ * another size, with the same settings), the column left of the picture,
+ * centre chunks of other lengths, a picture of one chunk, the row tables
+ * (windows that move, one past the left edge, an entry that a chunk leaves
+ * to the next one or a job to the next) and the vendor's own tables.
+ * "tables" and "stale-entry" are the model's: the part gave the same but for
+ * 9 to 23 bytes that a race decides, others on each run.
+ */
+typedef struct {
+    uint32_t seed, w, h, k1, k2, bx, by, r2, len;
+    uint16_t ylut[20], uvlut[20];
+} RingPic;
+
+typedef struct {
+    const char *name;
+    uint32_t crc;
+    RingPic job, before;
+    uint32_t under;             /* noise in memory under the pictures, LEN */
+} RingJob;
+
+#define RING_SRC        0x00800000
+#define RING_DST        0x00c00000
+
+static const RingJob ring_jobs[] = {
+    { "kept", 0xd80837dc,
+        { 0x1234, 640, 360, 0, 71, 1902, 1900, 8024, 0x000c0f0f,
+          { 1023, 1023, 1023, 1023 },
+          { 1023, 1023, 1023, 1023 } },
+        { 0x5a5a, 640, 360, 0, 0, 2000, 2000, 4000, 0x000c0f0f,
+          { 1023, 1023, 1023, 1023 },
+          { 1023, 1023, 1023, 1023 } } },
+    { "kept-other-size", 0x28136943,
+        { 0x1234, 640, 360, 0, 71, 1902, 1900, 8024, 0x000c0f0f,
+          { 0 },
+          { 0 } },
+        { 0x777, 464, 128, 0, 0, 1700, 1960, 4000, 0x020c0f0f,
+          { 0 },
+          { 0 } } },
+    { "k2-k2", 0x870a1bee,
+        { 0x1234, 640, 360, 0, 71, 1902, 1900, 8024, 0x000c0f0f,
+          { 0 },
+          { 0 } },
+        { 0x99, 640, 360, 0, 71, 1902, 1900, 8024, 0x000c0f0f,
+          { 0 },
+          { 0 } } },
+    { "left", 0xf4e5d1fb,
+        { 0x1235, 640, 64, 0, 0, 2100, 2000, 4000, 0x000c0f0f,
+          { 0 },
+          { 0 } },
+        { 0x31, 640, 64, 0, 0, 2100, 2000, 4000, 0x000c0f0f,
+          { 0 },
+          { 0 } }, 0x1234 },
+    { "b-chunk", 0xe67d3395,
+        { 0x33, 800, 120, 60, 30, 1800, 1850, 5000, 0x0a0c0f0f,
+          { 0 },
+          { 0 } } },
+    { "narrow", 0x365a1273,
+        { 0x35, 176, 120, 0, 60, 1900, 1900, 8191, 0x0a0a0f0f,
+          { 0 },
+          { 0 } } },
+    { "tables", 0x1f0e1d1a,
+        { 0x37, 800, 256, 0, 0, 1700, 1960, 4000, 0x0a0c0f0f,
+          { 0, 60, 100, 0, 25, 58 },
+          { 0, 0, 30, 0, 20, 44 } } },
+    { "stale-entry", 0xa91363ec,
+        { 0x39, 800, 256, 0, 0, 1700, 1960, 4000, 0x0a0c0f0f,
+          { 6, 60, 70, 80, 90 },
+          { 0, 3, 30, 40, 50 } } },
+    { "table-carry", 0x8bbb26f4,
+        { 0x3d, 912, 120, 0, 0, 1900, 1965, 2995, 0x040c0f0f,
+          { 0 },
+          { 0 } },
+        { 0x3b, 912, 120, 0, 0, 1900, 1965, 2995, 0x040c0f0f,
+          { 0, 0, 0, 0, 4 },
+          { 0, 0, 0, 0, 3 } } },
+    { "left-4096", 0x7a51d5d5,
+        { 0x3f, 640, 120, 0, 0, 2000, 2000, 4000, 0x000c0f0f,
+          { 30 },
+          { 20 } }, { 0 }, 0x3d },
+    { "vendor-1080p", 0x2ed2e7c1,
+        { 0x1234, 1920, 1080, 307, 102, 2192, 2192, 887, 0x020c0f0f,
+          { 0, 0, 0, 333, 0, 296, 0, 230, 411, 0, 264, 0, 61, 0, 424 },
+          { 0, 0, 0, 164, 0, 146, 0, 113, 203, 0, 131, 0, 116, 0, 215 } } },
+    { "vendor-1080p-2", 0x1af451a1,
+        { 0x1234, 1920, 1080, 430, 163, 2253, 2253, 887, 0x020c0f0f,
+          { 0, 0, 0, 351, 0, 245, 338, 0, 229, 339, 0, 212, 353, 0, 168,
+            355, 0, 230 },
+          { 0, 0, 0, 173, 0, 121, 167, 0, 113, 168, 0, 106, 176, 0, 83, 178,
+            0, 115 } } },
+    { "vendor-720p", 0x024532b0,
+        { 0x1234, 1280, 720, 215, 92, 2144, 2144, 1998, 0x090d0f0f,
+          { 0, 0, 226, 0, 169, 0, 57 },
+          { 0, 0, 111, 0, 83, 0, 27 } } },
+    { "vendor-480p", 0x70ec5121,
+        { 0x1234, 640, 480, 143, 71, 2135, 2135, 6758, 0x000c0f0f,
+          { 0 },
+          { 0 } } },
+};
+
+static uint32_t ring_run(QTestState *qts, const RingPic *j)
+{
+    size_t n = j->w * j->h * 3 / 2;
+    g_autofree uint8_t *buf = g_malloc(n);
+    const uint32_t regs[][2] = {
+        { 0x04, 0 }, { 0x6c, 3 }, { 0x64, 1 }, { 0x08, 0 },
+        { 0x10, j->h << 16 | j->w }, { 0x14, j->k2 << 16 | j->k1 },
+        { 0x1c, j->by << 16 | j->bx }, { 0x20, j->r2 }, { 0x50, j->len },
+        { 0x30, RING_SRC }, { 0x34, j->w }, { 0x38, RING_DST },
+        { 0x3c, j->w }, { 0x40, RING_SRC + j->w * j->h }, { 0x44, j->w },
+        { 0x48, RING_DST + j->w * j->h }, { 0x4c, j->w }, { 0x04, 1 },
+    };
+
+    noise(buf, n, j->seed);
+    qtest_memwrite(qts, RING_SRC, buf, n);
+    for (int i = 0; i < 256; i++) {
+        bool in = i < ARRAY_SIZE(j->ylut);
+
+        qtest_writel(qts, T32_LDC + 0x1000 + 4 * i, in ? j->ylut[i] : 0);
+        qtest_writel(qts, T32_LDC + 0x3000 + 4 * i, in ? j->uvlut[i] : 0);
+    }
+    for (int i = 0; i < ARRAY_SIZE(regs); i++) {
+        qtest_writel(qts, T32_LDC + regs[i][0], regs[i][1]);
+    }
+    qtest_clock_step(qts, 1000);
+    g_assert_cmphex(qtest_readl(qts, T32_LDC + 0x68), ==, 1);
+    qtest_memread(qts, RING_DST, buf, n);
+    return crc32_le(buf, n);
+}
+
+static void test_t32_ring(const void *data)
+{
+    const RingJob *j = data;
+    QTestState *qts = qtest_init("-machine ingenic-t32");
+
+    if (j->under) {
+        g_autofree uint8_t *buf = g_malloc(LEN);
+
+        /* the last rows' ends read past the picture */
+        noise(buf, LEN, j->under);
+        qtest_memwrite(qts, RING_SRC, buf, LEN);
+    }
+    if (j->before.w) {
+        ring_run(qts, &j->before);
+    }
+    g_assert_cmphex(ring_run(qts, &j->job), ==, j->crc);
+    qtest_quit(qts);
+}
+
+/*
+ * The buffer goes with a snapshot: the second QEMU's job shows the lines the
+ * first one's left. A reset of the machine empties it in the model.
+ */
+static void test_t32_ring_migrate(void)
+{
+    g_autofree char *path = g_strdup_printf("%s/ldc-migrate-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    g_autofree char *args = g_strdup_printf("-machine ingenic-t32 "
+                                            "-incoming %s", uri);
+    const RingJob *j = &ring_jobs[0];
+    QTestState *src = qtest_init("-machine ingenic-t32"), *dst;
+    uint32_t fresh;
+
+    fresh = ring_run(src, &j->job);
+    g_assert_cmphex(fresh, !=, j->crc);
+    ring_run(src, &j->before);
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    for (bool done = false; !done; g_usleep(10000)) {
+        QDict *rsp = qtest_qmp(src, "{ 'execute': 'query-migrate' }");
+        const char *st = qdict_get_str(qdict_get_qdict(rsp, "return"),
+                                       "status");
+
+        g_assert_cmpstr(st, !=, "failed");
+        done = !strcmp(st, "completed");
+        qobject_unref(rsp);
+    }
+    dst = qtest_init(args);
+    for (bool done = false; !done; g_usleep(10000)) {
+        QDict *rsp = qtest_qmp(dst, "{ 'execute': 'query-status' }");
+
+        done = strcmp(qdict_get_str(qdict_get_qdict(rsp, "return"), "status"),
+                      "inmigrate");
+        qobject_unref(rsp);
+    }
+    g_assert_cmphex(ring_run(dst, &j->job), ==, j->crc);
+    qtest_system_reset(dst);
+    g_assert_cmphex(ring_run(dst, &j->job), ==, fresh);
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
 }
 
 /* A T41LQ's: the T32's jobs to the byte, its own VERSION, no online bit */
@@ -1194,6 +1391,13 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-ldc/t32/k2", test_t32_k2);
     qtest_add_func("ingenic-ldc/t32/two-jobs", test_t32_two_jobs);
     qtest_add_func("ingenic-ldc/t32/window", test_t32_window);
+    for (int i = 0; i < ARRAY_SIZE(ring_jobs); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic-ldc/t32/ring/%s",
+                                                ring_jobs[i].name);
+
+        qtest_add_data_func(path, &ring_jobs[i], test_t32_ring);
+    }
+    qtest_add_func("ingenic-ldc/t32/ring/migrate", test_t32_ring_migrate);
     qtest_add_func("ingenic-ldc/t32/hang", test_t32_hang);
     qtest_add_func("ingenic-ldc/t41/job", test_t41_job);
     qtest_add_func("ingenic-ldc/t30/resets", test_t30_resets);
