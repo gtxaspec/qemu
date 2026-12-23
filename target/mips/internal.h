@@ -477,6 +477,21 @@ static inline void mips_pmu_update_counting(CPUMIPSState *env)
 #endif
 }
 
+/*
+ * Whether TBs check for Status.CU1 as they run instead of having it in their
+ * flags. Linux turns it off and on as a process loses and regains the FPU,
+ * and its own code would be translated for both. What MSA instructions check
+ * depends on CU1, too.
+ */
+static inline bool mips_cu1_dynamic(const CPUMIPSState *env)
+{
+#ifdef CONFIG_USER_ONLY
+    return false;
+#else
+    return !ase_msa_available(env);
+#endif
+}
+
 static inline void compute_hflags(CPUMIPSState *env)
 {
     env->hflags &= ~(MIPS_HFLAG_COP1X | MIPS_HFLAG_64 | MIPS_HFLAG_CP0 |

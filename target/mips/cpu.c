@@ -858,6 +858,9 @@ static TCGTBCPUState mips_get_tb_cpu_state(CPUState *cs)
     CPUMIPSState *env = cpu_env(cs);
     uint32_t flags = env->hflags & MIPS_HFLAG_TB_MASK;
 
+    if (mips_cu1_dynamic(env)) {
+        flags &= ~MIPS_HFLAG_FPU;
+    }
     return (TCGTBCPUState){
         .pc = env->active_tc.PC,
         .flags = flags,

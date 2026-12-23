@@ -46,6 +46,9 @@ typedef struct DisasContext {
     enum { MIPS_BT_REL, MIPS_BT_REGION, MIPS_BT_ENV } bt_kind;
     target_ulong bt_mask;
     target_ulong bt_slot;
+    /* CU1 is not in the TB flags; this TB has already checked it */
+    bool cu1_dynamic;
+    bool cu1_checked;
     bool ulri;
     int kscrexist;
     int kscrdata;           /* the KScratch selects that hold data */

@@ -116,6 +116,11 @@ static inline void exception_return(CPUMIPSState *env)
     debug_post_eret(env);
 }
 
+void HELPER(raise_cp1_unusable)(CPUMIPSState *env)
+{
+    do_raise_exception_err(env, EXCP_CpU, 1, GETPC());
+}
+
 /* Whether mips_cpu_exec_interrupt() or the main loop has something to do */
 uint32_t HELPER(interrupt_due)(CPUMIPSState *env)
 {

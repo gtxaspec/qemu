@@ -176,6 +176,7 @@ DEF_HELPER_1(tlbinvf, void, env)
 DEF_HELPER_3(ginvt, void, env, tl, i32)
 
 /* Special */
+DEF_HELPER_1(raise_cp1_unusable, void, env)
 DEF_HELPER_FLAGS_1(interrupt_due, TCG_CALL_NO_WG, i32, env)
 DEF_HELPER_1(di, tl, env)
 DEF_HELPER_1(ei, tl, env)

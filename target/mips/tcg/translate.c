@@ -1315,6 +1315,16 @@ static void gen_btarget(DisasContext *ctx, TCGv dest)
     }
 }
 
+static void gen_set_hflags(DisasContext *ctx, uint32_t val)
+{
+    if (ctx->cu1_dynamic) {
+        tcg_gen_andi_i32(hflags, hflags, MIPS_HFLAG_FPU);
+        tcg_gen_ori_i32(hflags, hflags, val);
+    } else {
+        tcg_gen_movi_i32(hflags, val);
+    }
+}
+
 static inline void save_cpu_state(DisasContext *ctx, int do_save_pc)
 {
     LOG_DISAS("hflags %08x saved %08x\n", ctx->hflags, ctx->saved_hflags);
@@ -1323,7 +1333,7 @@ static inline void save_cpu_state(DisasContext *ctx, int do_save_pc)
         ctx->saved_pc = ctx->base.pc_next;
     }
     if (ctx->hflags != ctx->saved_hflags) {
-        tcg_gen_movi_i32(hflags, ctx->hflags);
+        gen_set_hflags(ctx, ctx->hflags);
         ctx->saved_hflags = ctx->hflags;
         switch (ctx->hflags & MIPS_HFLAG_BMASK_BASE) {
         case MIPS_HFLAG_BR:
@@ -1526,6 +1536,22 @@ bool check_cp0_enabled(DisasContext *ctx)
 
 void check_cp1_enabled(DisasContext *ctx)
 {
+#ifndef CONFIG_USER_ONLY
+    if (ctx->cu1_dynamic) {
+        /* CU1 can only change at the end of a TB: one check covers it */
+        if (!ctx->cu1_checked) {
+            TCGLabel *on = gen_new_label();
+            TCGv_i32 t = tcg_temp_new_i32();
+
+            tcg_gen_andi_i32(t, hflags, MIPS_HFLAG_FPU);
+            tcg_gen_brcondi_i32(TCG_COND_NE, t, 0, on);
+            gen_helper_raise_cp1_unusable(tcg_env);
+            gen_set_label(on);
+            ctx->cu1_checked = true;
+        }
+        return;
+    }
+#endif
     if (unlikely(!(ctx->hflags & MIPS_HFLAG_FPU))) {
         generate_exception_err(ctx, EXCP_CpU, 1);
     }
@@ -4478,7 +4504,7 @@ static void gen_trap(DisasContext *ctx, uint32_t opc,
             gen_save_pc(ctx, ctx->base.pc_next);
         }
         if (ctx->hflags != ctx->saved_hflags) {
-            tcg_gen_movi_i32(hflags, ctx->hflags);
+            gen_set_hflags(ctx, ctx->hflags);
         }
         generate_exception(ctx, EXCP_TRAP);
         gen_set_label(l1);
@@ -15446,7 +15472,7 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
         TCGLabel *l1 = gen_new_label();
 
         tcg_gen_brcondi_tl(TCG_COND_NE, bcond, 0, l1);
-        tcg_gen_movi_i32(hflags, ctx->hflags & ~MIPS_HFLAG_BMASK);
+        gen_set_hflags(ctx, ctx->hflags & ~MIPS_HFLAG_BMASK);
         /* The annulled delay slot does not count as run */
         ctx->pmu_counted++;
         gen_goto_tb(ctx, 1, ctx->base.pc_next + 4);
@@ -15528,6 +15554,8 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->cmgcr = (env->CP0_Config3 >> CP0C3_CMGCR) & 1;
     /* Restore delay slot state from the tb context.  */
     ctx->hflags = tb_flags & MIPS_HFLAG_TB_MASK;
+    ctx->cu1_dynamic = mips_cu1_dynamic(env);
+    ctx->cu1_checked = false;
     ctx->ulri = (env->CP0_Config3 >> CP0C3_ULRI) & 1;
     ctx->ps = ((env->active_fpu.fcr0 >> FCR0_PS) & 1) ||
              (env->insn_flags & (INSN_LOONGSON2E | INSN_LOONGSON2F));
