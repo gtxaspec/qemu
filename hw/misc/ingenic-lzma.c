@@ -21,7 +21,14 @@
  *        resets the engine: CTRL to 0xc000 but bits 31 and 7, the
  *        timeout (0x10) to all ones and the out length (0x14, read-only)
  *        to 0. SRC 0x04, LEN 0x08, DST 0x0c, version 0x58. As both of a
- *        T32LQ's engines do, the second at 0x131f8000.
+ *        T32LQ's engines do, the second at 0x131f8000. Their window is
+ *        32 KiB, whatever the header's dict size: a match from further
+ *        back, as the T41's packer makes them (its dict is 128 KiB),
+ *        copies from the distance modulo 32 KiB. Not modelled: a match
+ *        that wraps to within some 20 bytes still finds the window's
+ *        old bytes there, TIMEOUT counts down during a run, and
+ *        a stream with 64 bytes after its end comes out whole but never
+ *        ends (CTRL 0x8000a081). The T33's are taken to be the same.
  *   t40  CTRL bit 31 picks LZMA over BSCALER and flips when written 1
  *        (writing 0 leaves it), bit 2 reset and bit 1 RAM init clear
  *        themselves, bit 3 masks the interrupt, bit 0 starts. BS_BASE
@@ -98,6 +105,7 @@ enum { LZMA_T32, LZMA_T40, LZMA_T41, LZMA_T23 };
 #define T32_TIMEOUT         0x10
 #define CTRL_LZMA_MODE      (1u << 31)
 #define T32_VERSION_VALUE   0x20231219
+#define T32_WINDOW          (32 * KiB)
 #define T41_CTRL_DONE       0x4008
 #define T23_CTRL_DONE_BIT   (1u << 3)
 #define T23_CTRL_FAST       0x7881      /* a run on too fast a clock */
@@ -196,12 +204,15 @@ static uint32_t jz_decode_dist(JzBits *b)
     return pos;
 }
 
+/* @window: a power of 2, or 0 for none */
 static size_t jz_lzma_decompress(const uint8_t *in, size_t in_len,
-                                 uint8_t *out, size_t out_max)
+                                 uint8_t *out, size_t out_max,
+                                 uint32_t window)
 {
     JzBits b = { .data = in, .len = in_len };
     uint32_t reps[4] = { 0, 0, 0, 0 };
     size_t n = 0;
+    bool far = false;
 
     while (n < out_max && !b.eof) {
         uint32_t size = 0;
@@ -245,11 +256,18 @@ static size_t jz_lzma_decompress(const uint8_t *in, size_t in_len,
         if (reps[0] + 1 > n) {
             break;                                /* bad back-reference */
         }
-        start = n - reps[0] - 1;
+        if (window && reps[0] >= window) {
+            far = true;
+        }
+        start = n - (window ? reps[0] & (window - 1) : reps[0]) - 1;
         while (size-- && n < out_max) {
             out[n] = out[start++];
             n++;
         }
+    }
+    if (far) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-lzma: a match from beyond "
+                      "the %u-byte window\n", window);
     }
     return n;
 }
@@ -280,7 +298,8 @@ static uint32_t lzma_run(IngenicLzmaState *s)
     in = g_malloc(len - sizeof(hdr));
     out = g_malloc(uncomp);
     physical_memory_read(src + sizeof(hdr), in, len - sizeof(hdr));
-    produced = jz_lzma_decompress(in, len - sizeof(hdr), out, uncomp);
+    produced = jz_lzma_decompress(in, len - sizeof(hdr), out, uncomp,
+                                  s->kind == LZMA_T32 ? T32_WINDOW : 0);
     physical_memory_write(dst, out, produced);
     g_free(in);
     g_free(out);

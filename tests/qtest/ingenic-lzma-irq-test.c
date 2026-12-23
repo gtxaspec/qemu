@@ -5,7 +5,8 @@
  * generated in the test) packed in the engine's own bit-packed format.
  * The T32's driver starts a run, sees CTRL bit 0 clear, then waits for
  * the interrupt: CTRL bit 3, acknowledged by writing CTRL with it clear
- * and kept from setting by bit 2, as on a T32LQ.
+ * and kept from setting by bit 2, as on a T32LQ. A second stream reaches
+ * past the engine's 32 KiB window.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -13,6 +14,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include "qemu/host-utils.h"
+#include "qemu/units.h"
 #include "libqtest.h"
 
 #define SRC         0x00100000
@@ -105,9 +110,91 @@ static void test_irq(void)
     qtest_quit(qts);
 }
 
+static uint32_t rev(uint32_t v, unsigned k)
+{
+    uint32_t r = 0;
+
+    while (k--) {
+        r = r << 1 | (v & 1);
+        v >>= 1;
+    }
+    return r;
+}
+
+typedef struct {
+    GByteArray *out;
+    uint32_t buf;
+    unsigned n;
+} Bits;
+
+static void put(Bits *b, uint32_t v, unsigned k)
+{
+    b->buf |= v << b->n;
+    for (b->n += k; b->n >= 8; b->n -= 8) {
+        uint8_t byte = b->buf;
+
+        g_byte_array_append(b->out, &byte, 1);
+        b->buf >>= 8;
+    }
+}
+
+/*
+ * 40 KiB of literals, then two matches of 24 bytes: from 32 KiB back, the
+ * engine's whole window, and from 36 KiB back, which it takes from 4 KiB
+ * back whatever dict size the header states
+ */
+static void test_window(void)
+{
+    enum { LITS = 40 * KiB, MATCH = 24, TOTAL = LITS + 2 * MATCH };
+    static const uint32_t dists[] = { 32 * KiB, 36 * KiB };
+    QTestState *qts = qtest_init("-machine ingenic-t32");
+    g_autoptr(GByteArray) in = g_byte_array_new();
+    g_autofree uint8_t *want = g_malloc(TOTAL);
+    g_autofree uint8_t *got = g_malloc(TOTAL);
+    Bits b = { .out = in };
+    uint32_t hdr[2] = { cpu_to_le32(128 * KiB), cpu_to_le32(TOTAL) };
+    uint32_t seed = 1, n = 0;
+
+    g_byte_array_append(in, (uint8_t *)hdr, sizeof(hdr));
+    while (n < LITS) {
+        seed = seed * 1103515245 + 12345;
+        want[n] = seed >> 16;
+        put(&b, 0, 1);
+        put(&b, rev(want[n++], 8), 8);
+    }
+    for (int i = 0; i < ARRAY_SIZE(dists); i++) {
+        uint32_t d = dists[i] - 1, slot, direct, low;
+
+        slot = (31 - clz32(d)) * 2 | extract32(d, 30 - clz32(d), 1);
+        direct = slot / 2 - 1;
+        low = d & MAKE_64BIT_MASK(0, direct);
+        put(&b, 1, 2);                          /* a match, a new distance */
+        put(&b, 3, 2);                          /* its length from 18 */
+        put(&b, rev(MATCH - 18, 8), 8);
+        put(&b, rev(slot, 6), 6);
+        put(&b, rev(low >> 4, direct - 4), direct - 4);
+        put(&b, low & 0xf, 4);
+        for (int k = 0; k < MATCH; k++, n++) {
+            want[n] = want[n - ((d & 0x7fff) + 1)];
+        }
+    }
+    put(&b, 0, 7);
+
+    qtest_memwrite(qts, SRC, in->data, in->len);
+    qtest_writel(qts, 0x131f0000 + BS_BASE, SRC);
+    qtest_writel(qts, 0x131f0000 + BS_SIZE, in->len);
+    qtest_writel(qts, 0x131f0000 + DST_BASE, DST);
+    qtest_writel(qts, 0x131f0000 + CTRL, 1);
+    g_assert_cmpuint(qtest_readl(qts, 0x131f0000 + OUT_LEN), ==, TOTAL);
+    qtest_memread(qts, DST, got, TOTAL);
+    g_assert_cmpmem(got, TOTAL, want, TOTAL);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic/lzma-irq/t32", test_irq);
+    qtest_add_func("ingenic/lzma-irq/t32-window", test_window);
     return g_test_run();
 }
