@@ -2,19 +2,28 @@
  * Ingenic RSA hardware accelerator emulation
  *
  * The T31 bootrom uses this for RSA-2048 signature verification.
- * Register protocol (from ROM analysis):
- *   0x00  control/status (bit 7 = 2048-bit mode, bit 2 = modulus ready,
- *         bit 5 = message ready, bit 9 = result busy). It resets to
- *         0x00030200, busy, as every part reads it; busy clears once an
- *         operation starts (the exponent written, or bit 4 set) and sets
- *         again when bit 0 clears the FIFOs.
- *   0x04  exponent, 64 words most significant first, each write shifting
- *         the rest up (U-Boot writes 63 zeros then e, a private exponent
- *         in full; the bootrom one word after reset); reads the last
- *         word written
- *   0x08  modulus data FIFO (write 64 words for RSA-2048)
- *   0x0C  message data FIFO (write 64 words)
- *   0x10  result data FIFO (read 64 words, reverse order)
+ * Registers, as a T23N has them (measured with a bare-metal program that
+ * ran one operation, then changed only some operands before the next):
+ *   0x00  RSAC. Bit 0 enables. While it is 0 the block is in reset: the
+ *         register reads 0x00030200, the other bits don't stick, words
+ *         written to an operand are lost and all three operands are 0 at
+ *         the next enable. Bit 7 picks 2048 bits. Bit 1 (PERS) starts the
+ *         pre-processing of the modulus, bit 2 (PERD) says it is done and
+ *         bit 3 (PERC) clears that; bits 4 (RSAS), 5 (RSAD) and 6 (RSAC)
+ *         are the same for the operation. Bit 9 is set while there is no
+ *         result word to read: before an operation, and again after 32 or
+ *         64 reads.
+ *   0x04  exponent, 0x08 modulus, 0x0C message: shift registers of 64
+ *         words, most significant first, each write moving the rest up.
+ *         An operation leaves them as they are. In 1024-bit mode the low
+ *         32 words of the exponent count.
+ *   0x10  result, 32 or 64 words, least significant first
+ * With the upper half of a 2048-bit modulus 0, or all of it, PERD never
+ * comes; the model asks for a leading word that is not 0. A 1024-bit
+ * operation that follows a 2048-bit one without a new enable gives 0 on a
+ * T23N whatever the operands; the model works it out from the low words.
+ * An operand's register reads back its last word here; on silicon it
+ * can't be read. The other parts have the same driver and are not measured.
  *
  * The T33's (from its U-Boot's jz_rsa_PRJ008; no T33 to check):
  * RSAC bits 10:4 the modulus in words (32 or 64) and bit 0 starting the
@@ -46,11 +55,16 @@
 #define RSA_DOUT     0x10
 
 #define RSA_CTRL_ENABLE (1 << 0)
+#define RSA_CTRL_PERS   (1 << 1)
+#define RSA_CTRL_PERD   (1 << 2)
+#define RSA_CTRL_PERC   (1 << 3)
+#define RSA_CTRL_RSAS   (1 << 4)
+#define RSA_CTRL_RSAD   (1 << 5)
+#define RSA_CTRL_RSAC   (1 << 6)
 #define RSA_CTRL_2048   (1 << 7)
-#define RSA_CTRL_MODOK  (1 << 2)
-#define RSA_CTRL_MSGOK  (1 << 5)
-#define RSA_CTRL_MAIN   (1 << 4)    /* start the main process */
 #define RSA_CTRL_BUSY   (1 << 9)
+#define RSA_CTRL_RESET  0x00030200
+#define RSA_CTRL_STATUS (RSA_CTRL_PERD | RSA_CTRL_RSAD | RSA_CTRL_BUSY)
 
 #define RSA_CLR         0x14        /* the T33's */
 #define RSA_INFO        0x18
@@ -149,46 +163,32 @@ static void ingenic_rsa_t33_write(IngenicRsaState *s, hwaddr offset,
 
 static void ingenic_rsa_compute(IngenicRsaState *s)
 {
+    uint32_t nw = s->nwords, top = INGENIC_RSA_MAXWORDS - nw;
     mpz_t mod, msg, exp, res;
-    uint32_t nw = s->nwords ? s->nwords : INGENIC_RSA_MAXWORDS;
+    size_t count = 0;
 
-    mpz_init(mod);
-    mpz_init(msg);
-    mpz_init(exp);
-    mpz_init(res);
-
-    mpz_import(mod, nw, 1, 4, 0, 0, s->modulus);
-    mpz_import(msg, nw, 1, 4, 0, 0, s->message);
-    mpz_import(exp, INGENIC_RSA_MAXWORDS, 1, 4, 0, 0, s->exponent);
-
+    mpz_inits(mod, msg, exp, res, NULL);
+    mpz_import(mod, nw, 1, 4, 0, 0, s->modulus + top);
+    mpz_import(msg, nw, 1, 4, 0, 0, s->message + top);
+    mpz_import(exp, nw, 1, 4, 0, 0, s->exponent + top);
     if (mpz_sgn(mod) > 0) {
         mpz_powm(res, msg, exp, mod);
     }
-
     memset(s->result, 0, sizeof(s->result));
-    size_t count = 0;
-    /*
-     * The Ingenic RSA hardware outputs result words LSW-first via DOUT.
-     * The T31 ROM reads [0..63] and stores reversed, so output[0] = MSW.
-     * Use LSW-first export so DOUT matches real hardware behavior.
-     */
     mpz_export(s->result, &count, -1, 4, 0, 0, res);
-
-    mpz_clear(mod);
-    mpz_clear(msg);
-    mpz_clear(exp);
-    mpz_clear(res);
+    mpz_clears(mod, msg, exp, res, NULL);
 
     s->computed = true;
     s->res_pos = 0;
     s->reg_ctrl &= ~RSA_CTRL_BUSY;
-    trace_ingenic_rsa_modexp(nw, s->reg_exp, s->message[0], s->modulus[0],
+    trace_ingenic_rsa_modexp(nw, s->reg_exp, s->message[top], s->modulus[top],
                              s->result[0]);
 }
 
 static uint64_t ingenic_rsa_read(void *opaque, hwaddr offset, unsigned size)
 {
     IngenicRsaState *s = INGENIC_RSA(opaque);
+    uint32_t v;
 
     if (s->t33) {
         return ingenic_rsa_t33_read(s, offset);
@@ -199,22 +199,57 @@ static uint64_t ingenic_rsa_read(void *opaque, hwaddr offset, unsigned size)
     case RSA_EXP:
         return s->reg_exp;
     case RSA_DOUT:
-        /*
-         * The ROM may program the exponent before or after filling the
-         * modulus/message FIFOs. Compute on demand, when the result is
-         * first read and both operands are known to be loaded, rather
-         * than on the exponent write - otherwise an exponent written
-         * first runs modexp against a zero modulus and yields zeros.
-         */
-        if (!s->computed) {
-            ingenic_rsa_compute(s);
+        if (!s->computed || s->res_pos >= s->nwords) {
+            return 0;
         }
-        if (s->computed && s->res_pos < s->nwords) {
-            return s->result[s->res_pos++];
+        v = s->result[s->res_pos++];
+        if (s->res_pos == s->nwords) {
+            s->reg_ctrl |= RSA_CTRL_BUSY;
         }
-        return 0;
+        return v;
     default:
         return 0;
+    }
+}
+
+static void ingenic_rsa_disable(IngenicRsaState *s)
+{
+    s->reg_ctrl = RSA_CTRL_RESET;
+    s->reg_exp = 0;
+    memset(s->exponent, 0, sizeof(s->exponent));
+    memset(s->modulus, 0, sizeof(s->modulus));
+    memset(s->message, 0, sizeof(s->message));
+    s->computed = false;
+    s->res_pos = 0;
+}
+
+static void ingenic_rsa_ctrl_write(IngenicRsaState *s, uint32_t value)
+{
+    uint32_t old = s->reg_ctrl, start = value & ~old;
+
+    if (!(value & RSA_CTRL_ENABLE)) {
+        ingenic_rsa_disable(s);
+        return;
+    }
+    s->reg_ctrl = (value & ~RSA_CTRL_STATUS) | (old & RSA_CTRL_STATUS);
+    s->nwords = value & RSA_CTRL_2048 ? 64 : 32;
+    if (value & RSA_CTRL_PERC) {
+        s->reg_ctrl &= ~RSA_CTRL_PERD;
+    }
+    if (value & RSA_CTRL_RSAC) {
+        s->reg_ctrl &= ~RSA_CTRL_RSAD;
+    }
+    if (start & RSA_CTRL_PERS) {
+        if (s->modulus[INGENIC_RSA_MAXWORDS - s->nwords]) {
+            s->reg_ctrl |= RSA_CTRL_PERD;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "ingenic-rsa: a modulus with a "
+                          "leading word of 0 never gets ready\n");
+        }
+    }
+    if (start & RSA_CTRL_RSAS) {
+        ingenic_rsa_compute(s);
+        s->reg_ctrl |= RSA_CTRL_RSAD;
     }
 }
 
@@ -227,92 +262,23 @@ static void ingenic_rsa_write(void *opaque, hwaddr offset,
         ingenic_rsa_t33_write(s, offset, value);
         return;
     }
-    switch (offset) {
-    case RSA_CTRL: {
-        uint32_t old_ctrl = s->reg_ctrl;
-
-        s->reg_ctrl = ((uint32_t)value & ~RSA_CTRL_BUSY) |
-                      (old_ctrl & RSA_CTRL_BUSY);
-        if ((value & RSA_CTRL_ENABLE) && !(old_ctrl & RSA_CTRL_ENABLE)) {
-            s->reg_ctrl |= RSA_CTRL_BUSY;
-        }
-        if (value & RSA_CTRL_MAIN) {
-            s->reg_ctrl &= ~RSA_CTRL_BUSY;
-        }
-        if (value & RSA_CTRL_2048) {
-            s->nwords = 64;
-        } else {
-            s->nwords = 32;
-        }
-        /*
-         * Re-enabling RSA starts a new operation and resets the FIFOs.
-         * U-Boot toggles enable with read-modify-write, preserving the done
-         * bits from SPL. Testing only those bits leaves both input FIFOs
-         * full, so subsequent key/message writes are silently discarded.
-         */
-        if (((value & RSA_CTRL_ENABLE) && !(old_ctrl & RSA_CTRL_ENABLE)) ||
-            !(value & (RSA_CTRL_MODOK | RSA_CTRL_MSGOK))) {
-            s->mod_pos = 0;
-            s->msg_pos = 0;
-            s->res_pos = 0;
-            s->computed = false;
-            s->reg_ctrl |= RSA_CTRL_MODOK | RSA_CTRL_MSGOK;
-        }
-        /*
-         * Enable rising clears the operands, the exponent included: the
-         * SDK driver toggles it to "clear RSAN RSAM RSAP RSAE" and then
-         * writes only 32 exponent words in 1024-bit mode.
-         */
-        if ((value & RSA_CTRL_ENABLE) && !(old_ctrl & RSA_CTRL_ENABLE)) {
-            memset(s->exponent, 0, sizeof(s->exponent));
-            s->reg_exp = 0;
-        }
-        break;
+    if (offset == RSA_CTRL) {
+        ingenic_rsa_ctrl_write(s, value);
+        return;
     }
+    if (!(s->reg_ctrl & RSA_CTRL_ENABLE)) {
+        return;
+    }
+    switch (offset) {
     case RSA_EXP:
         ingenic_rsa_shift(s->exponent, value);
-        s->reg_exp = (uint32_t)value;
-        s->reg_ctrl &= ~RSA_CTRL_BUSY;
-        s->computed = false;
-        s->res_pos = 0;
+        s->reg_exp = value;
         break;
     case RSA_MODIN:
-        /*
-         * A word arriving into an already-full FIFO starts a NEW operation.
-         * The guest refills the modulus/message FIFOs for each modexp without
-         * necessarily re-clearing CTRL first, and the old code only reset the
-         * write pointers on that one CTRL pattern. Once mod_pos/msg_pos
-         * saturated at MAXWORDS every later write was silently dropped, so a
-         * second operation re-served the first one's result. That is why the
-         * stock T32 SPL check passed but U-Boot's FIT signature check always
-         * failed with the same em.
-         */
-        if (s->mod_pos >= s->nwords) {
-            s->mod_pos = 0;
-            s->computed = false;
-            s->res_pos = 0;
-        }
-        if (s->mod_pos < INGENIC_RSA_MAXWORDS) {
-            s->modulus[s->mod_pos++] = (uint32_t)value;
-        }
-        if (s->mod_pos >= s->nwords) {
-            s->reg_ctrl |= RSA_CTRL_MODOK;
-        }
+        ingenic_rsa_shift(s->modulus, value);
         break;
     case RSA_MSGIN:
-        if (s->msg_pos >= s->nwords) {
-            s->msg_pos = 0;
-            s->computed = false;
-            s->res_pos = 0;
-        }
-        if (s->msg_pos < INGENIC_RSA_MAXWORDS) {
-            s->message[s->msg_pos++] = (uint32_t)value;
-        }
-        if (s->msg_pos >= s->nwords) {
-            s->reg_ctrl |= RSA_CTRL_MSGOK;
-            s->computed = false;
-            s->res_pos = 0;
-        }
+        ingenic_rsa_shift(s->message, value);
         break;
     default:
         break;
@@ -330,7 +296,7 @@ static const MemoryRegionOps ingenic_rsa_ops = {
 static void ingenic_rsa_reset_hold(Object *obj, ResetType type)
 {
     IngenicRsaState *s = INGENIC_RSA(obj);
-    s->reg_ctrl = 0x00030200;
+    s->reg_ctrl = RSA_CTRL_RESET;
     s->info = 0;
     s->reg_exp = 0;
     memset(s->exponent, 0, sizeof(s->exponent));
@@ -358,18 +324,46 @@ static void ingenic_rsa_init(Object *obj)
     sysbus_init_mmio(sbd, &s->iomem);
 }
 
-/* Indices a state file could set past the operands */
+/*
+ * Up to version 3 an operand's words filled its array from the front: @pos
+ * of them so far, 0 or @nwords once it is whole
+ */
+static void ingenic_rsa_align_operand(uint32_t *words, uint32_t pos,
+                                      uint32_t nwords)
+{
+    uint32_t n = pos ? MIN(pos, nwords) : nwords;
+    uint32_t top = INGENIC_RSA_MAXWORDS - n;
+
+    memmove(words + top, words, n * sizeof(*words));
+    memset(words, 0, top * sizeof(*words));
+}
+
 static int ingenic_rsa_post_load(void *opaque, int version_id)
 {
     IngenicRsaState *s = opaque;
 
-    return MAX(MAX(s->mod_pos, s->msg_pos), MAX(s->res_pos, s->nwords)) >
-           INGENIC_RSA_MAXWORDS ? -EINVAL : 0;
+    /* Indices a state file could set past the operands */
+    if (MAX(MAX(s->mod_pos, s->msg_pos), MAX(s->res_pos, s->nwords)) >
+        INGENIC_RSA_MAXWORDS) {
+        return -EINVAL;
+    }
+    if (!s->t33 && s->nwords != 32) {
+        s->nwords = 64;
+    }
+    if (version_id < 4 && !s->t33) {
+        ingenic_rsa_align_operand(s->modulus, s->mod_pos, s->nwords);
+        ingenic_rsa_align_operand(s->message, s->msg_pos, s->nwords);
+        /* and the result was worked out as its first word was read */
+        if (!s->computed && !(s->reg_ctrl & RSA_CTRL_BUSY)) {
+            ingenic_rsa_compute(s);
+        }
+    }
+    return 0;
 }
 
 static const VMStateDescription vmstate_ingenic_rsa = {
     .name = TYPE_INGENIC_RSA,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = ingenic_rsa_post_load,
     .fields = (const VMStateField[]) {

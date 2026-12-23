@@ -46,6 +46,7 @@
 #define RSAC_RSAD       BIT(5)
 #define RSAC_RSAC       BIT(6)
 #define RSAC_RSA_2048   BIT(7)
+#define RSAC_BUSY       BIT(9)
 #define RSAC_RSA_1024_8 (32 << 4)       /* the T33's */
 #define RSAC_RSA_2048_8 (64 << 4)
 #define RSAINFO_N_DONE  BIT(4)          /* the T33's */
@@ -444,6 +445,15 @@ static void run(Rsa *r, bool t33, const RsaVec *v, const uint32_t *e,
     }
 }
 
+/*
+ * All but the T33 never get ready for a modulus with a leading word of 0
+ * (measured on a T23N with its upper half 0): the textbook key is too short
+ */
+static bool can_run(const RsaVec *v, bool t33)
+{
+    return t33 || !g_str_has_prefix(v->name, "textbook");
+}
+
 static void check(Rsa *r, const char *part, const RsaVec *v, const char *what,
                   const uint32_t *got, const char *want)
 {
@@ -506,7 +516,7 @@ static void test_part(const void *data)
         const RsaVec *v = &vecs[i];
         uint32_t e[MAXWORDS], n[MAXWORDS], m[MAXWORDS], out[MAXWORDS];
 
-        if (v->wide != c->wide) {
+        if (v->wide != c->wide || !can_run(v, p->t33)) {
             continue;
         }
         to_words(v->e, e, MAXWORDS);
@@ -551,12 +561,13 @@ static void test_sdk_clear(const void *data)
             const RsaVec *v = &vecs[i];
             uint32_t e[MAXWORDS], n[MAXWORDS], m[MAXWORDS], out[MAXWORDS];
 
-            if (v->wide) {
+            if (v->wide || !can_run(v, false)) {
                 continue;
             }
             to_words(v->e, e, MAXWORDS);
             to_words(v->n, n, MAXWORDS);
             to_words(v->in, m, MAXWORDS);
+            wr(&r, RSAC, RSAC_EN);
             for (unsigned k = 0; k < MAXWORDS; k++) {
                 wr(&r, RSAE, 0xdead0000 + k);
             }
@@ -565,6 +576,125 @@ static void test_sdk_clear(const void *data)
             check(&r, p->part, v, "sdk operation", out, v->out);
         }
     }
+    qtest_quit(r.qts);
+}
+
+static void load(Rsa *r, unsigned reg, const uint32_t *w, unsigned from)
+{
+    for (unsigned i = from; i < MAXWORDS; i++) {
+        wr(r, reg, w[i]);
+    }
+}
+
+/* Both processes on what the operands hold, as the T31's bootrom runs them */
+static bool process(Rsa *r, uint32_t *out)
+{
+    rsac_or(r, RSAC_PERS);
+    if (!(rd(r, RSAC) & RSAC_PERD)) {
+        rsac_clear(r, RSAC_PERS);
+        return false;
+    }
+    rsac_clear(r, RSAC_PERS);
+    rsac_or(r, RSAC_PERC);
+    rsac_clear(r, RSAC_PERC);
+    g_assert_cmphex(rd(r, RSAC), ==, 0x00030281);
+    rsac_or(r, RSAC_RSAS);
+    g_assert_cmphex(rd(r, RSAC), ==, 0x000300b1);
+    rsac_clear(r, RSAC_RSAS);
+    for (unsigned i = 0; i < MAXWORDS; i++) {
+        g_assert_cmphex(rd(r, RSAC) & RSAC_BUSY, ==, 0);
+        out[MAXWORDS - 1 - i] = rd(r, RSAP);
+    }
+    g_assert_cmphex(rd(r, RSAC), ==, 0x000302a1);
+    rsac_or(r, RSAC_RSAC);
+    rsac_clear(r, RSAC_RSAC);
+    g_assert_cmphex(rd(r, RSAC), ==, 0x00030281);
+    return true;
+}
+
+static void toggle(Rsa *r)
+{
+    rsac_clear(r, RSAC_EN);
+    /* in reset at once, and nothing written sticks */
+    g_assert_cmphex(rd(r, RSAC), ==, 0x00030200);
+    wr(r, RSAC, 0x00030200 | RSAC_RSA_2048 | RSAC_PERS | RSAC_RSAS);
+    g_assert_cmphex(rd(r, RSAC), ==, 0x00030200);
+    rsac_or(r, RSAC_EN);
+    g_assert_cmphex(rd(r, RSAC), ==, 0x00030201);
+    rsac_or(r, RSAC_RSA_2048);
+}
+
+/*
+ * What a T23N does with an operand left out after enable was toggled: all
+ * three are 0. Left out without a toggle, each is still there.
+ */
+static void test_enable(const void *data)
+{
+    const RsaPart *p = data;
+    const RsaVec *v = NULL;
+    uint32_t e[MAXWORDS], n[MAXWORDS], m[MAXWORDS], want[MAXWORDS];
+    uint32_t out[MAXWORDS], num[MAXWORDS] = { 0 };
+    Rsa r = { 0 };
+
+    for (int i = 0; i < ARRAY_SIZE(vecs) && !v; i++) {
+        if (vecs[i].bits == 2048 && !vecs[i].wide) {
+            v = &vecs[i];
+        }
+    }
+    g_assert_nonnull(v);
+    to_words(v->e, e, MAXWORDS);
+    to_words(v->n, n, MAXWORDS);
+    to_words(v->in, m, MAXWORDS);
+    to_words(v->out, want, MAXWORDS);
+    r.qts = qtest_initf("-machine %s", p->machine);
+
+    toggle(&r);
+    load(&r, RSAE, e, 0);
+    load(&r, RSAN, n, 0);
+    load(&r, RSAM, m, 0);
+    g_assert_true(process(&r, out));
+    g_assert_cmpmem(out, sizeof(out), want, sizeof(want));
+    /* the operands survive it */
+    g_assert_true(process(&r, out));
+    g_assert_cmpmem(out, sizeof(out), want, sizeof(want));
+
+    /* E = 0: 1 */
+    toggle(&r);
+    load(&r, RSAN, n, 0);
+    load(&r, RSAM, m, 0);
+    g_assert_true(process(&r, out));
+    num[MAXWORDS - 1] = 1;
+    g_assert_cmpmem(out, sizeof(out), num, sizeof(num));
+    /* one word more shifts the 0s of the rest up */
+    load(&r, RSAE, e, MAXWORDS - 1);
+    g_assert_true(process(&r, out));
+    g_assert_cmpmem(out, sizeof(out), want, sizeof(want));
+
+    /* M = 0: 0 */
+    toggle(&r);
+    load(&r, RSAE, e, 0);
+    load(&r, RSAN, n, 0);
+    g_assert_true(process(&r, out));
+    num[MAXWORDS - 1] = 0;
+    g_assert_cmpmem(out, sizeof(out), num, sizeof(num));
+
+    /* N = 0, then its low half alone: never ready */
+    toggle(&r);
+    load(&r, RSAE, e, 0);
+    load(&r, RSAM, m, 0);
+    g_assert_false(process(&r, out));
+    load(&r, RSAN, n, MAXWORDS / 2);
+    g_assert_false(process(&r, out));
+
+    /* written while it is off: lost */
+    rsac_clear(&r, RSAC_EN);
+    load(&r, RSAE, e, 0);
+    load(&r, RSAN, n, 0);
+    load(&r, RSAM, m, 0);
+    rsac_or(&r, RSAC_EN);
+    rsac_or(&r, RSAC_RSA_2048);
+    g_assert_false(process(&r, out));
+
     qtest_quit(r.qts);
 }
 
@@ -586,6 +716,9 @@ int main(int argc, char **argv)
                                                     parts[i].part);
 
             qtest_add_data_func(path, &parts[i], test_sdk_clear);
+            g_free(path);
+            path = g_strdup_printf("/ingenic-rsa/%s-enable", parts[i].part);
+            qtest_add_data_func(path, &parts[i], test_enable);
         }
     }
     return g_test_run();

@@ -179,9 +179,8 @@ static void test_rsa_busy(void)
     QTestState *qts = qtest_init("-machine ingenic-t31");
 
     g_assert_cmphex(qtest_readl(qts, RSAC) & RSAC_BUSY, ==, RSAC_BUSY);
+    qtest_writel(qts, RSAC, RSAC_ENABLE);
     qtest_writel(qts, RSA_EXP, 0x10001);
-    g_assert_cmphex(qtest_readl(qts, RSAC) & RSAC_BUSY, ==, 0);
-    qtest_writel(qts, RSAC, RSAC_ENABLE | RSAC_BUSY);
     g_assert_cmphex(qtest_readl(qts, RSAC) & RSAC_BUSY, ==, RSAC_BUSY);
     qtest_writel(qts, RSAC, RSAC_ENABLE | RSAC_MAIN);
     g_assert_cmphex(qtest_readl(qts, RSAC) & RSAC_BUSY, ==, 0);
