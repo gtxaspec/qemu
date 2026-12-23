@@ -25,6 +25,17 @@ static const ImageSensorLineTime image_sensor_gc2053_line = {
     .n = ARRAY_SIZE(image_sensor_gc2053_line_modes),
 };
 
+/*
+ * GC4653: the line length 0x0342:0x0343 counts two pixels on the T23, T31,
+ * T40 and T41 (one on the T32 and T33, whose table is 0x6c in 0x0326 and
+ * 0x0336), the frame length 0x0340:0x0341 whole lines. A mode's rate is the
+ * pixel clock over the line length: 144 MHz / 3000 = 48000 lines a second
+ * for the T31 (1600 lines, 30 fps), T40 and T41 (1920, 25 fps) alike, and
+ * for the T23 at 1600 (1800 lines, 25 fps). The T31's two-exposure mode
+ * writes 1800 lines at 54000 a second: 30 sensor frames, 15 output frames.
+ * The driver's numbers, not measured; the T31 (30) and T40 (25) rates agree
+ * with what silicon streams.
+ */
 static const ImageSensorLineMode image_sensor_gc4653_line_modes[] = {
     { IMAGE_SENSOR_PART_NONE, 1500, 48000, { 0xc8, 0x60, 0x00, 0x60 } },
     { IMAGE_SENSOR_PART_NONE, 1333, 54000, { 0xc8, 0x60, 0x00, 0x70 } },
@@ -34,7 +45,7 @@ static const ImageSensorLineMode image_sensor_gc4653_line_modes[] = {
 };
 
 static const ImageSensorLineTime image_sensor_gc4653_line = {
-    .hts = { 0x342, 0x343 },
+    .hts = { 0x342, 0x343 }, .vts = { 0x340, 0x341 },
     .sig = { 0x324, 0x326, 0x335, 0x336 }, .nsig = 4,
     .modes = image_sensor_gc4653_line_modes,
     .n = ARRAY_SIZE(image_sensor_gc4653_line_modes),

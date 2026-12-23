@@ -47,6 +47,7 @@ typedef struct {
 static uint32_t vic_start(const char *machine)
 {
     return !strcmp(machine, "ingenic-t20") ? 0 :
+           !strcmp(machine, "ingenic-t32") ||
            !strcmp(machine, "ingenic-t33") ? 0x80010 :
            !strcmp(machine, "ingenic-t21") ? 0x10000 :
            !strcmp(machine, "ingenic-t23") || !strcmp(machine, "ingenic-t31") ?
@@ -181,6 +182,10 @@ typedef struct {
     uint16_t hts, vts;
     double fps;
     bool stream_on;             /* streams while 0x0100 is set */
+    Write sig[10];              /* the registers that tell the mode, 0 ends */
+    bool no_x2;                 /* the line length is not what scales it */
+    bool via;                   /* the frame length goes by 0xc0 to 0xc3 */
+    bool lo_only;               /* only the frame length's low byte */
 } Row;
 
 static const Row rows[] = {
@@ -242,19 +247,59 @@ static const Row rows[] = {
       608, 6604, 20 },
     { "ov2710", "ingenic-t20", 0x36, 2, { 0x380c, 0x380d }, { 0x380e, 0x380f },
       2420, 1324, 25 },
+    /*
+     * GC4653: 144 MHz over the line length (2 pixels to a count): 48000
+     * lines a second at 1500, the T31's 1600 lines are 30 fps, the T40's and
+     * T41's 1920 are 25, the T23's 1800 at 1600 (45000) 25; the T32's and
+     * T33's 72 MHz table 1500 lines at 1600
+     */
+    { "gc4653", "ingenic-t31", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1500, 1600, 30, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x336, 0x60 } } },
+    { "gc4653", "ingenic-t40", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1500, 1920, 25, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x336, 0x60 } } },
+    { "gc4653", "ingenic-t41", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1500, 1920, 25, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x336, 0x60 } } },
+    { "gc4653", "ingenic-t23", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1600, 1800, 25, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x60 }, { 0x336, 0x60 } } },
+    { "gc4653", "ingenic-t32", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1600, 1500, 30, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x6c }, { 0x336, 0x6c } } },
+    { "gc4653", "ingenic-t33", 0x29, 2, { 0x342, 0x343 }, { 0x340, 0x341 },
+      1600, 1500, 30, false,
+      .sig = { { 0x324, 0xc8 }, { 0x326, 0x6c }, { 0x336, 0x6c } } },
 };
 
 static void check_row(const Row *r, unsigned hts_mul)
 {
-    const Write w[] = {
-        { r->hts_reg[0], r->hts * hts_mul >> 8 },
-        { r->hts_reg[1], r->hts * hts_mul & 0xff },
-        { r->vts_reg[0], r->vts >> 8 }, { r->vts_reg[1], r->vts & 0xff },
-        { 0x0100, 1 },
-    };
+    Write w[24];
+    unsigned n = 0;
     double want = r->fps / hts_mul * SECONDS;
-    uint64_t got = frames_of(r->machine, r->model, r->addr, r->reg_bytes, w,
-                             ARRAY_SIZE(w) - !r->stream_on);
+    uint64_t got;
+
+    for (unsigned i = 0; r->sig[i].reg; i++) {
+        w[n++] = r->sig[i];
+    }
+    w[n++] = (Write){ r->hts_reg[0], r->hts * hts_mul >> 8 };
+    w[n++] = (Write){ r->hts_reg[1], r->hts * hts_mul & 0xff };
+    if (r->via) {
+        w[n++] = (Write){ 0xc0, r->vts_reg[1] };
+        w[n++] = (Write){ 0xc1, r->vts & 0xff };
+        w[n++] = (Write){ 0xc2, r->vts_reg[0] };
+        w[n++] = (Write){ 0xc3, r->vts >> 8 };
+    } else {
+        if (!r->lo_only) {
+            w[n++] = (Write){ r->vts_reg[0], r->vts >> 8 };
+        }
+        w[n++] = (Write){ r->vts_reg[1], r->vts & 0xff };
+    }
+    if (r->stream_on) {
+        w[n++] = (Write){ 0x0100, 1 };
+    }
+    got = frames_of(r->machine, r->model, r->addr, r->reg_bytes, w, n);
 
     g_test_message("%s on %s hts %u vts %u: %" PRIu64 " frames, want %.1f",
                    r->model, r->machine, r->hts * hts_mul, r->vts, got, want);
@@ -267,7 +312,9 @@ static void test_rows(void)
         if (qtest_has_machine(rows[i].machine)) {
             /* the driver's table, then a line twice as long: half the rate */
             check_row(&rows[i], 1);
-            check_row(&rows[i], 2);
+            if (!rows[i].no_x2) {
+                check_row(&rows[i], 2);
+            }
         }
     }
 }
