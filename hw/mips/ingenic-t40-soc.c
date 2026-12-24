@@ -1086,7 +1086,7 @@ static void ingenic_t40_realize(DeviceState *dev, Error **errp)
      * higher priority. IRQ -> INTC source 27.
      */
     if (t41) {
-        /* As a T41LQ reads TMR */
+        /* As a T41LQ reads TMR (and TSR, bit 23 and the divisors) */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "flags", 0x01ff80ff);
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
         /*
@@ -1113,7 +1113,7 @@ static void ingenic_t40_realize(DeviceState *dev, Error **errp)
     }
     /*
      * TSR out of reset has only WDTS set: read at a U-Boot prompt after two
-     * cold boots on a T40XP and a T41NQ (the T41LQ takes the T41NQ's). The
+     * cold boots on a T40XP, a T41NQ and a T41LQ. The
      * T40N is unmeasured and keeps 0.
      */
     if (t41 || !strcmp(ingenic_t40_find_variant(s->soc_variant)->name,

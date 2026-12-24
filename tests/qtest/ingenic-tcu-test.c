@@ -961,6 +961,8 @@ static void test_tsr_reset(void)
         { "-machine ingenic-t21", 1u << 16 },
         { "-machine ingenic-t32", 1u << 16 },
         { "-machine ingenic-t41", 1u << 16 },
+        { "-machine ingenic-t41 -global ingenic-t40.soc-variant=t41lq",
+          1u << 16 },
         { "-machine ingenic-a1", 1u << 16 },
         { "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
           1u << 16 },
