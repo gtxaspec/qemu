@@ -989,10 +989,10 @@ static const IngenicT31Efuse ingenic_t23_efuse = {
     .word = { [4] = 0x01000000, [5] = 0x40000000 },
 };
 
-/* No T30 window has been read past word 23 */
+/* A T30X's window shows its 32 words twice; words 24 to 31 read 0 */
 static const IngenicT31Efuse ingenic_t30_efuse = {
     .ctrl_mask = 0x03e00000, .addr_bits = 5,
-    .mirror = 0x200, .words = 24,
+    .mirror = 0x200, .words = 64, .period = 32,
     .word = { [4] = 0x01000000, [15] = EFUSE_MXU_LICENCE },
 };
 
@@ -1087,15 +1087,15 @@ static uint32_t ingenic_t31_efuse_fuse(IngenicT31State *s, hwaddr offset)
 {
     const IngenicT31Efuse *e = ingenic_t31_efuse(s);
 
+    if (e->period && offset >= 0x200) {
+        offset = 0x200 + (offset - 0x200) % (4 * e->period);
+    }
     if (s->efuse_dump_words && offset >= 0x200 && !(offset & 3) &&
         (offset - 0x200) / 4 < s->efuse_dump_words) {
         return s->efuse_dump[(offset - 0x200) / 4];
     }
     if (e->blank) {
         return 0;
-    }
-    if (e->period) {
-        offset = 0x200 + (offset - 0x200) % (4 * e->period);
     }
 
     switch (offset) {

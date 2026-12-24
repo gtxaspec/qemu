@@ -68,6 +68,7 @@ typedef struct {
     const char *props;          /* fuses set from the command line */
     Addressing mode;
     unsigned nwords;            /* words in the window, from 0x200 */
+    unsigned period;            /* the window repeats after so many */
     uint32_t window[64];
     uint32_t array[16];         /* BY_BYTE: the 64 bytes the protocol reads */
     uint32_t ctrl_mask;         /* the control bits that read back */
@@ -127,7 +128,7 @@ static const EfuseCase cases[] = {
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         .part = "t30x", .machine = "ingenic-t30", .soc = "ingenic-t31",
-        .variant = "t30x", .mode = BY_WORD, .nwords = 24,
+        .variant = "t30x", .mode = BY_WORD, .nwords = 64, .period = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [14] = 0x22221111,
                     [15] = MXU_LICENCE },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
@@ -135,7 +136,7 @@ static const EfuseCase cases[] = {
     }, {
         /* Word 13 signs the chip ID (see EFUSE_T30Z_SIGN) */
         .part = "t30z", .machine = "ingenic-t30", .soc = "ingenic-t31",
-        .variant = "t30z", .mode = BY_WORD, .nwords = 24,
+        .variant = "t30z", .mode = BY_WORD, .nwords = 64, .period = 32,
         .window = { ID0, ID1, ID2, [4] = 0x01000000, [13] = 0x3442a79f,
                     [14] = 0x55550000, [15] = MXU_LICENCE },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
@@ -232,7 +233,7 @@ static const EfuseCase cases[] = {
         .part = "t30x-chipid", .machine = "ingenic-t30", .soc = "ingenic-t31",
         .variant = "t30x",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 64, .period = 32,
         .window = { BENCH0, BENCH1, BENCH2, [4] = 0x01000000,
                     [14] = 0x22221111, [15] = BENCH_LICENCE },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
@@ -242,7 +243,7 @@ static const EfuseCase cases[] = {
         .part = "t30z-chipid", .machine = "ingenic-t30", .soc = "ingenic-t31",
         .variant = "t30z",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
-        .mode = BY_WORD, .nwords = 24,
+        .mode = BY_WORD, .nwords = 64, .period = 32,
         .window = { BENCH0, BENCH1, BENCH2, [4] = 0x01000000,
                     [13] = BENCH_SIGN, [14] = 0x55550000,
                     [15] = BENCH_LICENCE },
@@ -418,7 +419,8 @@ static void test_window(QTestState *qts, const EfuseCase *c)
     for (unsigned i = 0; i < c->nwords; i++) {
         uint32_t offset = EFUSE_WINDOW + 4 * i;
 
-        check("window", offset, efuse_readl(qts, offset), c->window[i]);
+        check("window", offset, efuse_readl(qts, offset),
+              c->window[c->period ? i % c->period : i]);
     }
 }
 
@@ -577,6 +579,7 @@ static void test_file(void)
     test_file_on("ingenic-t31", 32, true);
     test_file_on("ingenic-t21", 32, true);
     test_file_on("ingenic-t23", 32, true);
+    test_file_on("ingenic-t30", 32, false);
 }
 
 int main(int argc, char **argv)
