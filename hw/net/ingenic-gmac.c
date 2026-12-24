@@ -201,6 +201,49 @@
 #define ETH_MIN_FRAME       64
 #define ETH_FCS_LEN         4
 
+/*
+ * The MAC works from its own copy of MAC_CONFIG and MAC_FRAME_FILTER, which a
+ * write reaches over its transmit and receive clocks. Of a run of writes close
+ * together it can miss one, and the register still reads back as written. The
+ * databook asks for four of those clocks between two writes to a register,
+ * 160 ns at 100 Mbit/s and 1.6 us at 10.
+ *
+ * Seen on a T41LQ with the vendor's 4.4 driver, which changes MAC_CONFIG a
+ * dozen times in a row: the MAC lost TE and RE, or RE alone, in 43 of 500
+ * starts, and one more write of the value it read brought it back. In 56 such
+ * starts RE was never taken with TE lost, so a run that misses a write misses
+ * the rest of it. That the frame filter does the same is assumed.
+ *
+ * The four clocks are no sharp limit: every start begins at 10 Mbit/s with
+ * writes closer than that, and nine in ten work. A guest writes 0.3 to 1 us
+ * apart and would lose them all, so every write is taken unless the
+ * "mac-sync" properties ask for losses.
+ */
+static bool gmac_sync_missed(IngenicGmacState *s, int n)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool run = now - s->sync_last[n] < s->sync_ns;
+
+    s->sync_last[n] = now;
+    if (!run) {
+        s->sync_missed[n] = false;
+    } else if (!s->sync_missed[n]) {
+        s->sync_rand = s->sync_rand * 1664525 + 1013904223;
+        s->sync_missed[n] = (s->sync_rand >> 16) % 1000 < s->sync_loss;
+    }
+    return s->sync_missed[n];
+}
+
+static void gmac_sync_reset(IngenicGmacState *s)
+{
+    for (int n = 0; n < INGENIC_GMAC_SYNC_REGS; n++) {
+        s->sync_last[n] = INT64_MIN / 2;
+        s->sync_missed[n] = false;
+    }
+    s->mac_config = s->mac_regs[MAC_IDX(MAC_CONFIG)];
+    s->mac_filter = s->mac_regs[MAC_IDX(MAC_FRAME_FILTER)];
+}
+
 static void gmac_ram_read(IngenicGmacState *s, hwaddr phys,
                           void *buf, int len)
 {
@@ -571,7 +614,7 @@ static uint32_t gmac_next_desc(IngenicGmacState *s, uint32_t base,
 static size_t gmac_tx_build(IngenicGmacState *s, uint32_t flags,
                             uint32_t *tdes0)
 {
-    uint32_t cfg = s->mac_regs[MAC_IDX(MAC_CONFIG)];
+    uint32_t cfg = s->mac_config;
     int cic = (flags >> TDES0_CIC_SHIFT) & 3;
     size_t len = s->tx_len, limit;
     uint8_t *f = s->tx_buf;
@@ -608,7 +651,7 @@ static void gmac_tx_send(IngenicGmacState *s, size_t len)
 {
     uint8_t *f = s->tx_buf;
 
-    if (s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_LM) {
+    if (s->mac_config & MAC_CONFIG_LM) {
         bool crc_ok = len >= ETH_FCS_LEN &&
                       (uint32_t)ldl_le_p(f + len - ETH_FCS_LEN) ==
                       (uint32_t)crc32(0, f, len - ETH_FCS_LEN);
@@ -661,7 +704,7 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
         !(s->dma_regs[DMA_IDX(DMA_CONTROL)] & DMA_CONTROL_ST)) {
         return;
     }
-    if (!(s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_TE)) {
+    if (!(s->mac_config & MAC_CONFIG_TE)) {
         gmac_tx_hold(s, base);
         return;
     }
@@ -791,7 +834,7 @@ static bool gmac_hash_hit(IngenicGmacState *s, const uint8_t *da)
 static bool gmac_rx_filter(IngenicGmacState *s, const uint8_t *f,
                            bool *afm, bool *saf)
 {
-    uint32_t ff = s->mac_regs[MAC_IDX(MAC_FRAME_FILTER)];
+    uint32_t ff = s->mac_filter;
     const uint8_t *da = f, *sa = f + ETH_ALEN;
     bool bcast = is_broadcast_ether_addr(da);
     bool mcast = da[0] & 1;
@@ -963,7 +1006,7 @@ static void gmac_rx_store(IngenicGmacState *s, const uint8_t *data,
 static bool gmac_rx_frame(IngenicGmacState *s, const uint8_t *buf,
                           size_t len, bool crc_ok)
 {
-    uint32_t cfg = s->mac_regs[MAC_IDX(MAC_CONFIG)];
+    uint32_t cfg = s->mac_config;
     uint32_t ctl = s->dma_regs[DMA_IDX(DMA_CONTROL)];
     uint32_t flags = 0, ext = 0, limit, store = len;
     bool afm = false, saf = false, bad, ipc = false, ipc_err = false;
@@ -1068,7 +1111,7 @@ static bool gmac_rx_frame(IngenicGmacState *s, const uint8_t *buf,
 
 static int64_t gmac_wire_ns(IngenicGmacState *s, size_t len)
 {
-    bool fast = s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_FES;
+    bool fast = s->mac_config & MAC_CONFIG_FES;
 
     /* with the preamble, SFD and the gap between frames */
     return (int64_t)(8 + len + ETH_FCS_LEN + 12) * 8 * (fast ? 10 : 100);
@@ -1271,6 +1314,7 @@ static void gmac_mac_reset(IngenicGmacState *s)
         s->mac_regs[MAC_IDX(MAC_ADDR_HI(i))] = 0xffff;
         s->mac_regs[MAC_IDX(MAC_ADDR_LO(i))] = ~0u;
     }
+    gmac_sync_reset(s);
 }
 
 static void ingenic_gmac_write(void *opaque, hwaddr offset,
@@ -1292,9 +1336,15 @@ static void ingenic_gmac_write(void *opaque, hwaddr offset,
         if (offset == MAC_CONFIG) {
             /* The CPM's MAC PHY control reads this speed, as silicon does */
             qemu_set_irq(s->speed_100, !!(value & MAC_CONFIG_FES));
-            if (s->tx_held) {
-                ingenic_gmac_do_tx(s);
+            if (!gmac_sync_missed(s, 0)) {
+                s->mac_config = s->mac_regs[idx];
+                if (s->tx_held) {
+                    ingenic_gmac_do_tx(s);
+                }
             }
+        }
+        if (offset == MAC_FRAME_FILTER && !gmac_sync_missed(s, 1)) {
+            s->mac_filter = s->mac_regs[idx];
         }
         if (offset == MAC_MII_ADDR && (value & MII_ADDR_BUSY)) {
             if (value & MII_ADDR_WRITE) {
@@ -1423,6 +1473,7 @@ static void ingenic_gmac_reset_hold(Object *obj, ResetType type)
     IngenicGmacState *s = INGENIC_GMAC(obj);
 
     s->phy_intf = 0;
+    s->sync_rand = s->sync_seed;
     gmac_mac_reset(s);
     gmac_dma_reset(s);
     ingenic_gmac_phy_reset(s);
@@ -1465,6 +1516,10 @@ static int ingenic_gmac_post_load(void *opaque, int version_id)
 {
     IngenicGmacState *s = opaque;
 
+    if (version_id < 6) {
+        /* saved before the MAC had copies of its own */
+        gmac_sync_reset(s);
+    }
     if (s->nic) {
         gmac_update_link(s);
     }
@@ -1473,7 +1528,7 @@ static int ingenic_gmac_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ingenic_gmac = {
     .name = TYPE_INGENIC_GMAC,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 1,
     .post_load = ingenic_gmac_post_load,
     .fields = (const VMStateField[]) {
@@ -1489,6 +1544,13 @@ static const VMStateDescription vmstate_ingenic_gmac = {
         VMSTATE_BOOL_V(ephy_up, IngenicGmacState, 3),
         VMSTATE_UINT8_V(phy_intf, IngenicGmacState, 4),
         VMSTATE_UINT32_V(tx_held, IngenicGmacState, 5),
+        VMSTATE_UINT32_V(mac_config, IngenicGmacState, 6),
+        VMSTATE_UINT32_V(mac_filter, IngenicGmacState, 6),
+        VMSTATE_INT64_ARRAY_V(sync_last, IngenicGmacState,
+                              INGENIC_GMAC_SYNC_REGS, 6),
+        VMSTATE_BOOL_ARRAY_V(sync_missed, IngenicGmacState,
+                             INGENIC_GMAC_SYNC_REGS, 6),
+        VMSTATE_UINT32_V(sync_rand, IngenicGmacState, 6),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1499,6 +1561,11 @@ static const VMStateDescription vmstate_ingenic_gmac = {
  * answers returns the register number's low bit sixteen times, so that a
  * U-Boot takes ID 0x0000ffff at address 0 for a PHY; "ephy" for the T21's
  * internal PHY, which its CPM's "ephy-up" line brings up
+ *
+ * "mac-sync-ns" is for testing a driver: a write to MAC_CONFIG or to
+ * MAC_FRAME_FILTER less than that long after the last one to the same register
+ * belongs to its run, and the MAC misses it and the rest of the run with a
+ * chance of "mac-sync-loss" in 1000, drawn from "mac-sync-seed"
  */
 static const Property ingenic_gmac_props[] = {
     DEFINE_NIC_PROPERTIES(IngenicGmacState, conf),
@@ -1508,6 +1575,9 @@ static const Property ingenic_gmac_props[] = {
     DEFINE_PROP_BOOL("intf-cpm", IngenicGmacState, intf_cpm, false),
     DEFINE_PROP_UINT32("hw-feature", IngenicGmacState, hw_feature,
                        0x090d0935),
+    DEFINE_PROP_UINT32("mac-sync-ns", IngenicGmacState, sync_ns, 0),
+    DEFINE_PROP_UINT32("mac-sync-loss", IngenicGmacState, sync_loss, 1000),
+    DEFINE_PROP_UINT32("mac-sync-seed", IngenicGmacState, sync_seed, 1),
 };
 
 static void ingenic_gmac_class_init(ObjectClass *oc, const void *data)

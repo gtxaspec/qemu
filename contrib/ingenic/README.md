@@ -2599,6 +2599,36 @@ U-Boot (measured). The status mask resets to 3, so a driver unmasks the interrup
 (vendor `ipu.ko` writes 0). IPUMCDR (CPM 0xbc) reads 0 at reset and stores
 what the kernel's clock driver writes.
 
+## Writes the T-series MAC misses
+
+The DWC MAC of the T10 to T41 (0x134b0000) moves a write to its
+configuration register (+0x0) into its transmit and receive clocks. The
+databook asks for four of those clocks between two writes to one register,
+160 ns at 100 Mbit/s and 1.6 us at 10. Ingenic's 4.4 driver changes the
+register 14 times in a row when the interface comes up. On a T41LQ 43 of
+500 such starts left the interface dead although every register read right.
+The registers of 56 dead starts, those and others:
+
+| dead starts | the MAC without | seen as |
+|---|---|---|
+| 43 of 56 | TE and RE | DMA status 0x00260404 for good, the first frame's descriptor still owned |
+| 13 of 56 | RE | frames go out, the receive cursor stays at the ring's base |
+
+Writing the value the register already read brought 11 of 11 back, and a
+driver that writes it once had 0 dead of 200. A T40XP and a T31X had none
+in 100. RE was missing in all 56, so once a write is missed the rest of the
+run is missed too. The four clocks are no sharp limit: each start begins at
+10 Mbit/s with writes closer than 1.6 us, and nine in ten work.
+
+A guest's writes come 0.3 to 1 us apart. Four clocks as a rule would never
+bite at 100 Mbit/s and would kill every start at 10, so by default no write
+is missed. `-global ingenic-gmac.mac-sync-ns=5000` turns it on for writes
+that close, with a chance of `mac-sync-loss` in 1000 (default 1000) for
+each write to begin a loss, drawn from `mac-sync-seed`. That the frame
+filter (+0x4) behaves alike is assumed; no other register does it here.
+A MAC that missed only the speed bit would stay at 10 Mbit/s on a 100 Mbit/s
+link; on the board that may be some of the 13, while here frames still pass.
+
 ## The A1 as a network and SMP guest
 
 The A1's XGMAC (0x130b0000, dwxgmac2) takes a received frame only while

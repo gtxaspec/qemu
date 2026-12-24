@@ -1081,6 +1081,106 @@ static void test_te_re(void)
     qtest_quit(qts);
 }
 
+/* a set-up in three writes in a row, TE, RE and the rest one after another */
+static void sync_run(QTestState *qts, const Setup *su, const Frame *f)
+{
+    uint32_t cfg = CFG_DM | CFG_LM;
+
+    gmac_prepare(qts, su);
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 1);       /* no write before these */
+    qtest_writel(qts, DMA + DMA_BUS_MODE, 0x80);
+    qtest_writel(qts, DMA + DMA_RX_BASE, RXD);
+    qtest_writel(qts, DMA + DMA_TX_BASE, TXD);
+    put_addr(qts, 0, ME, 0);
+    qtest_writel(qts, DMA + DMA_CONTROL, DC_SR | DC_TSF);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg |= CFG_TE);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg |= CFG_RE);
+    tx_desc(qts, 0, f->d, f->len, TD_FS | TD_LS | TD_TER | TD_IC);
+    gmac_poll(qts);
+    /* taken or not, it reads back */
+    g_assert_cmphex(qtest_readl(qts, GMAC + MAC_CONFIG), ==, cfg);
+}
+
+/*
+ * The writes a MAC misses in a run of them, with "mac-sync-ns" to say what a
+ * run is: a T41LQ's driver found its interface dead that way until the value
+ * the register already read was written again.
+ */
+static void test_sync(void)
+{
+    QTestState *qts;
+    Setup su = { 0 };
+    unsigned dead_a = 0, dead_b = 0, good = 0;
+    uint32_t cfg;
+    Frame f;
+    Rx rx;
+
+    frame_eth(&f, ME, SRC, 0x88b5, 60);
+
+    /* by default none is missed, however close */
+    qts = new_gmac();
+    sync_run(qts, &su, &f);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 1);
+    qtest_quit(qts);
+
+    /* every write in a run missed */
+    qts = qtest_init("-machine ingenic-t31 -nic none "
+                     "-global ingenic-gmac.mac-sync-ns=1000");
+    sync_run(qts, &su, &f);
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, TD_OWN);
+    cfg = qtest_readl(qts, GMAC + MAC_CONFIG);
+    qtest_clock_step(qts, 999);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg);      /* still the run */
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, TD_OWN);
+    qtest_clock_step(qts, 1000);
+    qtest_writel(qts, GMAC + MAC_CONFIG, cfg);
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, 0);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 1);
+
+    /* the frame filter's writes alike */
+    frame_eth(&f, OTHER, SRC, 0x88b5, 60);
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, GMAC + MAC_FILTER, FF_PR);
+    g_assert_cmphex(qtest_readl(qts, GMAC + MAC_FILTER), ==, FF_PR);
+    tx_desc(qts, 0, f.d, f.len, TD_FS | TD_LS | TD_TER);
+    gmac_poll(qts);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 0);
+    qtest_clock_step(qts, 1000);
+    qtest_writel(qts, GMAC + MAC_FILTER, FF_PR);
+    tx_desc(qts, 0, f.d, f.len, TD_FS | TD_LS | TD_TER);
+    gmac_poll(qts);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 1);
+    qtest_quit(qts);
+
+    /* some runs, and in them from any write on: TE and RE lost, or RE */
+    frame_eth(&f, ME, SRC, 0x88b5, 60);
+    qts = qtest_init("-machine ingenic-t31 -nic none "
+                     "-global ingenic-gmac.mac-sync-ns=1000 "
+                     "-global ingenic-gmac.mac-sync-loss=300 "
+                     "-global ingenic-gmac.mac-sync-seed=7");
+    for (int i = 0; i < 100; i++) {
+        sync_run(qts, &su, &f);
+        rx_collect(qts, &su, &rx);
+        if (tx_status(qts, 0) & TD_OWN) {
+            g_assert_cmpint(rx.n, ==, 0);
+            dead_a++;
+        } else if (!rx.n) {
+            dead_b++;
+        } else {
+            good++;
+        }
+    }
+    g_assert_cmpint(dead_a, >, 10);
+    g_assert_cmpint(dead_b, >, 5);
+    g_assert_cmpint(good, >, 20);
+    qtest_quit(qts);
+}
+
 /* frames from the wire: padded to 60, FCS appended, filtered the same */
 static int wire_open(struct sockaddr_in *peer, int *qemu_port)
 {
@@ -1460,6 +1560,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-gmac/status", test_status);
     qtest_add_func("ingenic-gmac/close-first", test_close_first);
     qtest_add_func("ingenic-gmac/te-re", test_te_re);
+    qtest_add_func("ingenic-gmac/mac-sync", test_sync);
     qtest_add_func("ingenic-gmac/wire", test_wire);
     qtest_add_func("ingenic-gmac/riwt", test_riwt);
     qtest_add_func("ingenic-gmac/rx-wire", test_rx_wire);

@@ -292,6 +292,17 @@ it overlaps the loaded kernel image.
 The UARTs send and receive at the line rate the guest programs. With
 ``-global ingenic-uart.line-rate=off``, bytes move at once.
 
+An Ethernet MAC can miss one of several writes to its configuration
+register that follow closely, and the register still reads back as
+written. QEMU takes every write. To test a driver against it,
+``-global ingenic-gmac.mac-sync-ns=5000`` has the MAC miss each write that
+follows another to the same register (configuration or frame filter)
+within that many ns, and those after it until a pause that long.
+``-global ingenic-gmac.mac-sync-loss=7`` makes that a chance of 7 in 1000
+a write instead, drawn from ``-global ingenic-gmac.mac-sync-seed=<n>``.
+Whether the interface comes up is then up to the driver; an interface
+that is dead that way works once the register is written once more.
+
 Example - a T31 camera with its GC2053 sensor, its RTSP port forwarded
 to the host::
 

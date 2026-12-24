@@ -20,6 +20,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicGmacState, INGENIC_GMAC)
 #define INGENIC_GMAC_MAC_REGS   (0x1000 / 4)
 #define INGENIC_GMAC_DMA_REGS   (0x1000 / 4)
 #define INGENIC_GMAC_PHY_REGS   32
+#define INGENIC_GMAC_SYNC_REGS  2       /* MAC_CONFIG, MAC_FRAME_FILTER */
 
 struct IngenicGmacState {
     /*< private >*/
@@ -49,6 +50,15 @@ struct IngenicGmacState {
     uint32_t mac_regs[INGENIC_GMAC_MAC_REGS];
     uint32_t dma_regs[INGENIC_GMAC_DMA_REGS];
     uint16_t phy_regs[INGENIC_GMAC_PHY_REGS];
+
+    uint32_t mac_config;        /* what the MAC took of these two registers */
+    uint32_t mac_filter;
+    uint32_t sync_ns;           /* how close two writes make a run; 0 = never */
+    uint32_t sync_loss;         /* chance in 1000 a run's write is missed */
+    uint32_t sync_seed;
+    uint32_t sync_rand;
+    int64_t sync_last[INGENIC_GMAC_SYNC_REGS];
+    bool sync_missed[INGENIC_GMAC_SYNC_REGS];
 
     uint32_t tx_held;           /* a frame fetched while TE is off */
     uint32_t tx_len;            /* a frame in flight across descriptors */
