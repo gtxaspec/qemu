@@ -373,7 +373,7 @@ typedef struct HevcScratch {
     int16_t tmp[(32 + 7) * 32];
     uint8_t pred[32 * 32];
     int16_t res[32 * 32];
-    int32_t level[32 * 32];
+    int32_t level[32 * 32], dct[3][32 * 32];
 } HevcScratch;
 
 typedef struct HevcAn HevcAn;
@@ -1444,9 +1444,9 @@ enum { HEVC_TX_DCT, HEVC_TX_DST, HEVC_TX_SKIP, HEVC_TX_AUTO };
  * left, and then the decoder's residual from them in res. @tx: how the
  * block is transformed; @ts, for HEVC_TX_AUTO, says if it was skipped.
  */
-static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
-                       bool inter, int round, int scan_idx, int32_t *level,
-                       int tx, bool *ts)
+static bool hevc_quant_of(int16_t *res, const int32_t *dct, int log2, int qp,
+                          bool flat, bool sdh, bool inter, int round,
+                          int scan_idx, int32_t *level, int tx, bool *ts)
 {
     int n = 1 << log2, size = n * n;
     const uint8_t *m = inter && !flat ? tables.scale_inter[log2 - 2] :
@@ -1461,7 +1461,7 @@ static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
     bool any = false, dc_only = true;
 
     for (int i = 0; i < size && !any; i++) {
-        any = res[i] != 0;
+        any = dct || res[i] != 0;
     }
     if (!any) {
         memset(level, 0, size * sizeof(*level));
@@ -1510,6 +1510,8 @@ static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
             for (int i = 0; i < 16; i++) {
                 coef[i] = res[i] * (1 << HEVC_TS_SHIFT);
             }
+        } else if (dct) {
+            memcpy(coef, dct, size * sizeof(*coef));
         } else {
             hevc_fdct(res, log2, coef);
         }
@@ -1553,6 +1555,31 @@ static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
     }
     hevc_idct(d, log2, res);
     return true;
+}
+
+static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
+                       bool inter, int round, int scan_idx, int32_t *level,
+                       int tx, bool *ts)
+{
+    return hevc_quant_of(res, NULL, log2, qp, flat, sdh, inter, round,
+                         scan_idx, level, tx, ts);
+}
+
+/* Whether an inter block of these coefficients has a level at @round */
+static bool hevc_has_level(const int32_t *dct, int log2, int qp, bool flat,
+                           int round)
+{
+    const uint16_t *qc = flat ? tables.quant[1][qp % 6][log2 - 2] :
+                                tables.quant_inter[qp % 6][log2 - 2];
+    int qbits = 21 + qp / 6 - log2;
+    uint32_t top = 0;
+
+    for (int i = 0; i < 1 << (2 * log2); i++) {
+        uint32_t u = (uint32_t)abs(dct[i]) * qc[i];
+
+        top = MAX(top, u);
+    }
+    return top + ((uint64_t)round << (qbits - 9)) >= 1ull << qbits;
 }
 
 /*
@@ -3910,7 +3937,7 @@ typedef struct HevcProgress {
 } HevcProgress;
 
 /* CTBs a row goes on for between looks at the row above */
-#define HEVC_WAVE_BATCH 8
+#define HEVC_WAVE_BATCH 2
 
 typedef struct HevcWave {
     HevcEnc *e;
@@ -4407,6 +4434,12 @@ static void hevc_mc(HevcScratch *sc, const uint8_t *ref, int w, int h, int x0,
         iy - before + rows <= h) {
         src = ref + (size_t)(iy - before) * w + ix - before;
         ss = w;
+        if (!fx && !fy) {
+            for (int r = 0; r < bh; r++) {
+                memcpy(dst + r * ds, src + (r + before) * ss + before, bw);
+            }
+            return;
+        }
     } else {
         for (int r = 0; r < rows; r++) {
             const uint8_t *row = ref + (size_t)MIN(MAX(iy - before + r, 0),
@@ -5026,11 +5059,38 @@ struct HevcInter {
     uint8_t rec[3][32 * 32];    /* the planes' blocks, each n / sub wide */
 };
 
-/* Predict the block at @mv, add the residual when @res, and measure */
-static void hevc_inter_make_r(const HevcEnc *e, int x0, int y0, int log2,
-                              HevcMv mv, bool res, HevcInter *ic, int round)
+/* The m x m difference of @src and @pred, and the sums the levels hang on */
+static void hevc_diff(const uint8_t *restrict src, int stride,
+                      const uint8_t *restrict pred, int m, int16_t *restrict r,
+                      uint32_t *sad, uint32_t *ssd)
 {
-    int n = 1 << log2;
+    uint32_t a = 0, b = 0;
+
+    for (int y = 0; y < m; y++, src += stride, pred += m, r += m) {
+        for (int x = 0; x < m; x++) {
+            int16_t d = src[x] - pred[x];
+
+            r[x] = d;
+            a += abs(d);
+            b += d * d;
+        }
+    }
+    *sad = a;
+    *ssd = b;
+}
+
+/*
+ * Predict the block at @mv, add the residual when @res, and measure. Without
+ * p_level_round the levels are rounded as hevc_inter_round() has it; with it
+ * that only tells whether the block has any, and they are rounded by the other
+ */
+static void hevc_inter_find(const HevcEnc *e, int x0, int y0, int log2,
+                            HevcMv mv, bool res, HevcInter *ic, bool merge)
+{
+    int n = 1 << log2, round = hevc_inter_round(e->pic);
+    int last = e->pic->p_level_round ?: round;
+    bool flat = !e->pic->scaling_list, any = false, dct[3] = { false };
+    uint32_t ssd[3];
 
     ic->cbf = 0;
     ic->ssd = 0;
@@ -5038,30 +5098,32 @@ static void hevc_inter_make_r(const HevcEnc *e, int x0, int y0, int log2,
         int sub = i ? 2 : 1, m = n / sub, sz = log2 - !!i;
         int bx = x0 / sub, by = y0 / sub, stride = e->w / sub;
         const uint8_t *src = e->src[i] + by * e->src_stride[i] + bx;
+        int qpi = i ? e->qp_c[i - 1] : e->qp;
+        uint32_t sad;
+
+        hevc_mc(e->sc, e->ref[i], stride, e->h / sub, bx, by, m, m, mv.x, mv.y,
+                i ? 3 : 2, ic->rec[i], m);
+        hevc_diff(src, e->src_stride[i], ic->rec[i], m, e->sc->res, &sad,
+                  &ssd[i]);
+        if (res && !hevc_levels_vanish(sad, ssd[i], sz, qpi,
+                                       MAX(round, last))) {
+            hevc_fdct(e->sc->res, sz, e->sc->dct[i]);
+            dct[i] = true;
+            any |= hevc_has_level(e->sc->dct[i], sz, qpi, flat, round);
+        }
+    }
+    for (int i = 0; i < 3 && any; i++) {
+        int sub = i ? 2 : 1, m = n / sub, sz = log2 - !!i;
+        const uint8_t *src = e->src[i] + y0 / sub * e->src_stride[i] + x0 / sub;
         int16_t *r = e->sc->res;
         int32_t *level = e->sc->level;
         uint8_t *rec = ic->rec[i];
-        int qpi = i ? e->qp_c[i - 1] : e->qp;
-        uint32_t sad = 0, ssd = 0;
-        bool cbf;
+        uint32_t sad;
 
-        hevc_mc(e->sc, e->ref[i], stride, e->h / sub, bx, by, m, m, mv.x, mv.y,
-                i ? 3 : 2, rec, m);
-        for (int y = 0; y < m; y++) {
-            for (int x = 0; x < m; x++) {
-                int d = src[y * e->src_stride[i] + x] - rec[y * m + x];
-
-                r[y * m + x] = d;
-                sad += abs(d);
-                ssd += d * d;
-            }
-        }
-        cbf = res && !hevc_levels_vanish(sad, ssd, sz, qpi, round) &&
-              hevc_quant(r, sz, qpi, !e->pic->scaling_list,
-                         e->syn->sign_hiding, true, round, 0, level,
-                         HEVC_TX_DCT, NULL);
-        if (!cbf) {
-            ic->ssd += ssd;
+        if (!dct[i] || !hevc_quant_of(r, e->sc->dct[i], sz,
+                                      i ? e->qp_c[i - 1] : e->qp, flat,
+                                      e->syn->sign_hiding, true, last, 0,
+                                      level, HEVC_TX_DCT, NULL)) {
             continue;
         }
         ic->cbf |= 1 << i;
@@ -5069,34 +5131,22 @@ static void hevc_inter_make_r(const HevcEnc *e, int x0, int y0, int log2,
             ic->level[i][k] = level[k];
             rec[k] = MIN(MAX(rec[k] + r[k], 0), 255);
         }
-        for (int y = 0; y < m; y++) {
-            for (int x = 0; x < m; x++) {
-                int d = src[y * e->src_stride[i] + x] - rec[y * m + x];
+        hevc_diff(src, e->src_stride[i], rec, m, r, &sad, &ssd[i]);
+    }
+    if (ic->cbf && merge && e->pic->p_level_round && e->pic->p_chroma_skip &&
+        !(ic->cbf & 6)) {
+        int big = 0;
 
-                ic->ssd += d * d;
-            }
+        for (int k = 0; k < 1 << (2 * log2); k++) {
+            big |= abs(ic->level[0][k]) > 1;
+        }
+        if (!big) {
+            hevc_inter_find(e, x0, y0, log2, mv, false, ic, false);
+            return;
         }
     }
-}
-
-static void hevc_inter_find(const HevcEnc *e, int x0, int y0, int log2,
-                            HevcMv mv, bool res, HevcInter *ic, bool merge)
-{
-    hevc_inter_make_r(e, x0, y0, log2, mv, res, ic,
-                      hevc_inter_round(e->pic));
-    if (res && ic->cbf && e->pic->p_level_round) {
-        hevc_inter_make_r(e, x0, y0, log2, mv, res, ic,
-                          e->pic->p_level_round);
-        if (merge && e->pic->p_chroma_skip && !(ic->cbf & 6)) {
-            int big = 0;
-
-            for (int k = 0; k < 1 << (2 * log2); k++) {
-                big |= abs(ic->level[0][k]) > 1;
-            }
-            if (!big) {
-                hevc_inter_make_r(e, x0, y0, log2, mv, false, ic, 0);
-            }
-        }
+    for (int i = 0; i < 3; i++) {
+        ic->ssd += ssd[i];
     }
 }
 
