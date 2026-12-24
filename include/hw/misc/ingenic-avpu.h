@@ -215,8 +215,7 @@ typedef struct IngenicAvpuPic {
     bool h264_search;
     bool h264_fast;
     /*
-     * H.265 P pictures: search for motion as a T31 does (the coding on the
-     * calling thread, the whole-sample search on the threads); else a block
+     * H.265 P pictures: search for motion as a T31 does; else a block
      * is skipped, intra or merged with the last picture with a residual.
      * The property is h265-motion, "search", "fast" (h265_fast as well: a
      * walk in place of the whole-sample scan) or "off" (the default). The

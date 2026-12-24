@@ -98,18 +98,21 @@ static const uint32_t idr_w[5] = { 0x91700c11, 0xc010ad50, 0x211e0000,
 static const uint32_t p_w[5] = { 0x91700c11, 0xc090ad50, 0x111e0000,
                                  0x00083f1f, 0xf8048000 };
 
-/* One job of the picture at @pic (ROWS of NV12): the stream, and the records */
-static size_t encode(QTestState *qts, const uint8_t *pic, const uint32_t w5[5],
-                     uint8_t *out, uint32_t *mv)
+/*
+ * One job of the picture at @pic (@rows of NV12): the stream, and of the top
+ * ROWS the records
+ */
+static size_t encode_rows(QTestState *qts, const uint8_t *pic, int rows,
+                          const uint32_t w5[5], uint8_t *out, uint32_t *mv)
 {
     g_autofree uint32_t *w = g_new0(uint32_t, 0x1000 / 4);
-    size_t ysize = (size_t)WIDTH * ROWS;
+    size_t ysize = (size_t)WIDTH * rows;
     uint32_t len;
 
     qtest_memwrite(qts, SRC_Y, pic, ysize);
     qtest_memwrite(qts, SRC_C, pic + ysize, ysize / 2);
     w[0] = w5[0];
-    w[1] = (WIDTH / 8 - 1) | (ROWS / 8 - 1) << 12;
+    w[1] = (WIDTH / 8 - 1) | (rows / 8 - 1) << 12;
     w[2] = w5[1];
     w[3] = w5[2];
     w[4] = w5[3];
@@ -143,6 +146,12 @@ static size_t encode(QTestState *qts, const uint8_t *pic, const uint32_t w5[5],
         }
     }
     return len;
+}
+
+static size_t encode(QTestState *qts, const uint8_t *pic, const uint32_t w5[5],
+                     uint8_t *out, uint32_t *mv)
+{
+    return encode_rows(qts, pic, ROWS, w5, out, mv);
 }
 
 /* The unit of macroblock row @rr and column @cc: records go by CTB, in Z */
@@ -321,21 +330,21 @@ static void test_lattice(const void *data)
  * scan does, and the streams are nowhere near as long as with the search off
  */
 #define TEX_W           (WIDTH + 64)
-#define TEX_H           (ROWS + 64)
 
-static void texture_pic(uint8_t *pic, int dx, int dy)
+static void texture_pic(uint8_t *pic, int rows, int dx, int dy)
 {
-    g_autofree uint32_t *sum = g_new0(uint32_t, (TEX_W + 1) * (TEX_H + 1));
+    int th = rows + 64;
+    g_autofree uint32_t *sum = g_new0(uint32_t, (TEX_W + 1) * (th + 1));
 
     /* sums of all above and to the left */
-    for (int y = 0; y < TEX_H; y++) {
+    for (int y = 0; y < th; y++) {
         for (int x = 0; x < TEX_W; x++) {
             sum[(y + 1) * (TEX_W + 1) + x + 1] = noise(x, y) +
                 sum[y * (TEX_W + 1) + x + 1] + sum[(y + 1) * (TEX_W + 1) + x] -
                 sum[y * (TEX_W + 1) + x];
         }
     }
-    for (int y = 0; y < ROWS; y++) {
+    for (int y = 0; y < rows; y++) {
         for (int x = 0; x < WIDTH; x++) {
             const uint32_t *a = &sum[(y + dy + 20) * (TEX_W + 1) + x + dx + 20];
             const uint32_t *b = a + 9 * (TEX_W + 1);
@@ -344,7 +353,7 @@ static void texture_pic(uint8_t *pic, int dx, int dy)
             pic[y * WIDTH + x] = CLAMP(128 + (mean - 124) * 8, 16, 235);
         }
     }
-    memset(pic + WIDTH * ROWS, 128, WIDTH * ROWS / 2);
+    memset(pic + WIDTH * rows, 128, WIDTH * rows / 2);
 }
 
 static void test_fast(void)
@@ -361,10 +370,10 @@ static void test_fast(void)
                                       "ingenic-avpu.h265-motion=%s",
                                       motion[m]);
 
-        texture_pic(pic, 0, 0);
+        texture_pic(pic, ROWS, 0, 0);
         encode(qts, pic, idr_w, out, NULL);
         for (int k = 1; k <= 3; k++) {
-            texture_pic(pic, 6 * k, -2 * k);
+            texture_pic(pic, ROWS, 6 * k, -2 * k);
             len[m] += encode(qts, pic, p_w, out, m ? mv : NULL);
             for (int u = 0; m && u < UNITS; u++) {
                 hit[m] += mv[u * 4] == want;
@@ -377,6 +386,44 @@ static void test_fast(void)
     g_assert_cmpuint(len[1] * 4, <, len[0]);
     g_assert_cmpuint(len[1] * 10, <=, len[2] * 13);
     g_assert_cmpint(hit[1] * 10, >=, hit[2] * 9);
+}
+
+/*
+ * The rows a picture's search codes ahead on other threads do not show: a
+ * picture large enough for them, the texture on the move with noise in a
+ * part of it that is new in each, is the same stream on any number
+ */
+#define BIG_ROWS        352
+
+static void test_threads(const void *data)
+{
+    static const int threads[] = { 1, 2, 4, 7 };
+    const char *motion = data;
+    g_autofree uint8_t *pic = g_malloc(WIDTH * BIG_ROWS * 3 / 2);
+    uint8_t out[ROOM];
+    uint32_t crc[4] = { 0 };
+
+    for (int t = 0; t < 4; t++) {
+        QTestState *qts = qtest_initf("-machine ingenic-t31 -global "
+                                      "ingenic-avpu.h265-motion=%s -global "
+                                      "ingenic-avpu.h265-threads=%d",
+                                      motion, threads[t]);
+
+        for (int k = 0; k <= 4; k++) {
+            size_t n;
+
+            texture_pic(pic, BIG_ROWS, 5 * k, -3 * k);
+            for (int y = 96; y < 192; y++) {
+                for (int x = 200; x < 360; x++) {
+                    pic[y * WIDTH + x] = noise(x + 977 * k, y);
+                }
+            }
+            n = encode_rows(qts, pic, BIG_ROWS, k ? p_w : idr_w, out, NULL);
+            crc[t] = crc[t] * 31 + crc32_le(out, n);
+        }
+        qtest_quit(qts);
+        g_assert_cmphex(crc[t], ==, crc[0]);
+    }
 }
 
 int main(int argc, char **argv)
@@ -405,5 +452,11 @@ int main(int argc, char **argv)
         qtest_add_data_func(p, &lcases[i], test_lattice);
     }
     qtest_add_func("ingenic/avpu/el150/h265-motion/fast", test_fast);
+    qtest_add_data_func("ingenic/avpu/el150/h265-motion/threads-off", "off",
+                        test_threads);
+    qtest_add_data_func("ingenic/avpu/el150/h265-motion/threads-fast", "fast",
+                        test_threads);
+    qtest_add_data_func("ingenic/avpu/el150/h265-motion/threads-search",
+                        "search", test_threads);
     return g_test_run();
 }
