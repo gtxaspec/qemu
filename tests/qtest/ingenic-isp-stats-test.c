@@ -1600,6 +1600,9 @@ static void t32_grid_tables(QTestState *qts, const uint8_t w[15],
     }
 }
 
+/* its bits rise in steps, 2 ms apart as no one serves them */
+#define T32_STEPS       20000000
+
 /*
  * The T32's AWB block (tisp_awb_set_hardware_param): 15x15 zones of 42x23
  * quads and the white region of a GC2053's tuning file for the T31. After 8
@@ -1634,7 +1637,7 @@ static void t32_awb_sums(const char *model, const char *props,
     t41_wr(qts, 0x16088, 3);
     t41_wr(qts, 0x16010, 1);
     t41_wr(qts, 0x80010, 1);                    /* VIC start */
-    qtest_clock_step(qts, T41_SEC);
+    qtest_clock_step(qts, T41_SEC + T32_STEPS);
     g_assert_cmphex(t41_rd(qts, 0x30028) & BIT(3), ==, BIT(3));
     idx = t41_rd(qts, 0x1608c);
     g_assert_cmpuint(idx, <, 4);
@@ -1735,7 +1738,7 @@ static void t32_grid(const char *variant, const uint8_t *w, unsigned ncols,
     t41_wr(qts, 0x16088, 3);
     t41_wr(qts, 0x16010, 1);
     t41_wr(qts, 0x80010, 1);
-    qtest_clock_step(qts, T41_SEC);
+    qtest_clock_step(qts, T41_SEC + T32_STEPS);
     g_assert_cmphex(t41_rd(qts, 0x30028) & BIT(3), ==, BIT(3));
     idx = t41_rd(qts, 0x1608c);
     g_assert_cmpuint(idx, <, 4);
@@ -1928,7 +1931,7 @@ static void t32_ae_frame(QTestState *qts, uint32_t *z, uint32_t *h)
 {
     uint32_t idx;
 
-    qtest_clock_step(qts, T41_SEC);
+    qtest_clock_step(qts, T41_SEC + T32_STEPS);
     g_assert_cmphex(t41_rd(qts, 0x30028) & BIT(4), ==, BIT(4));
     idx = t41_rd(qts, 0x1708c);
     t41_read(qts, T32_AE_Z + extract32(idx, 4, 2) * 0x1000, z, 1024);

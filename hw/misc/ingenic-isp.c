@@ -210,9 +210,9 @@
  *   A VIC's status (bit 0: frame done, bit 4 on the T40: frame start) is
  *   masked by VIC_INT_MSK and cleared through VIC_INT_CLR. All of a
  *   frame's bits rise together as it is made, but on a T31 its end's, a
- *   period later, and on a T40 and a T41 all in steps (see
- *   ingenic_t31_isp_steps and its like). A T40's second pipeline raises
- *   its own together.
+ *   period later, and on a T32, a T40 and a T41 all in steps
+ *   (see ingenic_t31_isp_steps and its like). A T40's second pipeline
+ *   raises its own together, as a T32 does with several sensors.
  *
  * - The T32, T40 and T41 drivers request the ISP idle through 0x200 bit 0
  *   before they reconfigure, and spin until 0x204 bit 0 says so; frames
@@ -489,6 +489,16 @@ typedef struct IngenicIspBusy {
     uint32_t bits;
 } IngenicIspBusy;
 
+/* An AF block; see isp_stats_t31() */
+typedef struct IngenicIspAf {
+    uint32_t irq;                   /* its bit in the core's word */
+    hwaddr grid, cols, rows;        /* its zones: number, first, sizes */
+    hwaddr bright;
+    hwaddr count, bufs, last;       /* its buffers */
+    hwaddr frame;                   /* T32: the frame's number, and its own */
+                                    /* sizes and records */
+} IngenicIspAf;
+
 /*
  * Tiziano's AE and AWB statistics, as the T23's and T31's ISP cores and
  * Zeratul's RISC-V firmware unpack them (tisp_ae0_get_statistics,
@@ -623,13 +633,25 @@ typedef struct IngenicIspStats {
     hwaddr sec;                     /* pipeline 1's blocks, this far up */
     bool older;                     /* T21: its histogram, AWB zones, tags */
     bool tagged;                    /* T31, T40: AE counts the frames' tags */
-    bool t31;                       /* T31: its ADR, defog and AF blocks */
+    const IngenicIspAf *af;         /* the T31's kind */
+    bool t31;                       /* T31: its ADR and defog blocks */
     bool t41;                       /* T41: its AF, GSM, LCE, ADR, defog */
                                     /* and TMO blocks */
     bool t33_defog;                 /* T33 / T32 Pro: defog sums, bit 10 */
     bool t40;                       /* T40: the T41's bar TMO, and zones */
                                     /* written row by row */
 } IngenicIspStats;
+
+static const IngenicIspAf ingenic_t31_isp_af = {
+    .irq = BIT(31), .grid = 0xb804, .cols = 0xb808, .rows = 0xb818,
+    .bright = 0xb828, .count = 0xb8b8, .bufs = 0xb8a8, .last = 0xb8bc,
+};
+
+static const IngenicIspAf ingenic_t32_isp_af = {
+    .irq = BIT(6), .grid = 0x18040, .cols = 0x18044, .rows = 0x18064,
+    .bright = 0x18074, .count = 0x18118, .bufs = 0x18108, .last = 0x1811c,
+    .frame = 0x18120,
+};
 
 static const IngenicIspStats ingenic_isp_stats = {
     .size = 0x004, .ae = 0xa000, .awb = 0xb000,
@@ -641,7 +663,7 @@ static const IngenicIspStats ingenic_t31_isp_stats = {
     .size = 0x004, .ae = 0xa000, .awb = 0xb000,
     .int_ae_zones = BIT(26), .int_ae_hist = BIT(27), .int_awb = BIT(30),
     .sum_bits = 21, .count_bits = 13, .hist_ir = true,
-    .tagged = true, .t31 = true,
+    .tagged = true, .t31 = true, .af = &ingenic_t31_isp_af,
 };
 
 static const IngenicIspStats ingenic_t21_isp_stats = {
@@ -674,6 +696,7 @@ static const IngenicIspStats ingenic_t32_isp_stats = {
     .int_ae_zones = BIT(4), .int_ae_hist = BIT(5), .int_awb = BIT(3),
     .sum_bits = 22, .count_bits = 14,
     .head = 8, .hist_pairs = true,
+    .af = &ingenic_t32_isp_af,
 };
 
 static const IngenicIspStats ingenic_t33_isp_stats = {
@@ -697,14 +720,15 @@ typedef struct IngenicIspTick {
 } IngenicIspTick;
 
 /*
- * A point of a frame at which a T41 raises interrupt bits: of its core's
- * word, its modules', its DMAs' and its VIC's, so long after the last
+ * A point of a frame at which an ISP raises interrupt bits: of its core's
+ * word, its modules', its DMAs', its VIC's and, where they have one of their
+ * own, its channels' done, so long after the last
  */
 typedef struct IngenicIspStep {
-    uint32_t core, tick, dma, vic;
-    uint8_t lines;                  /* the sensor's */
+    uint32_t core, tick, dma, vic, done;
+    int16_t lines;                  /* the sensor's */
     uint8_t blank;                  /* percent of its blanking */
-    uint8_t rows;                   /* the core's (isp_step_row()) */
+    int16_t rows;                   /* the core's (isp_step_row()) */
     int16_t us;
 } IngenicIspStep;
 
@@ -2197,6 +2221,45 @@ static const IngenicIspLayout ingenic_t23_isp_layout = {
 #define T32_WB_R 0x6040
 #define T32_WB_B 0x6044
 
+/*
+ * A T32LQ (sc4336p, 2560x1440) with the status words noted at the entry of
+ * each of its handlers' runs, and polled every 2 us with a run held up, at
+ * three ISP clocks. From the VIC's frame done on, in the core's rows (2660
+ * ISP clocks at each of 150, 200 and 300 MHz):
+ *
+ *   0   24 (the core's input ends), module 2
+ *   2   module 7
+ *   5   6 (AF)
+ *   7   4, 5 (AE), 3 (AWB), modules 4, 5, 8, 28, 29
+ *   10  9 (TMO)
+ *   14  modules 11 to 17
+ *   25  8 (LCE), modules 18, 31; up to 30 the modules' others
+ *   32  0 (frame end), module 25
+ *
+ * and 20 us after that, whatever the ISP's clock, the channels' done with
+ * module 1. The VIC's frame start comes 3 lines of the sensor before the next
+ * frame's first, 20 with module 0 four and a half after it. These are the
+ * steps as the driver's handler finds them at 200 and 300 MHz. It counts 6.6
+ * core interrupts a frame with a streamer and 8.5 with an idle CPU: LSF's 30
+ * and TMO's 31 come some 0.7 ms after it has started those blocks again on 8
+ * and 9, and are not raised here, nor are those two, which come with others:
+ * neither block's data is modelled.
+ */
+#define T32_CHANS_DONE      0x7
+#define T32_CORE_START      BIT(20)
+
+static const IngenicIspStep ingenic_t32_isp_steps[] = {
+    { .vic = VIC_INT_FRAME_DONE },
+    { .core = BIT(24), .tick = BIT(2) | BIT(7), .rows = 2 },
+    { .core = BIT(6), .rows = 3 },
+    { .core = BIT(3) | BIT(4) | BIT(5), .tick = 0x30000130, .rows = 5 },
+    { .core = (uint32_t)~(BIT(24) | 0x78 | T32_CORE_START),
+      .tick = 0xcffffe4a, .dma = ~0u, .done = T32_CHANS_DONE,
+      .rows = 22, .us = 20 },
+    { .vic = BIT(4), .blank = 100, .lines = -3, .rows = -32, .us = -20 },
+    { .core = T32_CORE_START, .tick = BIT(0), .lines = 4 },
+};
+
 static const IngenicIspLayout ingenic_t32_isp_layout = {
     .coef = &ingenic_t32_isp_coef,
     .desc = "Ingenic T32 ISP and VIC",
@@ -2206,7 +2269,12 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
           .done_en = 0x30030, .done_sta = 0x30038, .done_clr = 0x30034,
           .ch_en = 0xf0040, .ch = 0xf0100, .busy = 0xf0054 },
     },
-    .int_frame_end = BIT(0),
+    .int_frame_start = T32_CORE_START,
+    .int_frame_end = BIT(0) | BIT(24),
+    .steps = ingenic_t32_isp_steps,
+    .nsteps = ARRAY_SIZE(ingenic_t32_isp_steps),
+    .step_start = T32_CORE_START,
+    .step_chans = T32_CHANS_DONE,
     T32_VICS,
     .core_kick = 0x0002c,
     .idle = 0x204,
@@ -2917,6 +2985,9 @@ static uint32_t isp_pop(uint32_t *fifo, uint32_t *rd, uint32_t *n)
 static void isp_raise(IngenicIspState *s, hwaddr off, uint32_t bits);
 static bool isp_step_take(IngenicIspState *s, hwaddr off, uint32_t bits);
 static void isp_steps_start(IngenicIspState *s);
+static uint32_t isp_tick_bits(IngenicIspState *s, const IngenicIspTick *t,
+                              uint32_t bits);
+static bool isp_turns(IngenicIspState *s);
 static void isp_frame_size(IngenicIspState *s, uint32_t *w, uint32_t *h);
 static uint32_t isp_clock_khz(IngenicIspState *s, hwaddr cdr);
 static ImageSensorState *isp_vic_sensor(IngenicIspState *s, unsigned n);
@@ -3001,9 +3072,9 @@ static void isp_update(IngenicIspState *s)
             if (!isp_step_take(s, off, bits)) {
                 const IngenicIspLayout *l = isp_layout(s);
 
-                if (l->steps && off == l->tick.sta) {
+                if (l->steps && l->tick.sta && off == l->tick.sta) {
                     /* a second pipeline's, not yet held to their enables */
-                    bits &= R(l->tick.en);
+                    bits = isp_tick_bits(s, &l->tick, bits);
                 }
                 isp_raise(s, off, bits);
             }
@@ -3090,6 +3161,12 @@ static void isp_start_timer(void *opaque)
     isp_update(s);
 }
 
+static uint32_t isp_tick_bits(IngenicIspState *s, const IngenicIspTick *t,
+                              uint32_t bits)
+{
+    return t->gated ? bits & R(t->en) : bits;
+}
+
 static void isp_tick(IngenicIspState *s, const IngenicIspTick *t,
                      uint32_t bits)
 {
@@ -3097,14 +3174,22 @@ static void isp_tick(IngenicIspState *s, const IngenicIspTick *t,
         /* a step's bits meet their enables as they rise */
         bool now = !isp_layout(s)->steps || !s->txn;
 
-        isp_raise(s, t->sta, t->gated && now ? bits & R(t->en) : bits);
+        isp_raise(s, t->sta, now ? isp_tick_bits(s, t, bits) : bits);
     }
 }
 
+/* The status word of a step's bits @w; 0 if the layout has none */
 static hwaddr isp_step_reg(const IngenicIspLayout *l, unsigned w)
 {
     return w == 0 ? l->pipe[0].int_sta : w == 1 ? l->tick.sta :
-           w == 2 ? l->dma.sta : l->vic + l->vic_int->sta;
+           w == 2 ? l->dma.sta : w == 3 ? l->vic + l->vic_int->sta :
+           l->pipe[0].done_sta;
+}
+
+/* A VIC's bits of every frame */
+static uint32_t isp_vic_bits_frame(const IngenicIspLayout *l)
+{
+    return VIC_INT_FRAME_DONE | l->vic_frame_start;
 }
 
 /* A frame's bits that wait for its steps; false: they rise at once */
@@ -3112,7 +3197,7 @@ static bool isp_step_take(IngenicIspState *s, hwaddr off, uint32_t bits)
 {
     const IngenicIspLayout *l = isp_layout(s);
 
-    if (s->frame_vic) {
+    if (s->frame_vic || s->step_whole || (l->vic_turns && isp_turns(s))) {
         return false;
     }
     if (l->steps && l->late_done) {
@@ -3132,8 +3217,7 @@ static bool isp_step_take(IngenicIspState *s, hwaddr off, uint32_t bits)
     for (unsigned w = 0; l->steps && w < ARRAY_SIZE(s->step_new); w++) {
         if (off == isp_step_reg(l, w)) {
             /* the VIC's errors do not wait */
-            uint32_t now = w == 3 ? bits & ~(VIC_INT_FRAME_DONE |
-                                             l->vic_frame_start) : 0;
+            uint32_t now = w == 3 ? bits & ~isp_vic_bits_frame(l) : 0;
 
             s->step_new[w] |= bits & ~now;
             isp_raise(s, off, now);
@@ -3149,14 +3233,15 @@ static void isp_step_raise(IngenicIspState *s, const uint32_t *bits)
 
     isp_raise(s, isp_step_reg(l, 0), l->step_gated ?
               bits[0] & R(l->pipe[0].int_en) : bits[0]);
-    isp_raise(s, isp_step_reg(l, 1), bits[1] & R(l->tick.en));
-    isp_raise(s, isp_step_reg(l, 2), bits[2] & R(l->dma.en));
+    isp_raise(s, isp_step_reg(l, 1), isp_tick_bits(s, &l->tick, bits[1]));
+    isp_raise(s, isp_step_reg(l, 2), isp_tick_bits(s, &l->dma, bits[2]));
     isp_raise(s, isp_step_reg(l, 3), bits[3]);
+    isp_raise(s, isp_step_reg(l, 4), bits[4]);
 }
 
 /*
  * A row of the frame through the core: its width and 100 clocks of the ISP,
- * as measured at one width, 2560, on a T31X
+ * as measured at 2560 on a T31X and a T32LQ
  */
 static int64_t isp_step_row(IngenicIspState *s)
 {
@@ -3177,13 +3262,33 @@ static int64_t isp_step_after(IngenicIspState *s, unsigned n)
                t->blank * s->step_blank / 100, 0);
 }
 
-/* Whether step @n is so close behind the one before that they rise as one */
+/*
+ * Whether step @n is so close behind the one before that they rise as one;
+ * the VIC's never do: its line would be served after the core's
+ */
 static bool isp_step_near(IngenicIspState *s, unsigned n)
 {
     const IngenicIspLayout *l = isp_layout(s);
 
-    return l->step_near_us && n < l->nsteps &&
+    return l->step_near_us && n < l->nsteps && !l->steps[n].vic &&
+           !l->steps[n - 1].vic &&
            isp_step_after(s, n) < l->step_near_us * SCALE_US;
+}
+
+/* The time from a frame's first step to its channels' done */
+static int64_t isp_step_chans_after(IngenicIspState *s)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    int64_t t = 0;
+
+    for (unsigned n = 0; n < l->nsteps; n++) {
+        t += n ? isp_step_after(s, n) : 0;
+        if ((l->pipe[0].done_sta ? l->steps[n].done : l->steps[n].core) &
+            l->step_chans) {
+            return t;
+        }
+    }
+    return -1;
 }
 
 /*
@@ -3194,23 +3299,19 @@ static bool isp_step_near(IngenicIspState *s, unsigned n)
 static bool isp_step_chans_due(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
-    int64_t at;
+    int64_t after;
 
     if (s->steps_at < 0) {
         /* loaded: when the first came is no earlier than by the next */
         s->steps_at = s->step_at;
-        for (unsigned n = 1; n <= s->step && n < l->nsteps; n++) {
+        for (unsigned n = 1; n < l->nsteps &&
+                             (n <= s->step || isp_step_near(s, n)); n++) {
             s->steps_at -= isp_step_after(s, n);
         }
     }
-    at = s->steps_at;
-    for (unsigned n = 0; n < l->nsteps; n++) {
-        at += n ? isp_step_after(s, n) : 0;
-        if (l->steps[n].core & l->step_chans) {
-            return at <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        }
-    }
-    return false;
+    after = isp_step_chans_after(s);
+    return after >= 0 &&
+           s->steps_at + after <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
 /*
@@ -3248,14 +3349,30 @@ static void isp_ram_show(IngenicIspState *s, unsigned what)
     }
 }
 
+/*
+ * The T32's next IVDC frame, the last one's channels' done with a frame's
+ * steps: it starts a blank after them, as the core puts a frame's first line
+ * out as long after it comes in as its last (430 us on a T32LQ)
+ */
+static void isp_ivdc_start(IngenicIspState *s)
+{
+    for (unsigned n = 0; n < INGENIC_ISP_SENSORS; n++) {
+        if (s->ivdc_next & BIT(n)) {
+            s->ivdc_next &= ~BIT(n);
+            qemu_irq_pulse(s->ivdc_frame[n]);
+        }
+    }
+}
+
 /* The step a frame is at, and those near it: its bits rise */
 static void isp_step(IngenicIspState *s)
 {
     uint32_t chans = isp_step_chans_due(s) ? isp_layout(s)->step_chans : 0;
     const IngenicIspLayout *l = isp_layout(s);
-    uint32_t bits[4] = { s->step_bits[0] & chans };
+    unsigned cw = l->pipe[0].done_sta ? 4 : 0;
+    uint32_t bits[5] = { 0 };
 
-    s->step_bits[0] &= ~chans;
+    bits[cw] = s->step_bits[cw] & chans;
     do {
         const IngenicIspStep *t = &l->steps[s->step++];
 
@@ -3263,7 +3380,11 @@ static void isp_step(IngenicIspState *s)
         bits[1] |= s->step_bits[1] & t->tick;
         bits[2] |= s->step_bits[2] & t->dma;
         bits[3] |= s->step_bits[3] & t->vic;
+        bits[4] |= s->step_bits[4] & t->done;
     } while (isp_step_near(s, s->step));
+    for (unsigned w = 0; w < ARRAY_SIZE(bits); w++) {
+        s->step_bits[w] &= ~bits[w];
+    }
     if (l->stats->t40) {
         /* a T40XP's rise with the bits */
         isp_ram_show(s, (bits[0] & BIT(7) ? RAM_GSM : 0) |
@@ -3276,6 +3397,9 @@ static void isp_step(IngenicIspState *s)
     s->core_started |= (bits[0] & l->step_start) != 0;
     s->vic_started |= (bits[3] & l->vic_frame_start) != 0;
     isp_step_raise(s, bits);
+    if (bits[cw] & l->step_chans) {
+        isp_ivdc_start(s);
+    }
 }
 
 static void isp_step_next(IngenicIspState *s)
@@ -3340,6 +3464,8 @@ static void isp_step_poll(IngenicIspState *s)
 static void isp_steps_stop(IngenicIspState *s, bool vic)
 {
     memset(s->step_bits, 0, sizeof(s->step_bits[0]) * (vic ? 4 : 3));
+    s->step_bits[4] = 0;
+    s->ivdc_next = 0;
     s->ram_new = 0;
     s->core_started = false;
     if (vic) {
@@ -3357,8 +3483,8 @@ static void isp_steps_start(IngenicIspState *s)
 {
     const IngenicIspLayout *l = isp_layout(s);
     ImageSensorState *sensor;
-    uint32_t rate, lines, first[4] = { 0 };
-    int64_t period;
+    uint32_t rate, first[5] = { 0 };
+    int64_t period, lines;
 
     if (!l->steps || !(l->late_done ? s->step_new[0] & T31_FRAME_END :
                        s->step_new[3] & VIC_INT_FRAME_DONE)) {
@@ -3388,6 +3514,10 @@ static void isp_steps_start(IngenicIspState *s)
     rate = sensor ? image_sensor_line_rate(sensor, l->raw_part) : 0;
     period = sensor ? isp_period(s, sensor) : 0;
     lines = VIC(0, l->vic_size ?: VIC_SIZE) & 0xffff;
+    if (!rate && lines) {
+        /* its blanking is not known: as for the MSCA, 1/16 of a frame */
+        rate = lines * NANOSECONDS_PER_SECOND / MAX(period * 15 / 16, 1);
+    }
     s->step_line = rate ? NANOSECONDS_PER_SECOND / rate : 0;
     s->step_blank = MAX(period - lines * s->step_line, 0);
     s->step = 0;
@@ -8237,17 +8367,6 @@ static bool isp_push_late(IngenicIspState *s, unsigned p)
     return begins && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= begins;
 }
 
-/* The T32's next IVDC frame, once the last one's channels are out */
-static void isp_ivdc_start(IngenicIspState *s)
-{
-    for (unsigned n = 0; n < INGENIC_ISP_SENSORS; n++) {
-        if (s->ivdc_next & BIT(n)) {
-            s->ivdc_next &= ~BIT(n);
-            qemu_irq_pulse(s->ivdc_frame[n]);
-        }
-    }
-}
-
 /* Channel @n of pipeline @p takes a frame: false if it drops it */
 static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
                            uint32_t frame, unsigned p, unsigned n)
@@ -9092,6 +9211,12 @@ static void isp_awb_write_pairs(IngenicIspState *s, unsigned pipe,
  *   edges in a room. A flat picture gives 0, where a sensor's noise gives a
  *   T31X about 1% of a zone's luma sum.
  *
+ * A T32's AF (bit 6) is a T41's, with a head of 8 bytes and the last of a
+ * zone's 17 bytes put after the 16 of eight zones, or of a row's rest (a
+ * T32LQ's buffer, decoded as its driver does, holds the scene). Its zones
+ * are at 0x18040, their widths 9 bits a half; the head and 0x18120 hold the
+ * frame's number.
+ *
  * AE1 (0xa800) and the WDR block's (0x2000, 0x2680) write nothing on a T31X
  * whose sensor runs without WDR, nor do they here.
  */
@@ -9416,15 +9541,58 @@ static void isp_t31_sums(IngenicIspState *s, IspT31Sums *c, IspT31Zone *af,
     }
 }
 
+/* A T32's AF records: eight zones' 16 bytes, then the last byte of each */
+#define T32_AF_ZONES        8
+#define T32_AF_GROUP        34          /* words of eight zones */
+
+static void isp_t32_af_write(IngenicIspState *s, const IspT31Zone *af,
+                             unsigned cols, unsigned rows, uint32_t frame)
+{
+    const IngenicIspAf *a = isp_layout(s)->stats->af;
+    unsigned rem = cols % T32_AF_ZONES;
+    unsigned stride = cols / T32_AF_ZONES * T32_AF_GROUP +
+                      (rem ? rem * 4 + DIV_ROUND_UP(rem, 8) * 2 : 0);
+    uint32_t w[1024] = { frame & 0xffff };
+    hwaddr addr;
+
+    for (unsigned z = 0; z < rows * cols; z++) {
+        unsigned x = z % cols, k = x % T32_AF_ZONES;
+        uint32_t *gw = w + 2 + z / cols * stride +
+                       x / T32_AF_ZONES * T32_AF_GROUP;
+        unsigned last = MIN(cols - x + k, T32_AF_ZONES) * 128 + k * 8;
+        uint32_t bright = MIN(af[z][1], 0xffff);
+
+        /* scaled to a T31X's sums */
+        isp_stats_put(gw, k * 128, 23, MIN(af[z][4] * 23 >> 8, UINT32_MAX));
+        isp_stats_put(gw, k * 128 + 23, 23,
+                      MIN(af[z][5] * 5 >> 8, UINT32_MAX));
+        isp_stats_put(gw, k * 128 + 46, 23,
+                      MIN(af[z][2] * 20 >> 8, UINT32_MAX));
+        isp_stats_put(gw, k * 128 + 69, 23,
+                      MIN(af[z][3] * 9 >> 8, UINT32_MAX));
+        isp_stats_put(gw, k * 128 + 92, 24, MIN(af[z][0], UINT32_MAX));
+        isp_stats_put(gw, k * 128 + 116, 12, bright & 0xfff);
+        isp_stats_put(gw, last, 4, bright >> 12);
+    }
+    R(a->frame) = frame & 0xffff;
+    addr = isp_t31_next(s, a->count, a->bufs, a->last, true);
+    if (addr) {
+        isp_t31_dma(addr, w, MIN(2 + rows * stride, ARRAY_SIZE(w)));
+    }
+}
+
 static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
                              uint32_t fw, uint32_t fh, uint32_t tag)
 {
-    uint32_t af_grid = R(0xb804);
+    const IngenicIspAf *a = isp_layout(s)->stats->af;
+    bool t31 = isp_layout(s)->stats->t31;
+    uint32_t af_grid = R(a->grid);
     unsigned af_cols = MIN(af_grid >> 28, STATS_GRID_MAX);
     unsigned af_rows = MIN(extract32(af_grid, 12, 4), STATS_GRID_MAX);
     uint32_t af_x[STATS_GRID_MAX + 1] = { extract32(af_grid, 16, 12) };
     uint32_t af_y[STATS_GRID_MAX + 1] = { extract32(af_grid, 0, 12) };
-    uint32_t df_x[T31_DEFOG_COLS + 1], df_y[T31_DEFOG_ROWS + 1];
+    uint32_t df_x[T31_DEFOG_COLS + 1] = { 0 };
+    uint32_t df_y[T31_DEFOG_ROWS + 1] = { 0 };
     g_autofree int8_t *afc = g_malloc(fw), *afr = g_malloc(fh);
     g_autofree int8_t *dfc = g_malloc(fw), *dfr = g_malloc(fh);
     g_autofree IspT31Span *afs = g_new(IspT31Span, fw);
@@ -9438,32 +9606,39 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
     hwaddr addr;
 
     for (unsigned i = 0; i < af_cols; i++) {
-        af_x[i + 1] = af_x[i] + extract32(R(0xb808 + i / 4 * 4), i % 4 * 8, 8);
+        af_x[i + 1] = af_x[i] + (a->frame ?
+                      extract32(R(a->cols + i / 2 * 4), i % 2 * 16, 9) :
+                      extract32(R(a->cols + i / 4 * 4), i % 4 * 8, 8));
     }
     for (unsigned i = 0; i < af_rows; i++) {
-        af_y[i + 1] = af_y[i] + extract32(R(0xb818 + i / 4 * 4), i % 4 * 8, 8);
+        af_y[i + 1] = af_y[i] +
+                      extract32(R(a->rows + i / 4 * 4), i % 4 * 8, 8);
     }
-    for (unsigned i = 0; i <= T31_DEFOG_COLS; i++) {
+    for (unsigned i = 0; t31 && i <= T31_DEFOG_COLS; i++) {
         df_x[i] = extract32(R(0x5820 + i / 2 * 4), i % 2 * 16, 12);
     }
-    for (unsigned i = 0; i <= T31_DEFOG_ROWS; i++) {
+    for (unsigned i = 0; t31 && i <= T31_DEFOG_ROWS; i++) {
         df_y[i] = extract32(R(0x5800 + i / 2 * 4), i % 2 * 16, 12);
     }
     isp_t31_map(afc, fw, af_x, af_cols);
     isp_t31_map(afr, fh, af_y, af_rows);
-    isp_t31_map(dfc, fw, df_x, T31_DEFOG_COLS);
-    isp_t31_map(dfr, fh, df_y, T31_DEFOG_ROWS);
+    isp_t31_map(dfc, fw, df_x, t31 ? T31_DEFOG_COLS : 0);
+    isp_t31_map(dfr, fh, df_y, t31 ? T31_DEFOG_ROWS : 0);
     naf = isp_t31_spans(afc, fw, afs);
     ndf = isp_t31_spans(dfc, fw, dfs);
 
     isp_t31_sums(s, &(IspT31Sums){
         .pic = pic, .fw = fw, .fh = fh, .afc = afc, .afr = afr, .dfc = dfc,
         .dfr = dfr, .afs = afs, .dfs = dfs, .naf = naf, .ndf = ndf,
-        .af_cols = af_cols, .bright = extract32(R(0xb828), 8, 8),
+        .af_cols = af_cols, .bright = extract32(R(a->bright), 8, 8),
         .t0 = extract32(R(0x5b10), 0, 16), .t1 = R(0x5b10) >> 16,
     }, af, df);
 
-    for (unsigned i = 0; i < T31_DEFOG_ROWS * T31_DEFOG_COLS; i++) {
+    if (a->frame) {
+        isp_t32_af_write(s, af, af_cols, af_rows, tag);
+        return;
+    }
+    for (unsigned i = 0; t31 && i < T31_DEFOG_ROWS * T31_DEFOG_COLS; i++) {
         uint32_t *zw = w + 2 + i * 4;
         uint32_t red = MIN(df[i][0], 0xffffff);
 
@@ -9476,7 +9651,7 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
         isp_stats_put(zw, 112, 12, red >> 12);
     }
     w[T31_DEFOG_WORDS - 1] = tag;
-    addr = isp_t31_next(s, 0x5b80, 0x5b84, 0x5ba4, false);
+    addr = t31 ? isp_t31_next(s, 0x5b80, 0x5b84, 0x5ba4, false) : 0;
     if (addr) {
         isp_t31_dma(addr, w, T31_DEFOG_WORDS);
     }
@@ -9495,7 +9670,7 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
             isp_stats_put(zw, 126, 2, extract32(tag, z * 2, 2));
         }
     }
-    addr = isp_t31_next(s, 0xb8b8, 0xb8a8, 0xb8bc, true);
+    addr = isp_t31_next(s, a->count, a->bufs, a->last, true);
     if (addr) {
         isp_t31_dma(addr, aw, af_rows * af_cols * 4);
     }
@@ -9664,7 +9839,8 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
                           uint32_t frame)
 {
     const IngenicIspStats *st = isp_layout(s)->stats;
-    uint32_t tag = extract32(R(st->ae + 0x50), 8, 8);
+    uint32_t tag = st->af->frame ? frame : extract32(R(st->ae + 0x50), 8, 8);
+    bool defog = st->t31 && R(0x5b84);
     uint32_t fw, fh, bits = 0;
     g_autofree uint8_t *pic = NULL;
 
@@ -9672,7 +9848,7 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
     if (!fw || !fh) {
         return;
     }
-    if (R(0x4494)) {
+    if (st->t31 && R(0x4494)) {
         uint32_t qw = fw / 2 & ~1, qh = fh / 2 & ~1;
         const uint8_t *ref = isp_pic_ref(s, sensor, frame, qw, qh);
 
@@ -9686,7 +9862,7 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
         g_free(g_steal_pointer(&pic));
         bits |= BIT(18);
     }
-    if (R(0x5b84) || R(0xb8a8)) {
+    if (defog || R(st->af->bufs)) {
         const uint8_t *ref = isp_pic_ref(s, sensor, frame, fw, fh);
 
         if (!ref) {
@@ -9696,7 +9872,7 @@ static void isp_stats_t31(IngenicIspState *s, ImageSensorState *sensor,
             ref = pic;
         }
         isp_t31_defog_af(s, ref, fw, fh, tag);
-        bits |= (R(0x5b84) ? BIT(20) : 0) | (R(0xb8a8) ? BIT(31) : 0);
+        bits |= (defog ? BIT(20) : 0) | (R(st->af->bufs) ? st->af->irq : 0);
     }
     isp_raise(s, isp_layout(s)->pipe[0].int_sta, bits);
     if (isp_t31_wdr(s, sensor)) {
@@ -11071,7 +11247,7 @@ static void isp_stats(IngenicIspState *s, ImageSensorState *sensor,
                       uint32_t frame, unsigned pipe)
 {
     isp_stats_ae_awb(s, sensor, frame, pipe);
-    if (isp_layout(s)->stats->t31) {
+    if (isp_layout(s)->stats->af) {
         isp_stats_t31(s, sensor, frame);
     }
     if (isp_layout(s)->stats->t41 || isp_layout(s)->stats->t40) {
@@ -12425,7 +12601,10 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr)
         s->rdma_done[s->rdma_done_n++] = addr;
     }
     isp_tick(s, &l->dma, RAW_DMA_RDMA);
+    /* a T32's: no VIC takes it in, whose done the steps go by */
+    s->step_whole = l->raw32;
     isp_update(s);
+    s->step_whole = false;
 }
 
 /*
@@ -12451,7 +12630,7 @@ static void isp_vic_turn(IngenicIspState *s, IngenicIspVic *v,
     s->ipc_ready |= BIT(in);
     trace_ingenic_isp_frame(v->n, s->in_frame[in], 0, in);
     isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
-              l->vic_frame_start | VIC_INT_FRAME_DONE);
+              isp_vic_bits_frame(l));
     /* the switch turns to the other input once each frame, if it has one */
     if (isp_vic_two(s, v->n) && image_sensor_find(v->n + !v->sub * l->vics)) {
         v->sub = !v->sub;
@@ -12627,7 +12806,7 @@ static void isp_frame_run(IngenicIspVic *v)
     if (s->vic_closed & BIT(sensor->input)) {
         isp_raise(s, l->pipe[0].int_sta, BIT(28 + v->n));
         isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
-                  l->vic_frame_start | VIC_INT_FRAME_DONE);
+                  isp_vic_bits_frame(l));
         isp_update(s);
         timer_mod(v->timer, next);
         return;
@@ -12636,7 +12815,7 @@ static void isp_frame_run(IngenicIspVic *v)
         (!piped && !isp_turns(s)) ||
         isp_core_stopped(s, isp_period(s, sensor))) {
         isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
-                  l->vic_frame_start | VIC_INT_FRAME_DONE);
+                  isp_vic_bits_frame(l));
         isp_update(s);
         timer_mod(v->timer, next);
         return;
@@ -12650,7 +12829,7 @@ static void isp_frame_run(IngenicIspVic *v)
     if (isp_vpu_stalls(s)) {
         /* a T23N stalled so has INTC source 30, the VIC's, pending */
         isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
-                  l->vic_frame_start | VIC_INT_FRAME_DONE);
+                  isp_vic_bits_frame(l));
         isp_update(s);
         s->bus_hung = true;
         ingenic_soc_stall("ingenic-isp", "a frame reached the T23's core "
@@ -12660,7 +12839,7 @@ static void isp_frame_run(IngenicIspVic *v)
     trace_ingenic_isp_frame(v->n, v->frame, p, sensor->input);
     isp_core_frame(s, sensor, v->frame, v->n, p, waited);
     isp_raise(s, l->vic + v->n * l->vic_stride + l->vic_int->sta,
-              l->vic_frame_start | VIC_INT_FRAME_DONE);
+              isp_vic_bits_frame(l));
     if (!v->n) {
         s->chans_set = 0;
         s->ready_at = 0;
@@ -12670,7 +12849,10 @@ static void isp_frame_run(IngenicIspVic *v)
         trace_ingenic_isp_switch(s->vic_switch);
     }
     isp_update(s);
-    isp_ivdc_start(s);
+    if (!(s->step_bits[4] & l->step_chans)) {
+        /* else with the channels' done, see isp_step() */
+        isp_ivdc_start(s);
+    }
     /*
      * The next frame comes a period on, or at once after one that took the
      * host longer, but always late enough for the guest's CPUs: what this
@@ -14497,7 +14679,6 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->ivdc_held = 0;
     s->ivdc_unserved = 0;
     s->ch0_ivdc = false;
-    s->ivdc_next = 0;
     s->chans_set = 0;
     s->ready_at = 0;
     s->ready_by = 0;
@@ -14958,19 +15139,36 @@ static int isp_step_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ingenic_isp_step_sub = {
     .name = TYPE_INGENIC_ISP "/step",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = isp_step_post_load,
     .needed = isp_step_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(step_timer, IngenicIspState),
         VMSTATE_UINT32(step, IngenicIspState),
-        VMSTATE_UINT32_ARRAY(step_bits, IngenicIspState, 4),
+        VMSTATE_UINT32_SUB_ARRAY(step_bits, IngenicIspState, 0, 4),
         VMSTATE_INT64(step_at, IngenicIspState),
         VMSTATE_INT64(step_line, IngenicIspState),
         VMSTATE_INT64(step_blank, IngenicIspState),
         VMSTATE_BOOL(vic_started, IngenicIspState),
         VMSTATE_BOOL(core_started, IngenicIspState),
+        VMSTATE_UINT32_V(step_bits[4], IngenicIspState, 3),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool isp_ivdc_next_needed(void *opaque)
+{
+    return ((IngenicIspState *)opaque)->ivdc_next;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_ivdc_next_sub = {
+    .name = TYPE_INGENIC_ISP "/ivdc-next",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_ivdc_next_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ivdc_next, IngenicIspState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -15391,6 +15589,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_late_sub,
         &vmstate_ingenic_isp_start_sub,
         &vmstate_ingenic_isp_step_sub,
+        &vmstate_ingenic_isp_ivdc_next_sub,
         &vmstate_ingenic_isp_switch_sub,
         &vmstate_ingenic_isp_ready_sub,
         &vmstate_ingenic_isp_ivdc_sub,

@@ -9,6 +9,10 @@
  * buffer then came back after the next frame had begun, which had to do
  * without: with two buffers it lost every third frame.
  *
+ * The channels' done come 32 rows of the ISP's clock after the sensor's last
+ * line (446 us at 2560 wide and 200 MHz), the next IVDC frame a vertical
+ * blank after them: 1.25 to 1.36 ms on the T32LQ, whose blank is 1.33.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -24,11 +28,14 @@
 #define ISP_CH_EN       (ISP + 0xf0040)
 #define ISP_CH(n)       (ISP + 0xf0100 + (n) * 0x100)
 #define ISP_VIC         (ISP + 0x80010)
+#define ISP_VIC_MASK    (ISP + 0x801e8)
 #define IVDC            0x13100000
 #define INT_FRM_START   (1u << 17)
 #define HERA            0x13200000
 #define CPM_CLKGR0      0x10000020
 #define CPM_CLKGR1      0x10000028
+#define CPM_CPMPCR      0x10000014
+#define CPM_ISPCDR      0x10000080
 #define CPM_CIMCDR      0x10000090
 #define SRC_Y           0x00800000
 #define SRC_C           0x00820000
@@ -84,7 +91,9 @@ static bool ended(QTestState *qts)
 
 static void push(QTestState *qts, int n, uint32_t y, uint32_t uv)
 {
-    qtest_writel(qts, ISP_CH(n) + 0x04, SIZE << 16 | SIZE);
+    /* channel 0 goes over IVDC unscaled only */
+    qtest_writel(qts, ISP_CH(n) + 0x04, n ? SIZE << 16 | SIZE
+                                          : 2560 << 16 | LINES);
     qtest_writel(qts, ISP_CH(n) + 0x30, y);
     qtest_writel(qts, ISP_CH(n) + 0x50, uv);
 }
@@ -120,12 +129,18 @@ static QTestState *start(const char *args)
     qtest_writel(qts, CPM_CLKGR0, 0);
     qtest_writel(qts, CPM_CLKGR1, 0);
     qtest_writel(qts, CPM_CIMCDR, 0);
+    /* the ISP at 200 MHz, as the T32LQ's was */
+    qtest_writel(qts, CPM_CPMPCR, 0x06405109);
+    qtest_writel(qts, CPM_ISPCDR, 5);
+    qtest_writel(qts, ISP + 0x80, 2560 << 16 | LINES);
+    qtest_writel(qts, ISP + 0x80014, 2560 << 16 | LINES);
     qtest_writel(qts, IVDC + 0x10, LINES << 16);
     /* the line ring libimp sets up: 720 lines, two thirds of them Y */
     qtest_writel(qts, IVDC + 0x28, 0x26004c);
     qtest_writel(qts, IVDC + 0x30, 360 << 16 | 720);
     qtest_writel(qts, IVDC + 0x40, 0xffffffff);
-    qtest_writel(qts, ISP + 0x30030, 3);
+    /* nobody serves the VIC, for which the frame's next bits would wait */
+    qtest_writel(qts, ISP_VIC_MASK, 0xffffffff);
     qtest_writel(qts, ISP_CH_EN, 3);
     for (int i = 0; i < 4; i++) {
         push(qts, 0, 0x80000000, 0x81000000);
@@ -133,11 +148,11 @@ static QTestState *start(const char *args)
     push(qts, 1, SUB, SUB + 0x8000);
     push(qts, 1, SUB + 0x10000, SUB + 0x18000);
     qtest_writel(qts, ISP_VIC, 1);
-    for (int i = 0; !started(qts); i++) {
+    for (int i = 0; !sub_done(qts); i++) {
         g_assert_cmpint(i, <, 1000);
         qtest_clock_step(qts, MS / 10);
     }
-    g_assert_true(sub_done(qts));
+    g_assert_true(started(qts));
     return qts;
 }
 
@@ -157,8 +172,9 @@ static void test_order(void)
      */
     qtest_clock_step(qts, FRAME_NS - 5 * MS + MS / 10);
     g_assert_true(sub_done(qts));
+    qtest_clock_step(qts, BLANK_NS - MS / 5);
     g_assert_false(started(qts));
-    qtest_clock_step(qts, BLANK_NS);
+    qtest_clock_step(qts, MS / 5);
     g_assert_true(started(qts));
     g_assert_true(ended(qts));
     qtest_writel(qts, HERA + INTR_CLR, INTR_ENDF);

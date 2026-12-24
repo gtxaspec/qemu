@@ -170,7 +170,7 @@ static void test_one(void)
     /* one sensor: no turns, every frame goes through */
     qtest_clock_step(qts, 3 * FRAME_NS);
     core_frame(qts);
-    qtest_clock_step(qts, FRAME_NS + MS);
+    qtest_clock_step(qts, FRAME_NS + 20 * MS);
     g_assert_true(core_frame(qts));
     qtest_quit(qts);
 }

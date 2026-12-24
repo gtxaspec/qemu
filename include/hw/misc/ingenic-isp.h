@@ -253,11 +253,13 @@ struct IngenicIspState {
     unsigned raised_n;
     bool raising;                       /* isp_raise() takes effect */
     bool ending;                        /* T31: a frame's end raises its bits */
-    /* T31, T40, T41: the last frame's interrupts, which rise in steps */
+    /* the last frame's interrupts, where they rise in steps */
     QEMUTimer *step_timer;
     uint32_t step;                      /* the next one; past them: none */
-    uint32_t step_new[4];               /* the bits, core, modules, DMAs */
-    uint32_t step_bits[4];              /* and VIC: a new frame's, this one's */
+    uint32_t step_new[5];               /* the bits, core, modules, DMAs, */
+    uint32_t step_bits[5];              /* VIC and channels: a new frame's, */
+                                        /* this one's */
+    bool step_whole;                    /* a frame that has no steps */
     unsigned frame_vic;                 /* whose frame it is: 0's alone do */
     int64_t frame_at, step_at;          /* the new frame's time, the step's */
     int64_t steps_at;                   /* when the first of them came */
