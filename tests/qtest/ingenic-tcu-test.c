@@ -550,17 +550,18 @@ static void test_above(void)
 }
 
 /*
- * A T41NQ's and A1N's TCSR bit 23: the count passes TDFR, its full match as it
- * leaves it, and stands at 0xffff, a match each tick with TDFR 0xffff; a
- * TCNT write lands, and with the bit cleared the count rolls on to 0 and
- * wraps at TDFR again. A T31X's bit reads 0 and does nothing. A T32LQ's
- * reads back, but nothing shows it holds there, so its count wraps.
+ * A T41NQ's, A1N's and T32LQ's TCSR bit 23: the count passes TDFR, its full
+ * match as it leaves it, and stands at 0xffff, a match each tick with TDFR
+ * 0xffff; a TCNT write lands, and with the bit cleared the count rolls on to
+ * 0 and wraps at TDFR again. A T31X's bit reads 0 and does nothing. A T32
+ * Pro's is unmeasured: it reads back and its count wraps.
  */
 static void test_hold(void)
 {
     const uint32_t csr = CSR_GATED;
     static const char *const holders[] = { "-machine ingenic-t41",
-                                           "-machine ingenic-a1" };
+                                           "-machine ingenic-a1",
+                                           "-machine ingenic-t32" };
     QTestState *qts;
 
     for (int i = 0; i < ARRAY_SIZE(holders); i++) {
@@ -622,7 +623,9 @@ static void test_hold(void)
         qtest_quit(qts);
     }
 
-    qts = qtest_init("-machine ingenic-t32");
+    /* a T32 Pro is not measured: its bit reads back and holds nothing */
+    qts = qtest_init("-machine ingenic-t32 "
+                     "-global ingenic-t31.soc-variant=t32prozl");
     run_from(qts, CSR_GATED | 1u << 23, 0);
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==,
                     1u << 23);
@@ -635,9 +638,9 @@ static void test_hold(void)
 
 /*
  * What U-Boot read after 1.2 s of a channel on EXT/256 with TDFR 0x7fff
- * and TCSR bit 23 written: a T41LQ and an A1N hold at 0xffff with both
- * flags set and bit 23 reading back; a T31X and a T40XP read bit 23 as 0
- * and have wrapped (112500 counts, modulo 0x8000)
+ * and TCSR bit 23 written: a T41LQ, an A1N and a T32LQ hold at 0xffff with
+ * both flags set and bit 23 reading back; a T31X and a T40XP read bit 23
+ * as 0 and have wrapped (112500 counts, modulo 0x8000)
  */
 static void test_hold_u_boot(void)
 {
@@ -649,6 +652,7 @@ static void test_hold_u_boot(void)
     } parts[] = {
         { "-machine ingenic-t41", 0x00810024, 0x00810024, 0xffff },
         { "-machine ingenic-a1", 0x00810024, 0x00810024, 0xffff },
+        { "-machine ingenic-t32", 0x00810024, 0x00810024, 0xffff },
         { "-machine ingenic-t31", 0x00800024, 0x24, 112500 % 0x8000 },
         { "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
           0x00800024, 0x24, 112500 % 0x8000 },

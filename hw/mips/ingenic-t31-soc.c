@@ -1935,6 +1935,8 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
         if ((s->harb0_cpuid & 0xf) != 5) {
             qdev_prop_set_bit(DEVICE(&s->tcu), "flags-set-only", true);
+            /* and stands at 0xffff with TCSR bit 23 (U-Boot, 1.2 s) */
+            qdev_prop_set_bit(DEVICE(&s->tcu), "chn-hold", true);
         }
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
         /* a T32LQ's channels count only with TCSR's extra enable bits */
