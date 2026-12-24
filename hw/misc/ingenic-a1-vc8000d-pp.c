@@ -413,7 +413,9 @@ static void pp_plane_box(const PpAxis *h, const PpAxis *v, const PpPlane *p,
         uint8_t *out = dst + y * dst_stride;
 
         memset(acc, 0, ow * sizeof(*acc));
-        memset(early_acc, 0, n_parts * sizeof(*early_acc));
+        if (n_parts) {
+            memset(early_acc, 0, n_parts * sizeof(*early_acc));
+        }
         for (k = 0; k < s->n; k++) {
             uint32_t w = k == 0 ? s->w0 : k == s->n - 1 ? s->w1 : v->inv;
 
