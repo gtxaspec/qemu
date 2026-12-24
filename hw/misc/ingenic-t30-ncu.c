@@ -1292,12 +1292,15 @@ static const VMStateDescription vmstate_ingenic_t30_ncu_ctl = {
     }
 };
 
-/* A frame started and not yet run */
+/*
+ * A frame from memory started and not yet run; one from the line buffer
+ * waits for the ISP's end of it
+ */
 static int ingenic_t30_ncu_post_load(void *opaque, int version_id)
 {
     IngenicT30NcuState *s = opaque;
 
-    if (s->busy) {
+    if (s->busy && (R(NCU_FUN_CNTRL) & FUN_IN_DDR)) {
         qemu_bh_schedule(s->bh);
     }
     return 0;
