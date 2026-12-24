@@ -467,19 +467,28 @@ static void test_intc_line(void)
 }
 
 /*
- * A channel's prescaler, as a T31X's and a T41NQ's channels count EXTAL
- * against the kernel's clocksource: /1, /4, /16, /64, /256 and /1024 for
- * codes 0 to 5, /2 for 6 and 7. Bit 16 is what a T41 needs to count.
+ * The parts whose prescaler and run above TDFR were read at a U-Boot prompt
+ * (T31X, T40XP, T41LQ, A1N) or against the kernel's clocksource (T31X,
+ * T41NQ); the T32 is not read and takes the same
+ */
+static const char *const tcu_machines[] = {
+    "-machine ingenic-t31", "-machine ingenic-t32",
+    "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
+    "-machine ingenic-t41", "-machine ingenic-a1",
+};
+
+/*
+ * A channel's prescaler, as a T31X's, T40XP's, T41's and A1N's channels
+ * count EXTAL: /1, /4, /16, /64, /256 and /1024 for codes 0 to 5, /2 for 6
+ * and 7. Bit 16 is what a T32, T41 and A1 need to count.
  */
 static void test_prescale(void)
 {
     static const uint32_t counts[8] = {     /* in 1 ms */
         24000, 6000, 1500, 375, 93, 23, 12000, 12000,
     };
-    static const char *const machines[] = { "ingenic-t31", "ingenic-t41" };
-
-    for (int i = 0; i < ARRAY_SIZE(machines); i++) {
-        QTestState *qts = qtest_initf("-machine %s", machines[i]);
+    for (int i = 0; i < ARRAY_SIZE(tcu_machines); i++) {
+        QTestState *qts = qtest_init(tcu_machines[i]);
 
         for (unsigned code = 0; code < 8; code++) {
             qtest_writel(qts, TCU + TCU_TECR, 1);
@@ -524,10 +533,8 @@ static void tick_until(QTestState *qts, uint32_t cnt, uint32_t flags)
  */
 static void test_above(void)
 {
-    static const char *const machines[] = { "ingenic-t31", "ingenic-t41" };
-
-    for (int i = 0; i < ARRAY_SIZE(machines); i++) {
-        QTestState *qts = qtest_initf("-machine %s", machines[i]);
+    for (int i = 0; i < ARRAY_SIZE(tcu_machines); i++) {
+        QTestState *qts = qtest_init(tcu_machines[i]);
 
         run_from(qts, CSR_GATED, 0xfffd);
         g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCNT(0)), ==, 0xfffd);
@@ -543,7 +550,7 @@ static void test_above(void)
 }
 
 /*
- * A T41NQ's TCSR bit 23: the count passes TDFR, its full match as it
+ * A T41NQ's and A1N's TCSR bit 23: the count passes TDFR, its full match as it
  * leaves it, and stands at 0xffff, a match each tick with TDFR 0xffff; a
  * TCNT write lands, and with the bit cleared the count rolls on to 0 and
  * wraps at TDFR again. A T31X's bit reads 0 and does nothing. A T32LQ's
@@ -552,53 +559,68 @@ static void test_above(void)
 static void test_hold(void)
 {
     const uint32_t csr = CSR_GATED;
-    QTestState *qts = qtest_init("-machine ingenic-t41");
+    static const char *const holders[] = { "-machine ingenic-t41",
+                                           "-machine ingenic-a1" };
+    QTestState *qts;
 
-    run_from(qts, csr, 0);
-    tick_until(qts, 1, 0);
-    qtest_writel(qts, TCU + TCU_TCSR(0), csr | 1u << 23);
-    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==,
-                    1u << 23);
-    for (unsigned n = 2; n <= 8; n++) {
-        tick_until(qts, n, n > 3 ? 0x10000 : 0);
+    for (int i = 0; i < ARRAY_SIZE(holders); i++) {
+        qts = qtest_init(holders[i]);
+
+        run_from(qts, csr, 0);
+        tick_until(qts, 1, 0);
+        qtest_writel(qts, TCU + TCU_TCSR(0), csr | 1u << 23);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==,
+                        1u << 23);
+        for (unsigned n = 2; n <= 8; n++) {
+            tick_until(qts, n, n > 3 ? 0x10000 : 0);
+        }
+        tick_until(qts, 9, 0x10001);
+        tick_until(qts, 10, 0x10001);
+
+        /* a TCNT write lands; at 0xffff it stands, with no match */
+        qtest_writel(qts, TCU + TCU_TCNT(0), 0xfffe);
+        qtest_writel(qts, TCU + TCU_TFCR, 0x10001);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCNT(0)), ==, 0xfffe);
+        tick_until(qts, 0xffff, 0);
+        tick_until(qts, 0xffff, 0);
+        tick_until(qts, 0xffff, 0);
+
+        /* standing at TDFR 0xffff, the full match comes back each tick */
+        qtest_writel(qts, TCU + TCU_TDFR(0), 0xffff);
+        tick_until(qts, 0xffff, 1);
+        qtest_writel(qts, TCU + TCU_TFCR, 1);
+        tick_until(qts, 0xffff, 1);
+
+        /* cleared: on to 0, then wrapping at TDFR */
+        qtest_writel(qts, TCU + TCU_TDFR(0), 8);
+        qtest_writel(qts, TCU + TCU_TCSR(0), csr);
+        qtest_writel(qts, TCU + TCU_TFCR, 0x10001);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==,
+                        0);
+        tick_until(qts, 0, 0);
+        for (unsigned n = 1; n <= 8; n++) {
+            tick_until(qts, n, n > 3 ? 0x10000 : 0);
+        }
+        tick_until(qts, 0, 0x10001);
+        qtest_quit(qts);
     }
-    tick_until(qts, 9, 0x10001);
-    tick_until(qts, 10, 0x10001);
 
-    /* a TCNT write lands; at 0xffff it stands, with no match */
-    qtest_writel(qts, TCU + TCU_TCNT(0), 0xfffe);
-    qtest_writel(qts, TCU + TCU_TFCR, 0x10001);
-    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCNT(0)), ==, 0xfffe);
-    tick_until(qts, 0xffff, 0);
-    tick_until(qts, 0xffff, 0);
-    tick_until(qts, 0xffff, 0);
+    static const char *const readers[] = {
+        "-machine ingenic-t31",
+        "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
+    };
 
-    /* standing at TDFR 0xffff, the full match comes back each tick */
-    qtest_writel(qts, TCU + TCU_TDFR(0), 0xffff);
-    tick_until(qts, 0xffff, 1);
-    qtest_writel(qts, TCU + TCU_TFCR, 1);
-    tick_until(qts, 0xffff, 1);
-
-    /* cleared: on to 0, then wrapping at TDFR */
-    qtest_writel(qts, TCU + TCU_TDFR(0), 8);
-    qtest_writel(qts, TCU + TCU_TCSR(0), csr);
-    qtest_writel(qts, TCU + TCU_TFCR, 0x10001);
-    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==, 0);
-    tick_until(qts, 0, 0);
-    for (unsigned n = 1; n <= 8; n++) {
-        tick_until(qts, n, n > 3 ? 0x10000 : 0);
+    for (int i = 0; i < ARRAY_SIZE(readers); i++) {
+        qts = qtest_init(readers[i]);
+        run_from(qts, CSR_EXT | 1u << 23, 0);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==,
+                        0);
+        for (unsigned n = 1; n <= 8; n++) {
+            tick_until(qts, n, n > 3 ? 0x10000 : 0);
+        }
+        tick_until(qts, 0, 0x10001);
+        qtest_quit(qts);
     }
-    tick_until(qts, 0, 0x10001);
-    qtest_quit(qts);
-
-    qts = qtest_init("-machine ingenic-t31");
-    run_from(qts, CSR_EXT | 1u << 23, 0);
-    g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(0)) & 1u << 23, ==, 0);
-    for (unsigned n = 1; n <= 8; n++) {
-        tick_until(qts, n, n > 3 ? 0x10000 : 0);
-    }
-    tick_until(qts, 0, 0x10001);
-    qtest_quit(qts);
 
     qts = qtest_init("-machine ingenic-t32");
     run_from(qts, CSR_GATED | 1u << 23, 0);
@@ -609,6 +631,47 @@ static void test_hold(void)
     }
     tick_until(qts, 0, 0x10001);
     qtest_quit(qts);
+}
+
+/*
+ * What U-Boot read after 1.2 s of a channel on EXT/256 with TDFR 0x7fff
+ * and TCSR bit 23 written: a T41LQ and an A1N hold at 0xffff with both
+ * flags set and bit 23 reading back; a T31X and a T40XP read bit 23 as 0
+ * and have wrapped (112500 counts, modulo 0x8000)
+ */
+static void test_hold_u_boot(void)
+{
+    static const struct {
+        const char *args;
+        uint32_t csr;
+        uint32_t tcsr;
+        uint32_t tcnt;
+    } parts[] = {
+        { "-machine ingenic-t41", 0x00810024, 0x00810024, 0xffff },
+        { "-machine ingenic-a1", 0x00810024, 0x00810024, 0xffff },
+        { "-machine ingenic-t31", 0x00800024, 0x24, 112500 % 0x8000 },
+        { "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
+          0x00800024, 0x24, 112500 % 0x8000 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
+        QTestState *qts = qtest_init(parts[i].args);
+
+        qtest_writel(qts, TCU + TCU_TDFR(3), 0x7fff);
+        qtest_writel(qts, TCU + TCU_TDHR(3), 0x3fff);
+        qtest_writel(qts, TCU + TCU_TCNT(3), 0);
+        qtest_writel(qts, TCU + TCU_TCSR(3), parts[i].csr);
+        qtest_writel(qts, TCU + TCU_TESR, 1u << 3);
+        qtest_clock_step(qts, 1200000000);
+        qtest_writel(qts, TCU + TCU_TSSR, 1u << 3);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCSR(3)), ==,
+                        parts[i].tcsr);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TCNT(3)), ==,
+                        parts[i].tcnt);
+        g_assert_cmphex(qtest_readl(qts, TCU + TCU_TFR) & 0x80008, ==,
+                        0x80008);
+        qtest_quit(qts);
+    }
 }
 
 /* A channel at 24 MHz keeps count past the 768 s where ns times Hz wraps */
@@ -1165,6 +1228,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-tcu/prescale", test_prescale);
     qtest_add_func("ingenic-tcu/above", test_above);
     qtest_add_func("ingenic-tcu/hold", test_hold);
+    qtest_add_func("ingenic-tcu/hold-u-boot", test_hold_u_boot);
     qtest_add_func("ingenic-tcu/wdt", test_wdt);
     qtest_add_func("ingenic-tcu/wdt-wrap", test_wdt_wrap);
     qtest_add_func("ingenic-tcu/wdt-stop", test_wdt_stop);

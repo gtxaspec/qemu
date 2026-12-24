@@ -942,6 +942,8 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
     /* an A1N's channels count only with TCSR's extra enable bits */
     qdev_prop_set_uint32(DEVICE(&s->tcu), "tcsr-mask", 0x00fffffc);
     qdev_prop_set_bit(DEVICE(&s->tcu), "tcsr-gated", true);
+    /* stands at 0xffff with TCSR bit 23: read at a U-Boot prompt, 1.2 s */
+    qdev_prop_set_bit(DEVICE(&s->tcu), "chn-hold", true);
     /* and drops a write to TCNT while its channel is stopped */
     qdev_prop_set_uint32(DEVICE(&s->tcu), "stop-drops", 0x4);
     sysbus_realize(SYS_BUS_DEVICE(&s->tcu), &error_fatal);
