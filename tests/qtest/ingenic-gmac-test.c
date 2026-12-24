@@ -613,6 +613,8 @@ static void test_filter(void)
             0x88b5, false },
         { "SA match", ME, SRC, FF_SAF, 0, SRC, 1 << 6, 0x88b5, true, OK },
         { "SA mismatch", ME, SRC2, FF_SAF, 0, SRC, 1 << 6, 0x88b5, false },
+        { "SAF, no SA register", ME, SRC, FF_SAF, 0, NULL, 0, 0x88b5, true,
+            OK },
         { "SA mismatch, no SAF", ME, SRC2, 0, 0, SRC, 1 << 6, 0x88b5, true,
             OK | RD_SAF },
         { "SA mismatch, PR", ME, SRC2, FF_SAF | FF_PR, 0, SRC, 1 << 6,

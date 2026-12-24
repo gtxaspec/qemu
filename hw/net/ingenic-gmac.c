@@ -789,8 +789,11 @@ static bool gmac_rx_filter(IngenicGmacState *s, const uint8_t *f,
         da_pass = (ff & FF_DAIF) ? !match : match;
     }
 
-    sa_fail = (ff & FF_SAIF) ? sa_match :
-              (have_sa || (ff & FF_SAF)) && !sa_match;
+    /*
+     * SAF with no source address register enabled fails nothing: Ingenic's
+     * 2013.07 U-Boots run that way, and their network works on the boards.
+     */
+    sa_fail = (ff & FF_SAIF) ? sa_match : have_sa && !sa_match;
     *saf = sa_fail;
     *afm = !da_pass;
 
