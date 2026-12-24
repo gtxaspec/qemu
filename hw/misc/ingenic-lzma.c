@@ -224,7 +224,7 @@ static size_t jz_lzma_decompress(const uint8_t *in, size_t in_len,
     JzBits b = { .data = in, .len = in_len };
     uint32_t reps[4] = { 0, 0, 0, 0 };
     size_t n = 0;
-    bool far = false;
+    bool beyond = false;
 
     while (n < out_max && !b.eof) {
         uint32_t size = 0;
@@ -269,7 +269,7 @@ static size_t jz_lzma_decompress(const uint8_t *in, size_t in_len,
             break;                                /* bad back-reference */
         }
         if (window && reps[0] >= window) {
-            far = true;
+            beyond = true;
         }
         start = n - (window ? reps[0] & (window - 1) : reps[0]) - 1;
         while (size-- && n < out_max) {
@@ -277,7 +277,7 @@ static size_t jz_lzma_decompress(const uint8_t *in, size_t in_len,
             n++;
         }
     }
-    if (far) {
+    if (beyond) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-lzma: a match from beyond "
                       "the %u-byte window\n", window);
     }
