@@ -92,6 +92,10 @@ struct IngenicT20IspState {
     uint32_t frame;
     bool running;
     bool mid_frame;                 /* frame started, not yet written */
+    uint8_t step;                   /* T30: the frame's next, see there */
+    int64_t frame_at, end_at;       /* its start and the VIC's done */
+    uint32_t end_status;            /* the slots its end sets */
+    uint32_t wb_out[3];             /* its white balance, R, G, B */
     bool irq_level;                 /* as last traced */
     /* Temper's change to this frame's pixels (filtered - frame), if any */
     int16_t *temper_delta;

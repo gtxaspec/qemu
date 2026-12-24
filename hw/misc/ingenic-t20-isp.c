@@ -162,7 +162,8 @@
  * 0xf0000000 and 0xf8000000) on to the noise reducer (ingenic-t30-ncu)
  * and the multi-scaler, which writes the channels' frames: the model
  * writes no frame here and pulses "frame-start" as a frame starts and
- * "frame-out" before the frame end that opens the line buffer.
+ * "frame-out" when the noise reducer is through with it. Its events come
+ * when a T30X's do, see t30_isp_step().
  *
  * The layout is the vendor drivers' (ingenic-sdk isp/t20, which the T10
  * shares, and isp/t30) and the Apical firmware's register headers.
@@ -324,6 +325,20 @@
 #define EV_FRAME_END        23
 #define EV_AE               11
 #define EV_AWB              9
+
+/* What a T30's driver sets its clock to, with no CPM to ask */
+#define T30_ISP_HZ          142857142
+
+/* What a T30's frame does next, see t30_isp_step() */
+enum {
+    T30_START,
+    T30_WORK,
+    T30_VIC_DONE,
+    T30_AE,
+    T30_AWB,
+    T30_END,
+    T30_OUT,
+};
 
 #define R(off)              (s->regs[(off) / 4])
 
@@ -733,7 +748,9 @@ bool ingenic_t20_isp_wb_factors(IngenicT20IspState *s,
 
     t20_isp_raw_ratios(sensor, raw);
     for (unsigned c = 0; c < 3; c++) {
-        uint32_t g = t20_isp_wb_gain(s, c);
+        /* a T30's frame is drawn after its end, with the gains it had */
+        uint32_t g = s->step > T30_WORK ? s->wb_out[c] :
+                     t20_isp_wb_gain(s, c);
 
         if (!g) {
             return false;
@@ -2182,12 +2199,121 @@ static uint32_t t20_isp_setting_read(IngenicT20IspState *s, hwaddr off)
     return R(off);
 }
 
+/* The rows of the core, a clock a pixel, from the VIC's done to an event */
+#define T30_ROWS_AE         15
+#define T30_ROWS_AWB        20
+#define T30_ROWS_END        22
+/* The noise reducer's and the multi-scaler's done, from the core's end */
+#define T30_OUT_NS          60000
+
+/*
+ * A T30's frame, a step each time the timer fires. A T30X (sc4236,
+ * 2048x1536 at 25 fps), its interrupt handler held at the door, showed the
+ * core's start at the frame's first line, the VIC's done 32 ms later, after
+ * the last, and then, at ISP clocks of 111, 125, 143 and 167 MHz, the AE
+ * event 14.6 to 15.4 rows of 2048 clocks on, the AWB event 5 rows after that,
+ * and 2 rows on the frame end, the FR writer's done and the DS1 output's end
+ * together. The noise reducer's done follows 59 us later at any of the
+ * clocks. The guest takes most of them one at a time: 4 interrupts a frame,
+ * and an NCU one. The model works the statistics out while the frame comes
+ * in, half way through, so that they are there by its end.
+ */
+static void t30_isp_step(IngenicT20IspState *s, ImageSensorState *sensor,
+                         bool unlock)
+{
+    IngenicT20IspClass *c = INGENIC_T20_ISP_GET_CLASS(s);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next;
+    int64_t period = image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_APICAL);
+    uint64_t hz = s->cpm && c->ispcdr ? ingenic_cgu_hz(s->cpm, c->ispcdr) : 0;
+    uint32_t lines = image_sensor_line_rate(sensor, IMAGE_SENSOR_PART_APICAL);
+    int64_t row = (R(CORE_WIDTH) & 0xffff) * NANOSECONDS_PER_SECOND /
+                  (hz ?: T30_ISP_HZ);
+    uint32_t old;
+
+    switch (s->step) {
+    case T30_START:
+        s->frame_at = now;
+        if (!t20_isp_keeps(s, sensor)) {
+            trace_ingenic_t20_isp_frame(s->frame, "dropped");
+            timer_mod(s->frame_timer, now + period);
+            return;
+        }
+        s->frame++;
+        if (!image_sensor_frame_start(sensor, s->frame)) {
+            trace_ingenic_t20_isp_frame(s->frame, "skipped");
+            timer_mod(s->frame_timer, now + period);
+            return;
+        }
+        trace_ingenic_t20_isp_frame(s->frame, "starts");
+        qemu_irq_pulse(s->frame_start);
+        t20_isp_event(s, EV_FRAME_START);
+        s->end_at = now + period / 2;
+        if (lines && (R(CORE_HEIGHT) & 0xffff)) {
+            s->end_at = now + MIN((R(CORE_HEIGHT) & 0xffff) *
+                                  NANOSECONDS_PER_SECOND / lines,
+                                  period / 10 * 9);
+        }
+        next = now + (s->end_at - now) / 2;
+        break;
+    case T30_WORK:
+        for (unsigned i = 0; i < ARRAY_SIZE(s->wb_out); i++) {
+            s->wb_out[i] = t20_isp_wb_gain(s, i);
+        }
+        /* what the work raises waits for the frame end's step */
+        old = s->status;
+        s->status = 0;
+        t20_isp_frame_out(s, sensor, unlock);
+        s->end_status = s->status;
+        s->status = old;
+        if (!s->running) {
+            return;
+        }
+        next = s->end_at;
+        break;
+    case T30_VIC_DONE:
+        s->end_at = MAX(s->end_at, now);
+        s->vic_status |= TOP_VIC_DONE;
+        next = s->end_at + T30_ROWS_AE * row;
+        break;
+    case T30_AE:
+        t20_isp_event(s, EV_AE);
+        next = s->end_at + T30_ROWS_AWB * row;
+        break;
+    case T30_AWB:
+        t20_isp_event(s, EV_AWB);
+        next = s->end_at + T30_ROWS_END * row;
+        break;
+    case T30_END:
+        s->status |= s->end_status;
+        next = s->end_at + T30_ROWS_END * row + T30_OUT_NS;
+        break;
+    default:
+        trace_ingenic_t20_isp_frame(s->frame, "out");
+        qemu_irq_pulse(s->frame_out);
+        /* late: the rest as t20_isp_frame() has it */
+        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        next = s->frame_at + period;
+        if (now >= next) {
+            next = now + (unlock ? period / 16 : period / 2);
+        }
+        break;
+    }
+    s->step = s->step == T30_OUT ? T30_START : s->step + 1;
+    s->mid_frame = s->step != T30_START;
+    t20_isp_update(s);
+    timer_mod(s->frame_timer, next);
+}
+
 static void t20_isp_frame(IngenicT20IspState *s, bool unlock)
 {
     ImageSensorState *sensor = image_sensor_find(0);
     int64_t half, began, now, next;
 
     if (!s->running || !sensor) {
+        return;
+    }
+    if (INGENIC_T20_ISP_GET_CLASS(s)->line_buffer) {
+        t30_isp_step(s, sensor, unlock);
         return;
     }
     began = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -2208,11 +2334,9 @@ static void t20_isp_frame(IngenicT20IspState *s, bool unlock)
     if (!s->mid_frame) {
         s->frame++;
         trace_ingenic_t20_isp_frame(s->frame, "starts");
-        qemu_irq_pulse(s->frame_start);
         t20_isp_event(s, EV_FRAME_START);
     } else {
         trace_ingenic_t20_isp_frame(s->frame, "out");
-        qemu_irq_pulse(s->frame_out);
         t20_isp_frame_out(s, sensor, unlock);
         t20_isp_event(s, EV_AE);
         t20_isp_event(s, EV_AWB);
@@ -2429,6 +2553,7 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
             }
             s->running = false;
             s->mid_frame = false;
+            s->step = 0;
             s->keep_acc = 0;
             s->frame_due = false;
             timer_del(s->frame_timer);
@@ -2504,6 +2629,7 @@ static void ingenic_t20_isp_reset_hold(Object *obj, ResetType type)
     s->frame = 0;
     s->running = false;
     s->mid_frame = false;
+    s->step = 0;
 }
 
 static void ingenic_t20_isp_reset_exit(Object *obj, ResetType type)
@@ -2543,10 +2669,60 @@ static const VMStateDescription vmstate_ingenic_t20_isp_writer = {
     }
 };
 
+static bool t30_isp_step_needed(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    return s->step;
+}
+
+static const VMStateDescription vmstate_t30_isp_step = {
+    .name = TYPE_INGENIC_T20_ISP "/t30-step",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t30_isp_step_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(step, IngenicT20IspState),
+        VMSTATE_INT64(frame_at, IngenicT20IspState),
+        VMSTATE_INT64(end_at, IngenicT20IspState),
+        VMSTATE_UINT32(end_status, IngenicT20IspState),
+        VMSTATE_UINT32_ARRAY(wb_out, IngenicT20IspState, 3),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int t20_isp_pre_load(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    s->step = 0;
+    s->frame_at = 0;
+    s->end_at = 0;
+    return 0;
+}
+
+/* An older release's T30 in mid-frame had all of its end to come */
+static int t20_isp_post_load(void *opaque, int version_id)
+{
+    IngenicT20IspState *s = opaque;
+
+    if (s->step > T30_OUT) {
+        return -EINVAL;
+    }
+    if (INGENIC_T20_ISP_GET_CLASS(s)->line_buffer && s->mid_frame &&
+        !s->step) {
+        s->step = T30_WORK;
+        s->frame_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_ingenic_t20_isp = {
     .name = TYPE_INGENIC_T20_ISP,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = t20_isp_pre_load,
+    .post_load = t20_isp_post_load,
     .pre_save = t20_isp_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicT20IspState,
@@ -2562,6 +2738,10 @@ static const VMStateDescription vmstate_ingenic_t20_isp = {
         VMSTATE_BOOL(mid_frame, IngenicT20IspState),
         VMSTATE_TIMER_PTR(frame_timer, IngenicT20IspState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_t30_isp_step,
+        NULL
     }
 };
 

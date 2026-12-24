@@ -142,6 +142,23 @@ static void settle(QTestState *qts, const char *isp)
     g_assert_not_reached();
 }
 
+/*
+ * Time goes on by half a frame. A T30's end comes in steps of its timer, and
+ * with a bottom half to each the clock may not run past the next.
+ */
+static void half(QTestState *qts, const Part *p, const char *isp, bool bh,
+                 int64_t ns)
+{
+    int64_t slice = p->t30 && bh ? 100000 : ns;
+
+    for (; ns > 0; ns -= slice) {
+        qtest_clock_step(qts, MIN(ns, slice));
+        if (bh) {
+            settle(qts, isp);
+        }
+    }
+}
+
 static void add(GChecksum *sum, QTestState *qts, uint32_t at, uint32_t size)
 {
     g_autofree uint8_t *p = g_malloc(size);
@@ -204,10 +221,7 @@ static void frames(const Part *p, const char *args, bool bh, bool poked,
             }
         }
         /* the frame's second half: out; then the next one starts */
-        qtest_clock_step(qts, FRAME_NS / 2 + 1000);
-        if (bh) {
-            settle(qts, isp);
-        }
+        half(qts, p, isp, bh, FRAME_NS / 2 + 1000);
         if (poked) {
             g_assert_cmphex(qtest_readl(qts, WB), ==, 0x40);
             g_assert_cmphex(qtest_readl(qts, WB + 4), ==, 0x3ff);
@@ -250,10 +264,7 @@ static void frames(const Part *p, const char *args, bool bh, bool poked,
                        p->name, poked ? "poked" : bh ? "beside" : "alone", f,
                        out[f][0], out[f][1], out[f][2]);
         /* the next frame's start */
-        qtest_clock_step(qts, FRAME_NS / 2);
-        if (bh) {
-            settle(qts, isp);
-        }
+        half(qts, p, isp, bh, FRAME_NS / 2);
     }
     qtest_quit(qts);
 }
