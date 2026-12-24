@@ -569,7 +569,7 @@ static void ISPK_ATTR ISPK(awb_span)(const uint8_t *restrict l,
 }
 
 /*
- * The T32's YDNS (isp_ydns()). The rows @u, @c and @d have a sample more at
+ * The T32's YDNS (isp_ydns()). The rows @u, @c and @d are read a sample past
  * either end. ydns_edge: each sample's edge measure, the sum of the four
  * 3 x 3 Prewitt gradients
  */
@@ -579,19 +579,17 @@ static void ISPK_ATTR ISPK(ydns_edge)(const uint8_t *restrict u,
                                       uint16_t *restrict e, size_t n)
 {
     for (size_t x = 0; x < n; x++) {
-        int16_t up = u[x - 1] + u[x] + u[x + 1];
-        int16_t dn = d[x - 1] + d[x] + d[x + 1];
-        int16_t l = u[x - 1] + c[x - 1] + d[x - 1];
-        int16_t r = u[x + 1] + c[x + 1] + d[x + 1];
-        int16_t a = c[x + 1] + d[x] + d[x + 1] - u[x - 1] - u[x] - c[x - 1];
-        int16_t b = c[x - 1] + d[x] + d[x - 1] - u[x + 1] - u[x] - c[x + 1];
-        int16_t h = r - l, v = dn - up;
+        /* the row's step, the column's and the two diagonals' */
+        int16_t s = c[x + 1] - c[x - 1], v = d[x] - u[x];
+        int16_t r = d[x + 1] - u[x - 1], l = d[x - 1] - u[x + 1];
+        int16_t gx = s + r - l, gy = v + r + l, a = gx + s, b = gy + v;
 
-        h = h < 0 ? -h : h;
-        v = v < 0 ? -v : v;
+        gx = gx < 0 ? -gx : gx;
+        gy = gy < 0 ? -gy : gy;
         a = a < 0 ? -a : a;
         b = b < 0 ? -b : b;
-        e[x] = h + v + a + b;
+        /* the diagonals' |s + v + r| + |v + l - s| is the larger of a and b */
+        e[x] = gx + gy + (a > b ? a : b);
     }
 }
 
@@ -647,28 +645,44 @@ static void ISPK_ATTR ISPK(ydns_mix)(const uint8_t *restrict c,
 {
     int16_t span = 1 << lw;
 
-    /* 16 bits hold it all, the last product as a size and a sign */
     for (size_t x = 0; x < n; x++) {
         int16_t k = thr + span - (e[x] >> sh);
-        int16_t t = m[x] - c[x], neg;
-        uint16_t a;
+        int16_t t = m[x] - c[x];
 
         k = MIN(MAX(k, 0), span);
         t = (int16_t)(t * k + (span >> 1)) >> lw;
-        neg = t >> 15;
-        a = (t ^ neg) - neg;
-        a = (uint16_t)(a * wt[x] + 128 + neg) >> 8;
-        o[x] = c[x] + ((a ^ neg) - neg);
+        /* c + t wt / 256 in 16 bits that wrap: the sum fits */
+        o[x] = (uint16_t)((uint16_t)t * wt[x] + (c[x] << 8) + 128) >> 8;
     }
 }
 
-/* A row of the chroma's running mean down the columns, by the shares @a */
-static void ISPK_ATTR ISPK(ydns_down)(uint8_t *restrict st,
+/* The shares of @n samples, a pair's two alike, from the even ones' edges */
+static void ISPK_ATTR ISPK(ydns_share)(const uint16_t *restrict e,
+                                       uint8_t *restrict a, size_t n,
+                                       unsigned sh, uint16_t thr, uint8_t lo,
+                                       uint8_t hi)
+{
+    for (size_t x = 0; x < n / 2; x++) {
+        uint8_t v = e[2 * x] >> sh < thr ? lo : hi;
+
+        a[2 * x] = v;
+        a[2 * x + 1] = v;
+    }
+}
+
+/*
+ * A row @o of the chroma's running mean down the columns, by the shares @a,
+ * from the row above @st: c + (st - c) a / 256 in 16 bits that wrap, as the
+ * sum fits
+ */
+static void ISPK_ATTR ISPK(ydns_down)(const uint8_t *restrict st,
                                       const uint8_t *restrict c,
-                                      const uint8_t *restrict a, size_t n)
+                                      const uint8_t *restrict a,
+                                      uint8_t *restrict o, size_t n)
 {
     for (size_t x = 0; x < n; x++) {
-        st[x] = (uint16_t)(st[x] * a[x] + c[x] * (256 - a[x]) + 128) >> 8;
+        o[x] = (uint16_t)((uint16_t)(st[x] - c[x]) * a[x] +
+                          (c[x] << 8) + 128) >> 8;
     }
 }
 
@@ -680,10 +694,10 @@ static void ISPK_ATTR ISPK(ydns_uv)(const uint8_t *restrict c,
                                     uint8_t *restrict o, size_t n)
 {
     for (size_t x = 0; x < n; x++) {
-        int16_t t = ((v[x] + h[x] + 1) >> 1) - c[x], neg = t >> 15;
-        uint16_t a = (t ^ neg) - neg;
+        uint8_t f = (v[x] + h[x] + 1) >> 1;
 
-        a = (uint16_t)(a * wt[x] + 128 + neg) >> 8;
-        o[x] = c[x] + ((a ^ neg) - neg);
+        /* as ydns_mix() */
+        o[x] = (uint16_t)((uint16_t)(f - c[x]) * wt[x] + (c[x] << 8) +
+                          128) >> 8;
     }
 }

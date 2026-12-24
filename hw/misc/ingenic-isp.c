@@ -7654,87 +7654,124 @@ static uint32_t isp_ydns_weights(const IspYdns *p, uint32_t y, unsigned step,
     return end;
 }
 
-/* Row @y of the Y with a sample more at either end, in @o from 1 on */
-static const uint8_t *isp_ydns_row(const IspYdns *p, int64_t y, uint8_t *o)
+/* The rows above, at and below @y, the outer ones repeated */
+static void isp_ydns_rows(const IspYdns *p, uint32_t y, const uint8_t *r[3])
 {
-    const uint8_t *r = p->y + CLAMP(y, 0, (int64_t)p->h - 1) * p->w;
+    r[1] = p->y + (size_t)y * p->w;
+    r[0] = y ? r[1] - p->w : r[1];
+    r[2] = y + 1 < p->h ? r[1] + p->w : r[1];
+}
 
-    memcpy(o + 1, r, p->w);
-    o[0] = r[0];
-    o[p->w + 1] = r[p->w - 1];
-    return o + 1;
+/* A row's edge measures; its first and last samples repeat outwards */
+static void isp_ydns_edges(const uint8_t *const r[3], uint16_t *e, uint32_t x0,
+                           uint32_t x1, uint32_t w)
+{
+    uint32_t a = MAX(x0, 1), b = MIN(x1, w - 1);
+
+    if (a < b) {
+        ISP_KERNEL(ydns_edge, r[0] + a, r[1] + a, r[2] + a, e + a, b - a);
+    }
+    for (unsigned k = 0; k < 2; k++) {
+        uint32_t x = k ? w - 1 : 0;
+
+        if (x >= x0 && x < x1) {
+            uint8_t t[3][3];
+
+            for (unsigned i = 0; i < 9; i++) {
+                t[i / 3][i % 3] = r[i / 3][k ? w - 2 + MIN(i % 3, 1)
+                                             : MAX(i % 3, 1) - 1];
+            }
+            ISP_KERNEL(ydns_edge, t[0] + 1, t[1] + 1, t[2] + 1, e + x, 1);
+        }
+    }
+}
+
+static void isp_ydns_medians(const uint8_t *const r[3], uint8_t *m,
+                             uint32_t x0, uint32_t x1, uint32_t w)
+{
+    uint32_t a = MAX(x0, 1), b = MIN(x1, w - 1);
+
+    if (a < b) {
+        ISP_KERNEL(ydns_median, r[0] + a, r[1] + a, r[2] + a, m + a, b - a);
+    }
+    for (unsigned k = 0; k < 2; k++) {
+        uint32_t x = k ? w - 1 : 0;
+
+        if (x >= x0 && x < x1) {
+            uint8_t t[3][3];
+
+            for (unsigned i = 0; i < 9; i++) {
+                t[i / 3][i % 3] = r[i / 3][k ? w - 2 + MIN(i % 3, 1)
+                                             : MAX(i % 3, 1) - 1];
+            }
+            ISP_KERNEL(ydns_median, t[0] + 1, t[1] + 1, t[2] + 1, m + x, 1);
+        }
+    }
+}
+
+/*
+ * Row @y of the running means' shares, and the edges @e of the Y's row they
+ * come from, which has the rows @r
+ */
+static void isp_ydns_share(const IspYdns *p, uint32_t y,
+                           const uint8_t *const r[3], uint16_t *e)
+{
+    uint32_t w = p->w, thr = extract32(p->keep, 0, 8);
+
+    isp_ydns_edges(r, e, 0, w, w);
+    ISP_KERNEL(ydns_share, e, p->share + (size_t)y * w, w,
+               4 - extract32(p->edge, 12, 2), thr, extract32(p->keep, 8, 8),
+               extract32(p->keep, 16, 8));
 }
 
 static void isp_ydns_y_band(void *arg, unsigned i, unsigned n)
 {
     const IspYdns *p = arg;
     uint32_t w = p->w;
-    uint8_t *t = p->tmp + i * p->tmp_len;
-    uint8_t *ring[3] = { t, t + (w + 2), t + 2 * (w + 2) };
-    uint8_t *med = t + 3 * (w + 2), *wt = med + w;
+    uint8_t *med = p->tmp + i * p->tmp_len, *wt = med + w;
     uint16_t *e = (uint16_t *)QEMU_ALIGN_PTR_UP(wt + w, 2);
     unsigned sh = 4 - extract32(p->edge, 12, 2);
     unsigned lw = 3 + extract32(p->edge, 8, 2);
     int32_t thr = extract32(p->edge, 0, 8);
-    int64_t have = -2;
 
+    /* 0xff: no edge is one */
+    thr = thr == 0xff ? 0x4000 : thr;
+    memset(e, 0, w * sizeof(*e));
     for (uint32_t y = p->h * i / n; y < p->h * (i + 1) / n; y++) {
         const uint8_t *r[3];
         uint8_t *o = p->oy + (size_t)y * w;
         uint32_t x0, x1 = isp_ydns_weights(p, y, 1, p->wt, wt, &x0);
 
+        isp_ydns_rows(p, y, r);
         if (x1 - x0 < w) {
-            memcpy(o, p->y + (size_t)y * w, w);
+            memcpy(o, r[1], w);
+        }
+        if (p->share && !(y & 1)) {
+            isp_ydns_share(p, y / 2, r, e);
+        } else if (x1 && thr != 0x4000) {
+            isp_ydns_edges(r, e, x0, x1, w);
         }
         if (!x1) {
             continue;
         }
-        for (int k = 0; k < 3; k++) {
-            int64_t row = (int64_t)y + k - 1;
-            uint8_t *b = ring[(row + 3) % 3];
-
-            r[k] = have == y && k < 2 ? b + 1 : isp_ydns_row(p, row, b);
-        }
-        have = (int64_t)y + 1;
-        for (int k = 0; k < 3; k++) {
-            r[k] += x0;
-        }
-        ISP_KERNEL(ydns_median, r[0], r[1], r[2], med, x1 - x0);
-        if (thr == 0xff) {
-            memset(e, 0, (x1 - x0) * sizeof(*e));
-        } else {
-            ISP_KERNEL(ydns_edge, r[0], r[1], r[2], e, x1 - x0);
-        }
-        ISP_KERNEL(ydns_mix, r[1], med, e, wt + x0, o + x0, x1 - x0, sh, thr,
-                   lw);
+        isp_ydns_medians(r, med, x0, x1, w);
+        ISP_KERNEL(ydns_mix, r[1] + x0, med + x0, e + x0, wt + x0, o + x0,
+                   x1 - x0, sh, thr, lw);
     }
 }
 
-/* The running means' shares, from the Y's edges */
+/* The running means' shares where the Y's band doesn't make them */
 static void isp_ydns_share_band(void *arg, unsigned i, unsigned n)
 {
     const IspYdns *p = arg;
-    uint32_t w = p->w, ch = p->h / 2, thr = extract32(p->keep, 0, 8);
-    uint8_t lo = extract32(p->keep, 8, 8), hi = extract32(p->keep, 16, 8);
-    unsigned sh = 4 - extract32(p->edge, 12, 2);
-    uint8_t *t = p->tmp + i * p->tmp_len;
-    uint16_t *e = (uint16_t *)QEMU_ALIGN_PTR_UP(t + 3 * (w + 2), 2);
+    uint32_t ch = p->h / 2;
+    uint16_t *e = (uint16_t *)QEMU_ALIGN_PTR_UP(p->tmp + i * p->tmp_len, 2);
 
     for (uint32_t y = ch * i / n; y < ch * (i + 1) / n; y++) {
-        uint8_t *a = p->share + (size_t)y * w;
         const uint8_t *r[3];
 
-        if (!thr || lo == hi) {
-            memset(a, hi, w);
-            continue;
-        }
-        for (int k = 0; k < 3; k++) {
-            r[k] = isp_ydns_row(p, (int64_t)y * 2 + k - 1, t + k * (w + 2));
-        }
-        ISP_KERNEL(ydns_edge, r[0], r[1], r[2], e, w);
-        for (uint32_t x = 0; x < w; x += 2) {
-            a[x] = a[x + 1] = e[x] >> sh < thr ? lo : hi;
-        }
+        isp_ydns_rows(p, y * 2, r);
+        isp_ydns_share(p, y, r, e);
     }
 }
 
@@ -7747,36 +7784,83 @@ static void isp_ydns_down_band(void *arg, unsigned i, unsigned n)
 
     memcpy(p->down + x0, p->uv + x0, x1 - x0);
     for (uint32_t y = 1; y < p->h / 2; y++) {
-        uint8_t *st = p->down + (size_t)y * w + x0;
+        size_t off = (size_t)y * w + x0;
 
-        memcpy(st, st - w, x1 - x0);
-        ISP_KERNEL(ydns_down, st, p->uv + (size_t)y * w + x0,
-                   p->share + (size_t)y * w + x0, x1 - x0);
+        ISP_KERNEL(ydns_down, p->down + off - w, p->uv + off, p->share + off,
+                   p->down + off, x1 - x0);
     }
 }
 
-/* The means along @rows rows (4 at most) from @c by @a into @o */
-static void isp_ydns_along(const uint8_t *c, const uint8_t *a, uint8_t *o,
-                           uint32_t w, unsigned rows)
+/* @n bytes of each of @rows rows, 16 at most, from @s to @d */
+static inline void ISPK_OPT isp_ydns_bytes(uint8_t *restrict d, size_t dl,
+                                           const uint8_t *restrict s,
+                                           size_t sl, unsigned rows, size_t n)
 {
-    uint32_t s[8];
+    for (unsigned r = 0; r < rows; r++) {
+        if (n == 16) {
+            memcpy(d + r * dl, s + r * sl, 16);
+        } else {
+            memcpy(d + r * dl, s + r * sl, n);
+        }
+    }
+}
+
+/* 8 x 8 pairs with rows and columns swapped: three perfect shuffles */
+static inline void ISPK_OPT isp_ydns_swap(uint16_t *restrict a,
+                                          uint16_t *restrict b)
+{
+    for (unsigned i = 0; i < 32; i++) {
+        b[2 * i] = a[i];
+        b[2 * i + 1] = a[i + 32];
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        a[2 * i] = b[i];
+        a[2 * i + 1] = b[i + 32];
+    }
+    for (unsigned i = 0; i < 32; i++) {
+        b[2 * i] = a[i];
+        b[2 * i + 1] = a[i + 32];
+    }
+}
+
+/*
+ * The running means along up to 8 rows, @w apart: a pair needs the one before
+ * it, so the rows go side by side, 8 pairs of each at a time. Built for the
+ * host's 16-byte vectors alone: 32-byte loads stall on the 16-byte stores
+ */
+static void ISPK_OPT isp_ydns_along(const uint8_t *restrict c,
+                                    const uint8_t *restrict a,
+                                    uint8_t *restrict o, size_t w,
+                                    unsigned rows)
+{
+    union {
+        uint16_t p[64];
+        uint8_t b[128];
+    } QEMU_ALIGNED(32) t = { }, ct, at, ot;
+    uint16_t st[16] = { };
 
     for (unsigned r = 0; r < rows; r++) {
-        s[2 * r] = c[(size_t)r * w];
-        s[2 * r + 1] = c[(size_t)r * w + 1];
+        st[2 * r] = c[r * w];
+        st[2 * r + 1] = c[r * w + 1];
     }
-    for (uint32_t x = 0; x < w; x += 2) {
-        for (unsigned r = 0; r < rows; r++) {
-            size_t k = (size_t)r * w + x;
-            uint32_t q = a[k];
+    for (size_t x = 0; x < w; x += 16) {
+        size_t n = MIN(16, w - x);
 
-            /* the first pair stays itself: s is c there */
-            s[2 * r] = (s[2 * r] * q + c[k] * (256 - q) + 128) >> 8;
-            s[2 * r + 1] = (s[2 * r + 1] * q + c[k + 1] * (256 - q) +
-                            128) >> 8;
-            o[k] = s[2 * r];
-            o[k + 1] = s[2 * r + 1];
+        isp_ydns_bytes(t.b, 16, c + x, w, rows, n);
+        isp_ydns_swap(t.p, ct.p);
+        isp_ydns_bytes(t.b, 16, a + x, w, rows, n);
+        isp_ydns_swap(t.p, at.p);
+        for (unsigned k = 0; k < n / 2; k++) {
+            for (unsigned i = 0; i < 16; i++) {
+                uint8_t v = ct.b[k * 16 + i];
+
+                st[i] = (uint16_t)((uint16_t)(st[i] - v) * at.b[k * 16 + i] +
+                                   (v << 8) + 128) >> 8;
+                t.b[k * 16 + i] = st[i];
+            }
         }
+        isp_ydns_swap(t.p, ot.p);
+        isp_ydns_bytes(o + x, w, ot.b, 16, rows, n);
     }
 }
 
@@ -7784,10 +7868,10 @@ static void isp_ydns_uv_band(void *arg, unsigned i, unsigned n)
 {
     const IspYdns *p = arg;
     uint32_t w = p->w, ch = p->h / 2, y1 = ch * (i + 1) / n;
-    uint8_t *t = p->tmp + i * p->tmp_len, *wt = t + 4 * w;
+    uint8_t *t = p->tmp + i * p->tmp_len, *wt = t + 8 * w;
 
     for (uint32_t y = ch * i / n; y < y1; ) {
-        unsigned rows = MIN(4, y1 - y);
+        unsigned rows = MIN(8, y1 - y);
         size_t off = (size_t)y * w;
 
         isp_ydns_along(p->uv + off, p->share + off, t, w, rows);
@@ -7846,17 +7930,19 @@ static bool isp_ydns(IngenicIspState *s, IspYdns *p)
     if (!isp_ydns_setup(s, p, &y, &uv)) {
         return false;
     }
-    p->tmp_len = (size_t)p->w * 8 + 64;
+    p->tmp_len = (size_t)p->w * 9 + 64;
     p->tmp = isp_mdns_work(s, 18, p->tmp_len * bands);
+    p->share = uv ? isp_mdns_work(s, 19, n / 2) : NULL;
     if (y) {
         isp_par(s, bands, isp_ydns_y_band, p);
     } else {
         isp_copy(s, p->oy, p->y, n);
     }
     if (uv) {
-        p->share = isp_mdns_work(s, 19, n / 2);
         p->down = isp_mdns_work(s, 20, n / 2);
-        isp_par(s, bands, isp_ydns_share_band, p);
+        if (!y) {
+            isp_par(s, bands, isp_ydns_share_band, p);
+        }
         isp_par(s, bands, isp_ydns_down_band, p);
         isp_par(s, bands, isp_ydns_uv_band, p);
     } else {
