@@ -1740,6 +1740,7 @@ struct IngenicIspLayout {
     bool mdma_fifo;                 /* it takes its buffers from queues */
     hwaddr vic_hold;                /* bit 6 holds its frames from the ISP */
     hwaddr raw_dma;                 /* the raw WDMA, the RDMA 0x1000 on */
+    hwaddr ydns, bcsh;              /* T32: these stages, see isp_ydns() */
     hwaddr raw32;                   /* T32, T33: their raw WDMA and RDMA */
     const IngenicIspResetVal *raw32_reset;  /* their reset values */
     unsigned raw32_resets;
@@ -2400,6 +2401,8 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
     .stats = &ingenic_t32_isp_stats,
     .osd = &ingenic_t32_isp_osd,
     .mdns = &ingenic_t32_isp_mdns,
+    .ydns = 0xe000,
+    .bcsh = 0xf000,
     .reset = ingenic_t32_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t32_isp_reset),
     .chan = &ingenic_t23_isp_chan_regs,
@@ -7561,6 +7564,307 @@ static bool isp_mdns_weights(IngenicIspState *s, const IngenicIspMdns *m,
     return any;
 }
 
+/*
+ * What a T32 does with the picture between its noise reducer and the
+ * channels (measured on a T32LQ with pictures of the test's own put in by
+ * the raw RDMA and taken behind each stage by the raw WDMA, which repeats to
+ * the byte): LCE (0xc000), YDNS (0xe000), BCSH (0xf000), CLM (0x10000), YSP
+ * (0x11000) and CDNS (0x12000), in this order, each passed by with its bit
+ * of 0x40 set: 10, 12, 13, 14, 15 and 17. A write there or to a stage's
+ * registers shows from the second frame after it, here from the next.
+ *
+ * YDNS, on the scene and on what the RDMA puts in:
+ *
+ * - Y goes towards the median of its 3 x 3. The weight, in 1/256ths, is that
+ *   of its block's age (+0x64 and +0x68, a byte an age from 0 to 7), less
+ *   past an edge: with E the sum of the four 3 x 3 Prewitt gradients (across,
+ *   down and the diagonals), E >> (4 - +0x60 bits 13:12) up to bits 7:0
+ *   leaves it whole and 8 << bits 9:8 further on nothing is left; 0xff in
+ *   bits 7:0 never takes any away.
+ *
+ * - U and V go towards the mean of two running means, one down their column
+ *   from the first row and one along their row from the first pair, by the
+ *   weight of +0x74 and +0x78 for the age. A running mean keeps, in
+ *   1/256ths, bits 15:8 of +0x70 of itself where the Y's E, shifted the
+ *   same way, at the pair's even row and column is under bits 7:0, else
+ *   bits 23:16.
+ *
+ * - +0x50 bit 0 runs it on Y and bit 4 on U and V.
+ *
+ * All of 52 settings came out the same to the byte, on noise and on blocks.
+ * Assumed: that ages past 7 weigh as 7 (a T32's go to 15; a picture put in
+ * behind the reducer weighs as 7), and that the edges repeat outwards.
+ *
+ * BCSH, only on what the RDMA puts in: on silicon it holds the colour
+ * correction (a T32LQ with an SC4336P multiplies the chroma by 2.7 and takes
+ * 0.48 of Cb and 0.43 of Cr off the Y), made for the pale colours that the
+ * raw stages before it put out. The model has none of those (CCM, gamma) and
+ * its scene is a finished picture, which it would oversaturate. The other
+ * stages are not modelled and pass the picture on.
+ */
+#define ISP_TOP_BYPASS      0x40
+#define T32_BYPASS_YDNS     BIT(12)
+#define T32_BYPASS_BCSH     BIT(13)
+
+typedef struct IspYdns {
+    uint32_t w, h;
+    const uint8_t *y, *uv;
+    uint8_t *oy, *ouv;
+    const uint8_t *age;             /* the blocks', NULL: all 7 */
+    uint32_t bw, bh, bsz, gx, gy;
+    uint8_t wt[8], wt_uv[8];
+    uint32_t edge;                  /* +0x60 */
+    uint32_t keep;                  /* +0x70 */
+    uint8_t *share;                 /* the running means' share, a pair's */
+                                    /* twice */
+    uint8_t *down;                  /* the means down the columns */
+    uint8_t *tmp;                   /* a band's rows */
+    size_t tmp_len;
+} IspYdns;
+
+/*
+ * The weights of a row of samples (or of pairs, twice) from the blocks'; the
+ * samples that have one lie from @x0 up to the one returned, 0 if none do
+ */
+static uint32_t isp_ydns_weights(const IspYdns *p, uint32_t y, unsigned step,
+                                 const uint8_t *wt, uint8_t *o, uint32_t *x0)
+{
+    const uint8_t *age;
+    uint32_t end = 0;
+
+    *x0 = 0;
+    if (!p->age) {
+        memset(o, wt[7], p->w);
+        return wt[7] ? p->w : 0;
+    }
+    age = p->age + (size_t)isp_mdns_blk(p->gy, p->bsz, p->bh, y) * p->bw;
+    for (uint32_t x = 0; x < p->w; ) {
+        uint32_t bx = isp_mdns_blk(p->gx, p->bsz, p->bw, x);
+        uint32_t x1 = bx + 1 < p->bw ? p->gx + (bx + 1) * p->bsz : p->w;
+        uint8_t v = wt[MIN(age[bx], 7)];
+
+        x1 = MIN(ROUND_UP(x1, step), p->w);
+        memset(o + x, v, x1 - x);
+        if (v) {
+            *x0 = end ? *x0 : x;
+            end = x1;
+        }
+        x = x1;
+    }
+    return end;
+}
+
+/* Row @y of the Y with a sample more at either end, in @o from 1 on */
+static const uint8_t *isp_ydns_row(const IspYdns *p, int64_t y, uint8_t *o)
+{
+    const uint8_t *r = p->y + CLAMP(y, 0, (int64_t)p->h - 1) * p->w;
+
+    memcpy(o + 1, r, p->w);
+    o[0] = r[0];
+    o[p->w + 1] = r[p->w - 1];
+    return o + 1;
+}
+
+static void isp_ydns_y_band(void *arg, unsigned i, unsigned n)
+{
+    const IspYdns *p = arg;
+    uint32_t w = p->w;
+    uint8_t *t = p->tmp + i * p->tmp_len;
+    uint8_t *ring[3] = { t, t + (w + 2), t + 2 * (w + 2) };
+    uint8_t *med = t + 3 * (w + 2), *wt = med + w;
+    uint16_t *e = (uint16_t *)QEMU_ALIGN_PTR_UP(wt + w, 2);
+    unsigned sh = 4 - extract32(p->edge, 12, 2);
+    unsigned lw = 3 + extract32(p->edge, 8, 2);
+    int32_t thr = extract32(p->edge, 0, 8);
+    int64_t have = -2;
+
+    for (uint32_t y = p->h * i / n; y < p->h * (i + 1) / n; y++) {
+        const uint8_t *r[3];
+        uint8_t *o = p->oy + (size_t)y * w;
+        uint32_t x0, x1 = isp_ydns_weights(p, y, 1, p->wt, wt, &x0);
+
+        if (x1 - x0 < w) {
+            memcpy(o, p->y + (size_t)y * w, w);
+        }
+        if (!x1) {
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            int64_t row = (int64_t)y + k - 1;
+            uint8_t *b = ring[(row + 3) % 3];
+
+            r[k] = have == y && k < 2 ? b + 1 : isp_ydns_row(p, row, b);
+        }
+        have = (int64_t)y + 1;
+        for (int k = 0; k < 3; k++) {
+            r[k] += x0;
+        }
+        ISP_KERNEL(ydns_median, r[0], r[1], r[2], med, x1 - x0);
+        if (thr == 0xff) {
+            memset(e, 0, (x1 - x0) * sizeof(*e));
+        } else {
+            ISP_KERNEL(ydns_edge, r[0], r[1], r[2], e, x1 - x0);
+        }
+        ISP_KERNEL(ydns_mix, r[1], med, e, wt + x0, o + x0, x1 - x0, sh, thr,
+                   lw);
+    }
+}
+
+/* The running means' shares, from the Y's edges */
+static void isp_ydns_share_band(void *arg, unsigned i, unsigned n)
+{
+    const IspYdns *p = arg;
+    uint32_t w = p->w, ch = p->h / 2, thr = extract32(p->keep, 0, 8);
+    uint8_t lo = extract32(p->keep, 8, 8), hi = extract32(p->keep, 16, 8);
+    unsigned sh = 4 - extract32(p->edge, 12, 2);
+    uint8_t *t = p->tmp + i * p->tmp_len;
+    uint16_t *e = (uint16_t *)QEMU_ALIGN_PTR_UP(t + 3 * (w + 2), 2);
+
+    for (uint32_t y = ch * i / n; y < ch * (i + 1) / n; y++) {
+        uint8_t *a = p->share + (size_t)y * w;
+        const uint8_t *r[3];
+
+        if (!thr || lo == hi) {
+            memset(a, hi, w);
+            continue;
+        }
+        for (int k = 0; k < 3; k++) {
+            r[k] = isp_ydns_row(p, (int64_t)y * 2 + k - 1, t + k * (w + 2));
+        }
+        ISP_KERNEL(ydns_edge, r[0], r[1], r[2], e, w);
+        for (uint32_t x = 0; x < w; x += 2) {
+            a[x] = a[x + 1] = e[x] >> sh < thr ? lo : hi;
+        }
+    }
+}
+
+/* The means down the columns, in bands of columns */
+static void isp_ydns_down_band(void *arg, unsigned i, unsigned n)
+{
+    const IspYdns *p = arg;
+    uint32_t w = p->w, x0 = ROUND_DOWN(w * i / n, 64);
+    uint32_t x1 = i + 1 == n ? w : ROUND_DOWN(w * (i + 1) / n, 64);
+
+    memcpy(p->down + x0, p->uv + x0, x1 - x0);
+    for (uint32_t y = 1; y < p->h / 2; y++) {
+        uint8_t *st = p->down + (size_t)y * w + x0;
+
+        memcpy(st, st - w, x1 - x0);
+        ISP_KERNEL(ydns_down, st, p->uv + (size_t)y * w + x0,
+                   p->share + (size_t)y * w + x0, x1 - x0);
+    }
+}
+
+/* The means along @rows rows (4 at most) from @c by @a into @o */
+static void isp_ydns_along(const uint8_t *c, const uint8_t *a, uint8_t *o,
+                           uint32_t w, unsigned rows)
+{
+    uint32_t s[8];
+
+    for (unsigned r = 0; r < rows; r++) {
+        s[2 * r] = c[(size_t)r * w];
+        s[2 * r + 1] = c[(size_t)r * w + 1];
+    }
+    for (uint32_t x = 0; x < w; x += 2) {
+        for (unsigned r = 0; r < rows; r++) {
+            size_t k = (size_t)r * w + x;
+            uint32_t q = a[k];
+
+            /* the first pair stays itself: s is c there */
+            s[2 * r] = (s[2 * r] * q + c[k] * (256 - q) + 128) >> 8;
+            s[2 * r + 1] = (s[2 * r + 1] * q + c[k + 1] * (256 - q) +
+                            128) >> 8;
+            o[k] = s[2 * r];
+            o[k + 1] = s[2 * r + 1];
+        }
+    }
+}
+
+static void isp_ydns_uv_band(void *arg, unsigned i, unsigned n)
+{
+    const IspYdns *p = arg;
+    uint32_t w = p->w, ch = p->h / 2, y1 = ch * (i + 1) / n;
+    uint8_t *t = p->tmp + i * p->tmp_len, *wt = t + 4 * w;
+
+    for (uint32_t y = ch * i / n; y < y1; ) {
+        unsigned rows = MIN(4, y1 - y);
+        size_t off = (size_t)y * w;
+
+        isp_ydns_along(p->uv + off, p->share + off, t, w, rows);
+        for (unsigned r = 0; r < rows; r++, y++, off += w) {
+            uint32_t x0;
+
+            isp_ydns_weights(p, y * 2, 2, p->wt_uv, wt, &x0);
+            ISP_KERNEL(ydns_uv, p->uv + off, p->down + off,
+                       t + (size_t)r * w, wt, p->ouv + off, w);
+        }
+    }
+}
+
+/* Whether the YDNS is on and has a weight for any of @p's blocks */
+static bool isp_ydns_setup(IngenicIspState *s, IspYdns *p, bool *y, bool *uv)
+{
+    hwaddr base = isp_layout(s)->ydns;
+    uint32_t on;
+    uint32_t seen = 0;
+
+    if (!base || (R(ISP_TOP_BYPASS) & T32_BYPASS_YDNS)) {
+        return false;
+    }
+    on = R(base + 0x50);
+    for (unsigned a = 0; a < 8; a++) {
+        p->wt[a] = extract32(R(base + 0x64 + a / 4 * 4), a % 4 * 8, 8);
+        p->wt_uv[a] = extract32(R(base + 0x74 + a / 4 * 4), a % 4 * 8, 8);
+    }
+    p->edge = R(base + 0x60);
+    p->keep = R(base + 0x70);
+    if (!p->age) {
+        seen = BIT(7);
+    } else {
+        for (size_t b = 0; b < (size_t)p->bw * p->bh; b++) {
+            seen |= BIT(MIN(p->age[b], 7));
+        }
+    }
+    *y = *uv = false;
+    for (unsigned a = 0; a < 8; a++) {
+        *y |= (on & BIT(0)) && (seen & BIT(a)) && p->wt[a];
+        *uv |= (on & BIT(4)) && (seen & BIT(a)) && p->wt_uv[a];
+    }
+    return *y || *uv;
+}
+
+/*
+ * The YDNS over @p's planes into its others; false where it changes nothing,
+ * the others then not written
+ */
+static bool isp_ydns(IngenicIspState *s, IspYdns *p)
+{
+    size_t n = (size_t)p->w * p->h;
+    unsigned bands = n < MDNS_BAND_PIXELS ? 1 : isp_nbands(s);
+    bool y, uv;
+
+    if (!isp_ydns_setup(s, p, &y, &uv)) {
+        return false;
+    }
+    p->tmp_len = (size_t)p->w * 8 + 64;
+    p->tmp = isp_mdns_work(s, 18, p->tmp_len * bands);
+    if (y) {
+        isp_par(s, bands, isp_ydns_y_band, p);
+    } else {
+        isp_copy(s, p->oy, p->y, n);
+    }
+    if (uv) {
+        p->share = isp_mdns_work(s, 19, n / 2);
+        p->down = isp_mdns_work(s, 20, n / 2);
+        isp_par(s, bands, isp_ydns_share_band, p);
+        isp_par(s, bands, isp_ydns_down_band, p);
+        isp_par(s, bands, isp_ydns_uv_band, p);
+    } else {
+        isp_copy(s, p->ouv, p->uv, n / 2);
+    }
+    return true;
+}
+
 /* This frame through the MDNS, kept for the channels to scale from */
 /*
  * Whether a block moved: the mean of its pixels' differences from the
@@ -7799,6 +8103,19 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     }
     s->mdns_pic_rec = filt;
     s->mdns_out = through ? cur : s->mdns_pic;
+    if (isp_layout(s)->ydns) {
+        /* its own copy: the reducer's stays its reference */
+        uint8_t *out = isp_mdns_work(s, 21, n * 3 / 2);
+        IspYdns p = {
+            .w = w, .h = h, .y = s->mdns_out, .uv = s->mdns_out + n,
+            .oy = out, .ouv = out + n, .age = age, .bw = bw, .bh = bh,
+            .bsz = bsz, .gx = gx, .gy = gy,
+        };
+
+        if (isp_ydns(s, &p)) {
+            s->mdns_out = out;
+        }
+    }
     s->mdns_w = w;
     s->mdns_h = h;
     s->mdns_frame = frame;
@@ -12090,6 +12407,12 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr);
  *   0x300b8 bit 5 and 0x30028 bit 18; on silicon 18.90 ms after the write
  *   (the WDMA's last line a little before, at 18.28 ms), at any module,
  *   stride and WDMA setting: not modelled.
+ *
+ * - NV12 goes in at 38 to 51 (39, 49 were run as well) with +0x1048 at 5:
+ *   isp_raw32_nv12(). A WDMA at the module fed puts out nothing and, turned
+ *   off so, stops until a power cycle; at 39 to 41 the Y came out of line
+ *   with the input; from 49 on it is the stages' output. The last four or
+ *   five lines came only with the next frame: here with their own.
  */
 #define RAW32_CTL           0x054
 #define RAW32_PUSH0         0x058
@@ -12101,7 +12424,9 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr);
 #define RAW32_STATUS        0x080
 #define RAW32_RDMA_MODE     0x1048
 #define RAW32_RDMA_ADDR     0x104c
+#define RAW32_RDMA_UV       0x1050
 #define RAW32_RDMA_STRIDE   0x1054
+#define RAW32_RDMA_UV_STRIDE 0x1058
 #define RAW32_RDMA_LAST     0x105c
 #define RAW32_RDMA_FMT      0x1064
 #define RAW32_INT_WDMA      BIT(17)     /* in 0x30028 */
@@ -12140,6 +12465,16 @@ static unsigned isp_raw32_inject(IngenicIspState *s)
     uint32_t fmt = R(isp_layout(s)->raw32 + RAW32_RDMA_FMT);
 
     return (fmt >= 16 && fmt <= 22) || fmt == 24 || fmt == 25 ? fmt : 0;
+}
+
+/* Or an NV12 frame, which ends the sensor's at that module as well */
+static unsigned isp_raw32_inject_nv12(IngenicIspState *s)
+{
+    hwaddr base = isp_layout(s)->raw32;
+    uint32_t fmt = R(base + RAW32_RDMA_FMT);
+
+    return fmt >= 38 && fmt <= 51 && !(fmt >= 42 && fmt <= 48) &&
+           (R(base + RAW32_RDMA_MODE) & 0xf) == 5 ? fmt : 0;
 }
 
 /* @rows of @row bytes, @stride apart: less than a row, each over the last */
@@ -12354,6 +12689,199 @@ static void isp_raw32_rdma_out(IngenicIspState *s, uint32_t addr,
     isp_raw32_wdma_out(s, raw, w, h, 0);
 }
 
+/* @v in the curve of nodes @x (@n of them, 10 bits) from @y by @slope */
+static int32_t isp_bcsh_curve(int32_t v, const int32_t *x, const int32_t *y,
+                              const int32_t *slope, unsigned n, int32_t half)
+{
+    unsigned i = 0;
+
+    while (i + 1 < n && v >= x[i + 1]) {
+        i++;
+    }
+    return y[i] + (((v - x[i]) * slope[i] + half) >> 10);
+}
+
+/*
+ * The T32's BCSH (see isp_ydns() for where it is and is not applied) on the
+ * picture in @y and @uv, in ten bits:
+ *
+ * - Each of Y, Cb and Cr first takes the offset in bits 10:0 of +0x58, +0x5c
+ *   and +0x60. Y, held between +0x40's halves (the least in 25:16, the most
+ *   in 9:0), goes through the first row of the matrix (+0x64 bits 13:0 and
+ *   29:16 and +0x68, signed, 1024 for 1) with the Cb and Cr of its 2 x 2
+ *   (held by +0x4c), +0x44's limits, the contrast curve (nodes at 0 and
+ *   +0x94 up, their values from +0xa8, their slopes in 1024ths from +0xbc),
+ *   the offset in +0x58 bits 26:16 and +0x48's limits.
+ *
+ * - Cb and Cr go through the rows at +0x6c and +0x74 and +0x50's limits,
+ *   then times the saturation, +0xd4 bits 12:0 by a factor of the Y at the
+ *   pair's odd row and column as it came in (five nodes from +0xdc, their
+ *   values from +0xe8, the slopes from +0xf4), the offsets in +0x5c and
+ *   +0x60 bits 26:16 and +0x54's limits.
+ *
+ * On a T32LQ every byte came out so over random colours at 18 settings.
+ * Not modelled: a saturation of its own for weak colours (+0xcc to +0xd8)
+ * and +0x7c to +0x90, which fade colours out in the darkest and brightest
+ * parts and near grey.
+ */
+static void isp_t32_bcsh(IngenicIspState *s, uint8_t *y, uint8_t *uv,
+                         uint32_t w, uint32_t h)
+{
+    hwaddr b = isp_layout(s)->bcsh;
+    int32_t x[9], v[9], sl[8], lx[6], lv[6], ls[5], m[3][3], lim[6][2];
+    int32_t off[3], in[3];
+    int32_t sat = extract32(R(b + 0xd4), 0, 13);
+    bool sat_on = R(b + 0xcc) & 1;
+    /* halfword @i from +@o on */
+#define BCSH_H(o, i, n)     extract32(R(b + (o) + (i) / 2 * 4), (i) % 2 * 16, n)
+    for (unsigned i = 0; i < 9; i++) {
+        x[i] = i ? BCSH_H(0x94, i, 10) : 0;
+        v[i] = BCSH_H(0xa8, i, 10);
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        sl[i] = BCSH_H(0xbc, i, 15);
+    }
+    lx[0] = 0;
+    lv[0] = BCSH_H(0xe8, 0, 10);
+    ls[0] = 0;
+    for (unsigned i = 0; i < 5; i++) {
+        lx[i + 1] = BCSH_H(0xdc, i, 10);
+        lv[i + 1] = BCSH_H(0xe8, i, 10);
+        if (i < 4) {
+            ls[i + 1] = BCSH_H(0xf4, i, 16);
+        }
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        m[i][0] = sextract32(R(b + 0x64 + i * 8), 0, 14);
+        m[i][1] = sextract32(R(b + 0x64 + i * 8), 16, 14);
+        m[i][2] = sextract32(R(b + 0x68 + i * 8), 0, 14);
+        off[i] = sextract32(R(b + 0x58 + i * 4), 16, 11);
+        in[i] = sextract32(R(b + 0x58 + i * 4), 0, 11);
+    }
+    for (unsigned i = 0; i < 6; i++) {
+        uint32_t l = R(b + 0x40 + i * 4);
+
+        lim[i][0] = extract32(l, 16, 10);
+        lim[i][1] = MAX(extract32(l, 0, 10), extract32(l, 16, 10));
+    }
+#define BCSH_LIM(k, c)      MIN(MAX(c, lim[k][0]), lim[k][1])
+    for (uint32_t cy = 0; cy < h / 2; cy++) {
+        uint8_t *c = uv + (size_t)cy * w;
+
+        for (uint32_t cx = 0; cx < w; cx += 2) {
+            uint8_t *l = y + (size_t)cy * 2 * w + cx;
+            int32_t cb = BCSH_LIM(3, c[cx] * 4 + in[1]) - 512;
+            int32_t cr = BCSH_LIM(3, c[cx + 1] * 4 + in[2]) - 512;
+            int32_t ly = l[w + 1] * 4, g;
+            unsigned n = 0;
+
+            for (unsigned i = 0; i < 4; i++) {
+                uint8_t *q = l + i / 2 * w + i % 2;
+                int32_t t = BCSH_LIM(0, *q * 4 + in[0]);
+
+                t = (m[0][0] * t + m[0][1] * cb + m[0][2] * cr + 512) >> 10;
+                t = isp_bcsh_curve(BCSH_LIM(1, t), x, v, sl, 8, 512);
+                t = BCSH_LIM(2, t + off[0]);
+                *q = MIN((t + 2) >> 2, 255);
+            }
+            /* the last node is the fourth stretch's still */
+            while (n < 5 && ly >= lx[n + 1] + (n == 4)) {
+                n++;
+            }
+            g = lv[n] + (n < 5 ? ((ly - lx[n]) * ls[n]) >> 10 : 0);
+            g = (sat * g + 512) >> 10;
+            for (unsigned i = 0; i < 2; i++) {
+                int32_t t = (m[i + 1][1] * cb + m[i + 1][2] * cr + 512) >> 10;
+
+                t = BCSH_LIM(4, t + 512) - 512;
+                if (sat_on) {
+                    t = (t * g + 512) >> 10;
+                }
+                t = MIN(MAX(t + 512, 0), 1023);
+                t = BCSH_LIM(5, t + off[i + 1]);
+                c[cx + i] = MIN((t + 2) >> 2, 255);
+            }
+        }
+    }
+#undef BCSH_LIM
+#undef BCSH_H
+}
+
+/*
+ * The RDMA's NV12 frame, in at module @inj, through the stages the model has
+ * and out by the WDMA where that takes a module behind it: the Y at +0x104c
+ * (its lines +0x1054 bits 15:0 apart), the Cb and Cr at +0x1050 (+0x1058),
+ * whose write starts it. The core and its channels do not take it here.
+ */
+static void isp_raw32_nv12(IngenicIspState *s, unsigned inj)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    hwaddr base = l->raw32;
+    uint32_t ctl = R(base + RAW32_CTL), tap = extract32(ctl, 0, 8);
+    uint32_t w, h, top = R(ISP_TOP_BYPASS);
+    g_autofree uint8_t *pic = NULL, *out = NULL;
+    size_t n;
+
+    if (!isp_raw32_size(s, &w, &h)) {
+        return;
+    }
+    if (tap > inj && isp_raw32_wdma_busy(s) && !s->w32_en) {
+        isp_raw32_flush(s);
+    } else if (tap > inj && isp_raw32_wdma_busy(s) &&
+               extract32(ctl, 16, 3) == 4) {
+        n = (size_t)w * h;
+        pic = g_malloc(n * 3 / 2);
+        for (uint32_t y = 0; y < h * 3 / 2; y++) {
+            hwaddr a = y < h ? R(base + RAW32_RDMA_ADDR) + (hwaddr)y *
+                               (R(base + RAW32_RDMA_STRIDE) & 0xffff)
+                             : R(base + RAW32_RDMA_UV) + (hwaddr)(y - h) *
+                               (R(base + RAW32_RDMA_UV_STRIDE) & 0xffff);
+
+            address_space_read(&address_space_memory, a,
+                               MEMTXATTRS_UNSPECIFIED, pic + (size_t)y * w,
+                               w);
+        }
+        if (inj <= 39 && tap >= 39) {
+            IspYdns p = { .w = w, .h = h, .y = pic, .uv = pic + n };
+
+            out = g_malloc(n * 3 / 2);
+            p.oy = out;
+            p.ouv = out + n;
+            if (isp_ydns(s, &p)) {
+                uint8_t *t = pic;
+
+                pic = out;
+                out = t;
+            }
+        }
+        if (l->bcsh && inj <= 40 && tap >= 40 && !(top & T32_BYPASS_BCSH)) {
+            isp_t32_bcsh(s, pic, pic + n, w, h);
+        }
+        if (!extract32(ctl, 24, 1)) {
+            for (size_t i = n; i < n * 3 / 2; i += 2) {
+                uint8_t t = pic[i];
+
+                pic[i] = pic[i + 1];
+                pic[i + 1] = t;
+            }
+        }
+        isp_raw32_plane(s, s->w32_q[0][0], pic, w, h,
+                        R(base + RAW32_STRIDE) & 0xffff);
+        if (s->w32_n[1]) {
+            isp_raw32_plane(s, s->w32_q[1][0], pic + n, w, h / 2,
+                            R(base + RAW32_STRIDE) >> 16);
+        }
+        trace_ingenic_isp_raw32_wdma(0, s->w32_q[0][0], tap, 4);
+        s->w32_c[0] = (s->w32_c[0] + 1) & 7;
+        s->w32_c[1] = (s->w32_c[1] + 1) & 7;
+        isp_raise(s, l->pipe[0].int_sta, RAW32_INT_WDMA);
+        isp_tick(s, &l->dma, RAW_DMA_WDMA);
+    }
+    isp_raise(s, l->pipe[0].int_sta, RAW32_INT_RDMA);
+    isp_tick(s, &l->dma, RAW_DMA_RDMA);
+    isp_update(s);
+}
+
 /*
  * A VIC frame on a T32: into the WDMA at a module before the RDMA's, which
  * the frame ends at; true when it goes no further
@@ -12362,7 +12890,7 @@ static bool isp_raw32_vic_frame(IngenicIspState *s, ImageSensorState *sensor,
                                 uint32_t frame)
 {
     const IngenicIspLayout *l = isp_layout(s);
-    unsigned inj = isp_raw32_inject(s);
+    unsigned inj = isp_raw32_inject(s) ?: isp_raw32_inject_nv12(s);
 
     if (!inj || extract32(R(l->raw32 + RAW32_CTL), 0, 8) < inj) {
         isp_raw32_wdma_frame(s, sensor, frame);
@@ -12427,6 +12955,13 @@ static bool isp_raw32_write(IngenicIspState *s, hwaddr o, uint32_t v)
         if (isp_raw32_inject(s) && (R(base + RAW32_RDMA_MODE) & 0xf) == 1) {
             R(base + RAW32_RDMA_LAST) = v;
             isp_raw_rdma_frame(s, v);
+        }
+        return true;
+    case RAW32_RDMA_UV:
+        R(base + o) = v;
+        if (isp_raw32_inject_nv12(s) && !s->gated) {
+            R(base + RAW32_RDMA_LAST) = R(base + RAW32_RDMA_ADDR);
+            isp_raw32_nv12(s, isp_raw32_inject_nv12(s));
         }
         return true;
     }

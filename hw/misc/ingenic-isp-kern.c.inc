@@ -567,3 +567,123 @@ static void ISPK_ATTR ISPK(awb_span)(const uint8_t *restrict l,
         }
     }
 }
+
+/*
+ * The T32's YDNS (isp_ydns()). The rows @u, @c and @d have a sample more at
+ * either end. ydns_edge: each sample's edge measure, the sum of the four
+ * 3 x 3 Prewitt gradients
+ */
+static void ISPK_ATTR ISPK(ydns_edge)(const uint8_t *restrict u,
+                                      const uint8_t *restrict c,
+                                      const uint8_t *restrict d,
+                                      uint16_t *restrict e, size_t n)
+{
+    for (size_t x = 0; x < n; x++) {
+        int16_t up = u[x - 1] + u[x] + u[x + 1];
+        int16_t dn = d[x - 1] + d[x] + d[x + 1];
+        int16_t l = u[x - 1] + c[x - 1] + d[x - 1];
+        int16_t r = u[x + 1] + c[x + 1] + d[x + 1];
+        int16_t a = c[x + 1] + d[x] + d[x + 1] - u[x - 1] - u[x] - c[x - 1];
+        int16_t b = c[x - 1] + d[x] + d[x - 1] - u[x + 1] - u[x] - c[x + 1];
+        int16_t h = r - l, v = dn - up;
+
+        h = h < 0 ? -h : h;
+        v = v < 0 ? -v : v;
+        a = a < 0 ? -a : a;
+        b = b < 0 ? -b : b;
+        e[x] = h + v + a + b;
+    }
+}
+
+/* The median of each 3 x 3 */
+static void ISPK_ATTR ISPK(ydns_median)(const uint8_t *restrict u,
+                                        const uint8_t *restrict c,
+                                        const uint8_t *restrict d,
+                                        uint8_t *restrict m, size_t n)
+{
+#define YDNS_LO(a, b)       ((a) < (b) ? (a) : (b))
+#define YDNS_HI(a, b)       ((a) < (b) ? (b) : (a))
+#define YDNS_SORT(a, b)     (t = YDNS_LO(a, b), b = YDNS_HI(a, b), a = t)
+    for (size_t x = 0; x < n; x++) {
+        uint8_t p0 = u[x - 1], p1 = u[x], p2 = u[x + 1];
+        uint8_t p3 = c[x - 1], p4 = c[x], p5 = c[x + 1];
+        uint8_t p6 = d[x - 1], p7 = d[x], p8 = d[x + 1], t;
+
+        YDNS_SORT(p1, p2);
+        YDNS_SORT(p4, p5);
+        YDNS_SORT(p7, p8);
+        YDNS_SORT(p0, p1);
+        YDNS_SORT(p3, p4);
+        YDNS_SORT(p6, p7);
+        YDNS_SORT(p1, p2);
+        YDNS_SORT(p4, p5);
+        YDNS_SORT(p7, p8);
+        p3 = YDNS_HI(p0, p3);
+        p5 = YDNS_LO(p5, p8);
+        YDNS_SORT(p4, p7);
+        p6 = YDNS_HI(p3, p6);
+        p4 = YDNS_HI(p1, p4);
+        p2 = YDNS_LO(p2, p5);
+        p4 = YDNS_LO(p4, p7);
+        YDNS_SORT(p4, p2);
+        p4 = YDNS_HI(p6, p4);
+        m[x] = YDNS_LO(p4, p2);
+    }
+#undef YDNS_LO
+#undef YDNS_HI
+#undef YDNS_SORT
+}
+
+/*
+ * @c towards its medians @m by the weights @wt, which fall off where the
+ * edge measure @e >> @sh passes @thr, to nothing @lw (as a shift) past it
+ */
+static void ISPK_ATTR ISPK(ydns_mix)(const uint8_t *restrict c,
+                                     const uint8_t *restrict m,
+                                     const uint16_t *restrict e,
+                                     const uint8_t *restrict wt,
+                                     uint8_t *restrict o, size_t n,
+                                     unsigned sh, int16_t thr, unsigned lw)
+{
+    int16_t span = 1 << lw;
+
+    /* 16 bits hold it all, the last product as a size and a sign */
+    for (size_t x = 0; x < n; x++) {
+        int16_t k = thr + span - (e[x] >> sh);
+        int16_t t = m[x] - c[x], neg;
+        uint16_t a;
+
+        k = MIN(MAX(k, 0), span);
+        t = (int16_t)(t * k + (span >> 1)) >> lw;
+        neg = t >> 15;
+        a = (t ^ neg) - neg;
+        a = (uint16_t)(a * wt[x] + 128 + neg) >> 8;
+        o[x] = c[x] + ((a ^ neg) - neg);
+    }
+}
+
+/* A row of the chroma's running mean down the columns, by the shares @a */
+static void ISPK_ATTR ISPK(ydns_down)(uint8_t *restrict st,
+                                      const uint8_t *restrict c,
+                                      const uint8_t *restrict a, size_t n)
+{
+    for (size_t x = 0; x < n; x++) {
+        st[x] = (uint16_t)(st[x] * a[x] + c[x] * (256 - a[x]) + 128) >> 8;
+    }
+}
+
+/* @c towards the mean of the two running means by the weights @wt */
+static void ISPK_ATTR ISPK(ydns_uv)(const uint8_t *restrict c,
+                                    const uint8_t *restrict v,
+                                    const uint8_t *restrict h,
+                                    const uint8_t *restrict wt,
+                                    uint8_t *restrict o, size_t n)
+{
+    for (size_t x = 0; x < n; x++) {
+        int16_t t = ((v[x] + h[x] + 1) >> 1) - c[x], neg = t >> 15;
+        uint16_t a = (t ^ neg) - neg;
+
+        a = (uint16_t)(a * wt[x] + 128 + neg) >> 8;
+        o[x] = c[x] + ((a ^ neg) - neg);
+    }
+}
