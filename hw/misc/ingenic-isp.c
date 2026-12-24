@@ -7591,9 +7591,10 @@ static bool isp_mdns_weights(IngenicIspState *s, const IngenicIspMdns *m,
  *
  * - +0x50 bit 0 runs it on Y and bit 4 on U and V.
  *
- * All of 52 settings came out the same to the byte, on noise and on blocks.
- * Assumed: that ages past 7 weigh as 7 (a T32's go to 15; a picture put in
- * behind the reducer weighs as 7), and that the edges repeat outwards.
+ * All of 52 settings came out the same to the byte, on noise and on blocks,
+ * and so did the picture's corners: its edges repeat outwards. Assumed: that
+ * ages past 7 weigh as 7. A still scene's blocks are all at 15, but a picture
+ * put in behind the reducer weighs as 7 whatever the ages are.
  *
  * BCSH, only on what the RDMA puts in: on silicon it holds the colour
  * correction (a T32LQ with an SC4336P multiplies the chroma by 2.7 and takes

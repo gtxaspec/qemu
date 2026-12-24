@@ -33,6 +33,7 @@ typedef struct T32Stage {
         uint32_t off, val;
     } regs[64];
     const char *y, *uv;
+    unsigned corner;            /* 1: the picture's first, 2: its last */
 } T32Stage;
 
 #include "ingenic-isp-stage-data.inc"
@@ -159,6 +160,10 @@ static void check(QTestState *qts, uint32_t addr, const char *want,
 
 static void test_stage(const void *data)
 {
+    static const uint32_t at[3][2] = {
+        { 420 * W + 640, 204 * W + 640 }, { 0, 0 },
+        { (H - 7) * W - 32, (H / 2 - 3) * W - 32 },
+    };
     const T32Stage *t = data;
     QTestState *qts = start(t->pic, 38);
 
@@ -168,8 +173,8 @@ static void test_stage(const void *data)
         qtest_writel(qts, ISP + t->regs[i].off, t->regs[i].val);
     }
     run(qts);
-    check(qts, OUT + 420 * W + 640, t->y, 8);
-    check(qts, OUT + (H + 204) * W + 640, t->uv, 4);
+    check(qts, OUT + at[t->corner][0], t->y, 8);
+    check(qts, OUT + W * H + at[t->corner][1], t->uv, 4);
     qtest_quit(qts);
 }
 

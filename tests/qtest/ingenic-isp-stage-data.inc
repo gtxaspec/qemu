@@ -1,7 +1,8 @@
 /*
  * What a T32LQ's YDNS and BCSH make of pictures put in by its raw RDMA: 32
  * samples from (640, 420) on 8 rows of the Y and 16 pairs from (640, 204) on
- * 4 rows of the chroma, Cb first
+ * 4 rows of the chroma, Cb first; or as many at the picture's first corner (1)
+ * or its last (2)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -274,5 +275,47 @@ static const T32Stage t32_stages[] = {
         "ffffffffffffffff08ff08ff08ff08ffb3c5b3c5b3c5b3c5ffacffacffacffac"
         "ffffffffffffffff08ff08ff08ff08ffb3c5b3c5b3c5b3c5ffacffacffacffac"
         "ffffffffffffffff08ff08ff08ff08ffb3c5b3c5b3c5b3c5ffacffacffacffac"
+    },
+    {
+        "ydns/first-corner", 1,
+        {
+            { 0x0e050, 0x00000011 }, { 0x0e060, 0x00001206 },
+            { 0x0e064, 0xffffffff }, { 0x0e068, 0xffffffff },
+            { 0x0e070, 0x00ffff40 }, { 0x0e074, 0xffffffff },
+            { 0x0e078, 0xffffffff },
+        },
+        "706d6d6d726975676565696a72726868706d6b6a667575703e3c363738333335"
+        "706d6d6c68686867656767696e6e707170706d6e686b7075253c393b33333436"
+        "6e6b6d6c6b686867676867686b6b6e6f6f707072656b71633e35373931333335"
+        "6d6d6c6d6c696767676969686a6b6b6b6d6b6f6b6c6e71712c3535303133393b"
+        "6c6d6d6d6f6f686768696a69686b6e6c6b6a6a69716f7061303232312d3c383b"
+        "726d6c696d696c6965656564676a706b6b6a6b696f6d6f6f272c2d2e373c3a37"
+        "776c676c6e6f6f6c6b6d62636467676b6a6a6b6463646f67252a2c31343a3732"
+        "736f6e6e6f6e6f706f6c65636364656a6a676764666468782d2c2c2e2c2b3132",
+        "c19bc199bf95bd9bbc9abf97b996c197b99bc199bd9aba9ac09cbf98bb96c09a"
+        "b99bb999b795b59bb49ab797b196b997b19bb999b59ab29ab89cb798b396b89a"
+        "bf9abf98bd94bb9aba99bd96b795bf96b79abf98bb99b899be9bbd97b995be99"
+        "ba95ba92b88fb695b593b891b28fba91b294ba93b694b394b995b892b490b994", 1
+    },
+    {
+        "ydns/last-corner", 1,
+        {
+            { 0x0e050, 0x00000011 }, { 0x0e060, 0x00001206 },
+            { 0x0e064, 0xffffffff }, { 0x0e068, 0xffffffff },
+            { 0x0e070, 0x00ffff40 }, { 0x0e074, 0xffffffff },
+            { 0x0e078, 0xffffffff },
+        },
+        "3c403e3e3e403e3d3d41403b3b403e32b7b6afafafb3b9b9bab4b9b9b1afadac"
+        "3f413e3e383f3e3d3a3c3e3d3e3d3c3cb6b1aeaeaeafb9b2bbb4b8b7b9afafb4"
+        "4041353e343e403f3c3e3d3d3f3b3c40abaeb0afafb5bdc0c0b4b6b7bcb9b4b4"
+        "3e413a3f3435353f403b383838393835adadaeb5b5b6c0c0c1b6b6b2b5b9bab3"
+        "4041413f3635363b43403c393c43432eb9aeadb4b3b5c0c2c1b9b2b0b8b9b8ac"
+        "3f3e3e413d36363a3b3c3c3e3d433d4ab1b5bbbbb6b6bec0c0b6b2b8b9bab7ac"
+        "3b3c3d3d3d38363a3f41444343434239bab7b9bab4b3b3bebeb8b6b8bdb9b1ae"
+        "3c3e383a3d3433334141453c4242413fbdb6afb0b0b0b0b8c0c0bebcbcbab0b0",
+        "9a7998769e779c7d9e789d769977977d9d769d77977d997a977e977697779c7d"
+        "a07a9e78a479a27fa479a3779f789d7ea377a3789d7e9f7b9d7f9d779d78a27e"
+        "a1789f75a576a37ca577a475a0769e7ca475a4769e7ca0799e7d9e759e76a37c"
+        "9d799b76a1779f7da178a0769c779a7da076a0779a7d9c7a9a7e9a769a779f7d", 2
     },
 };
