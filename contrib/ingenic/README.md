@@ -645,8 +645,8 @@ it: a slow guest counted as few as 7 of the VIC's a second. A T40's first
 pipeline takes the steps of a T40XP, six of the core and two of the VIC; that
 part counts 6.4 to 7.0 of the core, the guest 6.8 (`ingenic-isp-irq-test`).
 
-A T32's and a T23's take the steps noted at each run of the driver's
-handlers on a T32LQ and a T23N, the core's in rows of its own clock as
+A T32's, a T23's and a T21's take the steps noted at each run of the driver's
+handlers on a T32LQ, a T23N and a T21N, the core's in rows of its own clock as
 the T31's (`ingenic-isp-steps-test`). With several sensors on a T32 the bits
 of a frame still come together, as they do on the parts not named here. A
 frame of one streaming sensor, of the core and of the VIC:
@@ -655,11 +655,12 @@ frame of one streaming sensor, of the core and of the VIC:
 |---|---|---|
 | T32LQ | 6.6, 2.0 | 5.0, 2.0 |
 | T23N | 4.8, 2.0 | 5.0, 2.0 |
+| T21N | 3.2, 2.7 | 3.0, 3.0 |
 
 What a T32 has beyond the guest are the interrupts of its LSF (bit 30) and its
 TMO's second pass (31), which the driver starts from the LCE's and the TMO's
-statistics (8 and 9). Those are not
-modelled, and their bits do not rise.
+statistics (8 and 9). Those are not modelled, nor are a T21's ADR and defog
+statistics (20, 21), and their bits do not rise.
 
 A T40's and a T41's channel queues each finished frame's address until the
 driver reads it, five at most. Their tx-isp reads one an interrupt for some

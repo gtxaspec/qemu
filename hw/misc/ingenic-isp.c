@@ -210,7 +210,7 @@
  *   A VIC's status (bit 0: frame done, bit 4 on the T40: frame start) is
  *   masked by VIC_INT_MSK and cleared through VIC_INT_CLR. All of a
  *   frame's bits rise together as it is made, but on a T31 its end's, a
- *   period later, and on a T23, a T32, a T40 and a T41 all in steps
+ *   period later, and on a T21, a T23, a T32, a T40 and a T41 all in steps
  *   (see ingenic_t31_isp_steps and its like). A T40's second pipeline
  *   raises its own together, as a T32 does with several sensors.
  *
@@ -649,6 +649,11 @@ static const IngenicIspAf ingenic_t31_isp_af = {
     .bright = 0xb828, .count = 0xb8b8, .bufs = 0xb8a8, .last = 0xb8bc,
 };
 
+static const IngenicIspAf ingenic_t21_isp_af = {
+    .irq = BIT(19), .grid = 0x904, .cols = 0x908, .rows = 0x918,
+    .bright = 0x928, .count = 0x9b8, .bufs = 0x9a8, .last = 0x9bc,
+};
+
 static const IngenicIspAf ingenic_t32_isp_af = {
     .irq = BIT(6), .grid = 0x18040, .cols = 0x18044, .rows = 0x18064,
     .bright = 0x18074, .count = 0x18118, .bufs = 0x18108, .last = 0x1811c,
@@ -674,6 +679,7 @@ static const IngenicIspStats ingenic_t21_isp_stats = {
     .size = 0x004, .ae = 0x700, .awb = 0x800,
     .int_ae_zones = BIT(16), .int_ae_hist = BIT(17), .int_awb = BIT(18),
     .sum_bits = 21, .count_bits = 13, .older = true,
+    .af = &ingenic_t21_isp_af,
 };
 
 static const IngenicIspStats ingenic_t40_isp_stats = {
@@ -1722,6 +1728,7 @@ struct IngenicIspLayout {
     bool vpu_stall;                 /* a frame on too fast a VPU clock: T23 */
     const IngenicIspVicInt *vic_int;
     uint32_t vic_frame_start;
+    uint32_t vic_frame_more;        /* other bits it raises with each frame */
     hwaddr vic_frames;              /* counts the frames it takes */
     hwaddr mdma;                    /* its raw capture, if any */
     bool mdma_fifo;                 /* it takes its buffers from queues */
@@ -2059,6 +2066,37 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
     .par_unlocked = true,
 };
 
+/*
+ * A T21N (ov2735b, 1920x1080) as the T32LQ below, at 112.5 and 100 MHz, in
+ * rows of 2020 ISP clocks after the VIC's frame done:
+ *
+ *   2   16 and 17 (AE), 18 (AWB)
+ *   3   27, 20 (ADR)
+ *   7   21 (defog), 29
+ *   14  19 (AF)
+ *   17  0 and 1 (the channels' done)
+ *
+ * What 27 and 29 stand for is not known; the driver enables them and has no
+ * handler for either. The VIC raises 2 as well, 150 us after the frame done at
+ * either clock, and 1 as the next frame's first line comes; its driver does
+ * nothing on those. The core has no bit at a frame's start. These are the
+ * steps as the driver's handler finds them, 3.2 of the core a frame and 2.7 of
+ * the VIC. 20 and 21, whose statistics are not modelled, are not raised: they
+ * come with 27 and 29.
+ */
+#define T21_CHANS_DONE      0x7
+#define T21_UNNAMED         (BIT(27) | BIT(29))
+
+static const IngenicIspStep ingenic_t21_isp_steps[] = {
+    { .vic = VIC_INT_FRAME_DONE },
+    { .core = (uint32_t)~(BIT(19) | BIT(20) | BIT(21) | T21_UNNAMED |
+                          T21_CHANS_DONE), .rows = 2 },
+    { .core = BIT(20) | BIT(21) | T21_UNNAMED, .rows = 5 },
+    { .vic = BIT(2), .rows = -7, .us = 150 },
+    { .core = BIT(19) | T21_CHANS_DONE, .rows = 17, .us = -150 },
+    { .vic = BIT(1), .blank = 100, .rows = -17 },
+};
+
 static const IngenicIspLayout ingenic_t21_isp_layout = {
     .reset = ingenic_t21_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t21_isp_reset),
@@ -2070,6 +2108,12 @@ static const IngenicIspLayout ingenic_t21_isp_layout = {
         { .int_en = 0x080, .int_sta = 0x084, .int_clr = 0x088,
           .ch_en = 0x2304, .ch = 0x2400 },
     },
+    .int_frame_end = T21_UNNAMED,
+    .steps = ingenic_t21_isp_steps,
+    .nsteps = ARRAY_SIZE(ingenic_t21_isp_steps),
+    .step_chans = T21_CHANS_DONE,
+    .vic_frame_start = BIT(1),
+    .vic_frame_more = BIT(2),
     .ch_busy = 0x2308,
     .gate_holds = true,
     .vic_ungate = BIT(3),
@@ -3240,7 +3284,7 @@ static hwaddr isp_step_reg(const IngenicIspLayout *l, unsigned w)
 /* A VIC's bits of every frame */
 static uint32_t isp_vic_bits_frame(const IngenicIspLayout *l)
 {
-    return VIC_INT_FRAME_DONE | l->vic_frame_start;
+    return VIC_INT_FRAME_DONE | l->vic_frame_start | l->vic_frame_more;
 }
 
 /* A frame's bits that wait for its steps; false: they rise at once */
@@ -3292,7 +3336,7 @@ static void isp_step_raise(IngenicIspState *s, const uint32_t *bits)
 
 /*
  * A row of the frame through the core: its width and 100 clocks of the ISP,
- * as measured at 2560 on a T31X and a T32LQ and at 1920 on a T23N
+ * as measured at 2560 on a T31X and a T32LQ and at 1920 on a T23N and a T21N
  */
 static int64_t isp_step_row(IngenicIspState *s)
 {
@@ -9261,6 +9305,9 @@ static void isp_awb_write_pairs(IngenicIspState *s, unsigned pipe,
  *   second difference over 1 and 2 pixels, scaled to what a T31X sums at the
  *   edges in a room. A flat picture gives 0, where a sensor's noise gives a
  *   T31X about 1% of a zone's luma sum.
+ *
+ * A T21's AF (bit 19) is the same at 0x900 (a T21N's registers, tag and
+ * buffer), its ADR and defog are not and write nothing here.
  *
  * A T32's AF (bit 6) is a T41's, with a head of 8 bytes and the last of a
  * zone's 17 bytes put after the 16 of eight zones, or of a row's rest (a

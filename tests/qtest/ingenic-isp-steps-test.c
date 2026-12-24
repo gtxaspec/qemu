@@ -8,6 +8,7 @@
  *
  * - a T32LQ (sc4336p) at three ISP clocks
  * - a T23N (sc2336) at two
+ * - a T21N (ov2735b) at two
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -109,6 +110,28 @@ static void t23_blocks(QTestState *qts)
     qtest_writel(qts, ISP + 0x5b80, 3);
 }
 
+/* AE and AF; the channel's buffer */
+static void t21_blocks(QTestState *qts)
+{
+    qtest_writel(qts, ISP + 0x704, 0xf001f001);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, ISP + 0x708 + i * 4, 0x40404040);
+        qtest_writel(qts, ISP + 0x718 + i * 4, 0x24242424);
+        qtest_writel(qts, ISP + 0x72c + i * 4, AE_BUF + i * 0x1000);
+        qtest_writel(qts, ISP + 0x73c + i * 4, AE_BUF + 0x4000 + i * 0x800);
+        qtest_writel(qts, ISP + 0x83c + i * 4, ADR_BUF + i * 0x1000);
+        qtest_writel(qts, ISP + 0x808 + i * 4, 0x40404040);
+        qtest_writel(qts, ISP + 0x818 + i * 4, 0x24242424);
+        qtest_writel(qts, ISP + 0x908 + i * 4, 0xeeeeeeee);
+        qtest_writel(qts, ISP + 0x918 + i * 4, 0x86868686);
+        qtest_writel(qts, ISP + 0x9a8 + i * 4, AF_BUF + i * 0x1000);
+    }
+    qtest_writel(qts, ISP + 0x804, 0xf001f001);
+    qtest_writel(qts, ISP + 0x904, 0x80018003);
+    qtest_writel(qts, ISP + 0x928, 0xc8f1);
+    qtest_writel(qts, ISP + 0x9b8, 3);
+}
+
 static const Part parts[] = {
     {
         .name = "t32",
@@ -156,6 +179,24 @@ static const Part parts[] = {
             { .core = 1u << 12, .next = true },
         },
         .nsteps = 13,
+    }, {
+        .name = "t21", .args = "-machine ingenic-t21",
+        .mpll = 0x04a0484d, .pll_khz = 900000, .div = { 8, 9 },
+        .size = 0x04, .vic = 0x10000, .vic_size = 0x04, .vic_ctrl = 0,
+        .vic_stop = 2, .vic_sta = 0x100, .vic_clr = 0x108,
+        .en = 0x80, .sta = 0x84, .clr = 0x88,
+        .ch = 0x2400, .ch_en = 0x2304, .ch_size = 0, .y_stride = 0x80,
+        .uv_stride = 0x98, .y_push = 0x6c, .uv_push = 0x84, .done_y = 0x74,
+        .done_uv = 0x8c, .blocks = t21_blocks,
+        .steps = {
+            { .vic = 1 },
+            { .core = 7u << 16, .rows = 2 },
+            { .core = 1u << 27 | 1u << 29, .rows = 7 },
+            { .vic = 1u << 2, .us = 150 },
+            { .core = 1u << 19 | 1, .rows = 17 },
+            { .vic = 1u << 1, .next = true },
+        },
+        .nsteps = 6,
     },
 };
 
