@@ -1102,12 +1102,12 @@ static void test_t40nn_scaler(void)
 }
 
 /*
- * The T30's core drops frames silently, none through an interrupt: a
- * T30X's sc4236 at 48000 lines a second, 2048 pixels wide, kept at 111
- * MHz (0.885) and lost at 100 (0.983); a 1920 wide frame at 100 MHz
- * (0.922) loses every other one. The T20's, a jxf23's 33750 lines a second
- * at 1920 pixels, keeps its frames at 76.9 MHz (0.843) and 73 % of them at
- * 71.4 (0.907)
+ * The T30's core drops frames silently, none through an interrupt: all or
+ * none, by whether a line and 38 clocks fit into the sensor's line. A T30X's
+ * sc4236 at 48000 lines a second kept 2048 pixels at 109.1 MHz and lost them
+ * at 100, and kept 2304 at 112.5 and lost them at 111.1. The T20's, a
+ * jxf23's 33750 lines a second at 1920 pixels, keeps its frames at 76.9 MHz
+ * (0.843) and 73 % of them at 71.4 (0.907)
  */
 #define CORE            (ISP + 0x80000)
 #define DS1             (CORE + 0xc00)
@@ -1152,20 +1152,29 @@ static unsigned apical_frames(QTestState *qts, uint32_t mpll_reg,
 
 /* 24 MHz * 2 * (124 + 1) / (5 + 1): 1000 MHz, the T30's format; the T20's */
 #define PLL_1000        (124u << 20 | 5u << 14 | 1)
+#define PLL_900         (74u << 20 | 3u << 14 | 1)
+#define PLL_1200        (99u << 20 | 3u << 14 | 1)
 #define PLL_1000_T20    (125u << 20 | 3u << 14 | 1u << 11 | 1u << 8 | 1)
 
 static void test_t30_core(void)
 {
-    QTestState *qts = apical_start("ingenic-t30", "sc4236", 2048);
+    static const struct {
+        uint32_t width, pll;
+        unsigned div, frames;
+    } p[] = {
+        { 2048, PLL_1000, 8, 20 }, { 2048, PLL_1200, 10, 20 },
+        { 2048, PLL_1000, 9, 0 }, { 2304, PLL_1200, 9, 20 },
+        { 2304, PLL_900, 7, 20 }, { 2304, PLL_1000, 8, 0 },
+        { 1920, PLL_1000, 9, 20 },
+    };
 
-    g_assert_cmpuint(apical_frames(qts, PLL_1000, 8), ==, 20);
-    qtest_quit(qts);
-    qts = apical_start("ingenic-t30", "sc4236", 2048);
-    g_assert_cmpuint(apical_frames(qts, PLL_1000, 9), ==, 0);
-    qtest_quit(qts);
-    qts = apical_start("ingenic-t30", "sc4236", 1920);
-    g_assert_cmpuint(apical_frames(qts, PLL_1000, 9), ==, 10);
-    qtest_quit(qts);
+    for (unsigned i = 0; i < ARRAY_SIZE(p); i++) {
+        QTestState *qts = apical_start("ingenic-t30", "sc4236", p[i].width);
+
+        g_assert_cmpuint(apical_frames(qts, p[i].pll, p[i].div), ==,
+                         p[i].frames);
+        qtest_quit(qts);
+    }
 }
 
 /*

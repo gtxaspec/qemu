@@ -1379,8 +1379,8 @@ static const IngenicIspLoads ingenic_t23_isp_loads = {
  *
  * The core's input drops every other frame from a load of 0.92 (133 and 126
  * MHz at 2560 px) and all of them from 1.02 (120 MHz); it streamed at 0.853
- * (144 MHz). A T30X streamed at 0.885 and stalled at 0.983, so 0.90 and
- * 0.98 are chosen to fit both. The frame rate moved neither.
+ * (144 MHz). 0.90 and 0.98 are chosen between those. The frame rate moved
+ * neither.
  */
 static const IngenicIspLoad ingenic_t40_isp_load_rows[] = {
     { 150000, 3122, 3011 },

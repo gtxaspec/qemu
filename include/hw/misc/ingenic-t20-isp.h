@@ -65,6 +65,8 @@ struct IngenicT20IspClass {
     uint32_t max_khz;
     const IngenicT20IspKeep *keep;
     unsigned keeps;
+    /* The clocks a line takes beyond its pixels, in the load */
+    unsigned line_extra;
 };
 
 struct IngenicT20IspState {

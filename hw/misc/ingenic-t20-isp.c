@@ -2072,7 +2072,8 @@ static bool t20_isp_keeps(IngenicT20IspState *s, ImageSensorState *sensor)
         return true;
     }
     s->keep_acc += ingenic_t20_isp_keep_pm(c->keep, c->keeps,
-        (uint64_t)(R(CORE_WIDTH) & 0xffff) * rate * 1000 / hz);
+        (uint64_t)((R(CORE_WIDTH) & 0xffff) + c->line_extra) * rate * 1000 /
+        hz);
     if (s->keep_acc < 1000) {
         return false;
     }
@@ -2770,15 +2771,18 @@ static const IngenicT20IspKeep ingenic_t20_isp_keep[] = {
 };
 
 /*
- * A T30X (Wyze VDB1, sc4236 at 2048x1536, 48000 lines a second) with every
- * frame lost, silently, once the load passes 0.98: it streamed to 0.885
- * (2048 and 2304 px at 111 and 125 MHz) and stalled from 0.983 (100 and
- * 111 MHz). No clock of its divider fell between, so the half-rate band
- * that a T40 shows between 0.90 and 0.98 is assumed here; the limits are
- * those two fitted across both parts.
+ * A T30X (Wyze VDB1, sc4236) keeps every frame or, silently, none, at any
+ * of 14 loads: 2304 pixels at 30000 lines a second passed at 71.4 MHz
+ * (0.968) and not at 66.7 (1.037), at 48000 at 112.5 (0.983) and not at 111.1
+ * (0.995), and 2048 pixels at 48000 at 109.1 (0.901) and not at 100 (0.983).
+ * The 0.983 that passes at one width and not at the other makes a line a few
+ * clocks longer than its pixels: with 36 to 39 the limit is the line's time,
+ * and 38 is taken. The frames are back with the clock.
  */
+#define T30_LINE_EXTRA      38
+
 static const IngenicT20IspKeep ingenic_t30_isp_keep[] = {
-    { 900, 1000 }, { 901, 500 }, { 980, 500 }, { 981, 0 },
+    { 1000, 1000 }, { 1001, 0 },
 };
 
 /*
@@ -2851,6 +2855,7 @@ static void ingenic_t30_isp_class_init(ObjectClass *oc, const void *data)
     INGENIC_T20_ISP_CLASS(oc)->line_buffer = true;
     INGENIC_T20_ISP_CLASS(oc)->raw_blank = BIT(0);
     INGENIC_T20_ISP_CLASS(oc)->keep = ingenic_t30_isp_keep;
+    INGENIC_T20_ISP_CLASS(oc)->line_extra = T30_LINE_EXTRA;
     INGENIC_T20_ISP_CLASS(oc)->keeps = ARRAY_SIZE(ingenic_t30_isp_keep);
     INGENIC_T20_ISP_CLASS(oc)->reset = ingenic_t30_isp_reset;
     INGENIC_T20_ISP_CLASS(oc)->resets = ARRAY_SIZE(ingenic_t30_isp_reset);
