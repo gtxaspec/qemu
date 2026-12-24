@@ -205,6 +205,95 @@ static void test_bypass(void)
     qtest_quit(qts);
 }
 
+static int by_value(const void *a, const void *b)
+{
+    return *(const uint8_t *)a - *(const uint8_t *)b;
+}
+
+/* The reference @r with YDNS's weight 0x80 and no edge spared, into @o */
+static void smooth(const uint8_t *r, uint8_t *o, int w, int h)
+{
+    const uint8_t *c = r + w * h;
+    g_autofree uint8_t *v = g_memdup2(c, w * h / 2);
+    int along[2];
+
+    for (int i = 0; i < w * h; i++) {
+        uint8_t n[9];
+
+        for (int k = 0; k < 9; k++) {
+            int x = CLAMP(i % w + k % 3 - 1, 0, w - 1);
+            int y = CLAMP(i / w + k / 3 - 1, 0, h - 1);
+
+            n[k] = r[y * w + x];
+        }
+        qsort(n, 9, 1, by_value);
+        o[i] = r[i] + (((n[4] - r[i]) * 0x80 + 128) >> 8);
+    }
+    for (int i = w; i < w * h / 2; i++) {
+        v[i] = (v[i - w] * 0xc0 + c[i] * 0x40 + 128) >> 8;
+    }
+    for (int i = 0; i < w * h / 2; i++) {
+        int *a = &along[i % 2];
+
+        *a = i % w < 2 ? c[i] : (*a * 0xc0 + c[i] * 0x40 + 128) >> 8;
+        o[w * h + i] = c[i] + (((((v[i] + *a + 1) >> 1) - c[i]) * 0x80 +
+                                128) >> 8);
+    }
+}
+
+/*
+ * A stream's channel takes the noise reducer's reference through the YDNS,
+ * which the reference in memory does not show; passed by, or with no weight
+ * for the blocks' ages, the reference itself
+ */
+static void test_scene(void)
+{
+    enum { SW = 640, SH = 256, REF = 0x02000000, CH = 0x02100000 };
+    const uint32_t len = SW * SH * 3 / 2;
+    g_autofree uint8_t *ref = g_malloc(len), *got = g_malloc(len);
+    g_autofree uint8_t *want = g_malloc(len);
+    QTestState *qts = qtest_init("-machine ingenic-t32 -device image-sensor,"
+                                 "model=gc4653,bus=i2c0,fps=30,noise=on,"
+                                 "object=on");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, 0x10000090, 0);
+    qtest_writel(qts, ISP + 0x80, SW << 16 | SH);
+    qtest_writel(qts, ISP + 0xd040, REF);
+    qtest_writel(qts, ISP + 0xd044, SW);
+    qtest_writel(qts, ISP + 0xd048, REF + SW * SH);
+    qtest_writel(qts, ISP + 0xd04c, SW);
+    qtest_writel(qts, ISP + 0xd100, 32);
+    qtest_writel(qts, ISP + 0xd10c, (SH / 32) << 16 | SW / 32);
+    qtest_writel(qts, ISP + 0xe050, 0x11);
+    qtest_writel(qts, ISP + 0xe060, 0x12ff);
+    qtest_writel(qts, ISP + 0xe070, 0x00c0c001);
+    qtest_writel(qts, ISP + 0xf0040, 1);
+    qtest_writel(qts, ISP + 0xf0104, SW << 16 | SH);
+    qtest_writel(qts, ISP + 0xf0140, SW);
+    qtest_writel(qts, ISP + 0xf0160, SW);
+    qtest_writel(qts, ISP + 0x80010, 1);
+    qtest_clock_step(qts, 1000000000 / 30 * 3 / 2);
+    for (unsigned f = 0; f < 3; f++) {
+        static const uint32_t at[4] = { 0xe064, 0xe068, 0xe074, 0xe078 };
+
+        for (unsigned i = 0; i < 4; i++) {
+            qtest_writel(qts, ISP + at[i], f == 2 ? 0 : 0x80808080);
+        }
+        qtest_writel(qts, ISP + 0x40, f ? BYPASS & ~YDNS : BYPASS);
+        qtest_writel(qts, ISP + 0xf0130, CH);
+        qtest_writel(qts, ISP + 0xf0150, CH + SW * SH);
+        qtest_clock_step(qts, 1000000000 / 30);
+        qtest_memread(qts, REF, ref, len);
+        qtest_memread(qts, CH, got, len);
+        g_assert_cmphex(qtest_readl(qts, ISP + 0xf0138), ==, CH);
+        smooth(ref, want, SW, SH);
+        g_assert(memcmp(want, ref, SW * SH));
+        g_assert(!memcmp(got, f == 1 ? want : ref, len));
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -213,6 +302,7 @@ int main(int argc, char **argv)
         return 0;
     }
     qtest_add_func("ingenic-isp-stage/t32/bypass", test_bypass);
+    qtest_add_func("ingenic-isp-stage/t32/scene", test_scene);
     for (unsigned i = 0; i < ARRAY_SIZE(t32_stages); i++) {
         g_autofree char *path = g_strdup_printf("ingenic-isp-stage/t32/%s",
                                                 t32_stages[i].name);
