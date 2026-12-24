@@ -662,17 +662,22 @@ TMO's second pass (31), which the driver starts from the LCE's and the TMO's
 statistics (8 and 9). Those are not modelled, nor are a T21's ADR and defog
 statistics (20, 21), and their bits do not rise.
 
-A T40's and a T41's channel queues each finished frame's address until the
-driver reads it, five at most. Their tx-isp reads one an interrupt for some
-channels (the T40's 1 and 2, the T41's 0 and 2), so where a guest serves two
-frames' interrupts as one, an address stays behind until the stream
-restarts, and with two buffers the stream runs at half its rate from there,
-or stops the second time, as on the cameras. The status word tells: +0x7c of
-the channel (0x1331627c is the T40's channel 1, 0x133f017c the T41's 0)
-keeps reading 0x100 in bits 11:0 where 0x001 is empty. A driver that reads
-until the queue is empty recovers. The model is kinder in one thing: a
-buffer given back while a frame runs still takes that frame, unless an
-address was left behind (`ingenic-isp-done-test`).
+A T32's, a T40's and a T41's channel queues each finished frame's address
+until the driver reads it, five at most. Their tx-isp reads one an interrupt
+for some channels (the T32's all three with one sensor, the T40's 1 and 2,
+the T41's 0 and 2), so where a guest serves two frames' interrupts as one,
+an address stays behind until the stream restarts, and with two buffers the
+stream runs at half its rate from there, or stops the second time, as on the
+cameras; a T32's main over IVDC keeps its rate. The status word tells: the
+channel's +0x7c, on a T32 +0x3c (0x133f023c is the T32's channel 1,
+0x1331627c the T40's, 0x133f017c the T41's 0), keeps reading 0x100 in bits
+11:0 where 0x001 is empty. A driver that reads until the queue is empty
+recovers. The model is kinder in one thing: a buffer given back while a
+frame runs still takes that frame, unless an address was left behind. And a
+T32's next frame waits for a guest whose CPU the host kept from serving the
+last one's; interrupts the guest itself holds off for a frame (some 40 ms at
+30 fps, a long line on the serial console) cost what they do on the camera
+(`ingenic-isp-done-test`).
 
 The encoders behind them:
 

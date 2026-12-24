@@ -343,6 +343,9 @@ struct IngenicIspState {
     bool x_cpu_away;                    /* x-cpu-away, for the qtest */
     bool cpu_asked;                     /* its thread has yet to answer */
     bool cpu_masked;                    /* it had interrupts off, it said */
+    QEMUTimer *dones_timer;             /* looks while dones are unserved: */
+    uint32_t dones_ran;                 /* how often the CPU had run, */
+    uint32_t dones_waited;              /* and VIC 0's frame waited */
     uint32_t auto_bands;                /* the host's, once looked up */
     uint32_t khz[2], khz_cdr[2];        /* the clocks as the frame began */
     bool khz_ok;

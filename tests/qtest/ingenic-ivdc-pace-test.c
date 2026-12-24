@@ -699,9 +699,12 @@ static void t32_push(QTestState *qts, uint32_t size)
     qtest_writel(qts, T32_ISP_CH0 + 0x50, 0x81000000);
 }
 
-static void test_t32_serve(void)
+/* A T33's; a T32's frames go on, see ingenic-isp-done-test */
+static void test_t33_serve(void)
 {
-    QTestState *qts = qtest_init("-machine ingenic-t32 -device image-sensor,"
+    QTestState *qts = qtest_init("-machine ingenic-t32 "
+                                 "-global ingenic-t31.soc-variant=t33l "
+                                 "-device image-sensor,"
                                  "model=jxq03,bus=i2c0,fps=25");
 
     qtest_writel(qts, CPM_CLKGR0, 0);
@@ -837,7 +840,7 @@ int main(int argc, char **argv)
                         GUINT_TO_POINTER(LATE_SAVE | 3000 * 2), test_late);
     qtest_add_data_func("/ingenic-ivdc-pace/t23/late/two/save",
                         GUINT_TO_POINTER(LATE_SAVE | 7800 * 2 | 1), test_late);
-    qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
+    qtest_add_func("/ingenic-ivdc-pace/t33/serve", test_t33_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
     qtest_add_func("/ingenic-ivdc-pace/t32/untaken", test_t32_untaken);
     return g_test_run();

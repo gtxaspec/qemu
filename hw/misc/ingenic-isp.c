@@ -27,15 +27,16 @@
  *   the driver drains while +0x7c bit 0 (empty) is clear (bits 11:8 count
  *   the entries): +0x74 gives the Y address and pops the entry, +0x8c and
  *   +0x90 its UV address and frame number. With no buffer queued the
- *   channel drops the frame. A T40's and a T41's go on while entries are
- *   unread (done_unread), as a T31X's do, each kept until read. The T40's
+ *   channel drops the frame. A T32's, a T40's and a T41's go on while entries
+ *   are unread (done_unread), as a T31X's do, each kept until read. The T40's
  *   driver reads one entry of channels 1 and 2 an interrupt, the T41's one of
- *   0 and 2: two dones served as one leave an entry behind for good, each
- *   read then giving the frame before, and of two buffers one goes round, for
- *   half the frames (a T40XP and a T41NQ streaming, until a restart), as a
- *   frame takes only a buffer queued before it begins (see
- *   isp_push_late()). On the other parts, not measured, a frame is dropped
- *   too while the last is undrained. On a T23DL, T31X and
+ *   0 and 2, the T32's with one sensor one of each: two dones served as one
+ *   leave an entry behind for good, each read then giving the frame before,
+ *   and of two buffers one goes round, for half the frames (a T32LQ, a T40XP
+ *   and a T41NQ streaming, until a restart), as a frame takes only a buffer
+ *   queued before it begins (see isp_push_late()). On the other parts, not
+ *   measured, a frame is dropped too while the last is undrained (a T32 Pro's
+ *   entries are kept, inferred). On a T23DL, T31X and
  *   T40XP a frame goes out on the channels enabled as it reached the MSCA
  *   (when the T23's and T40's busy bits set): one disabled mid-frame still
  *   puts it out, one enabled mid-frame waits for the next frame. A T31X
@@ -1858,6 +1859,9 @@ struct IngenicIspLayout {
                                     /* or what the Y read just popped */
     bool ivdc_no_done;              /* an IVDC frame leaves no done entry */
     bool ivdc_serve;                /* its interrupt is served first */
+    bool cpu_serves;                /* a frame waits for a guest that had */
+                                    /* no host CPU to serve the last one's */
+                                    /* dones: see isp_dones_wait() */
     bool ivdc_no_scale;             /* a scaled channel 0 sends no IVDC frame */
     bool done_unread;               /* a frame goes on, done entries */
                                     /* unread; a full FIFO loses one */
@@ -2406,6 +2410,10 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
     .reset = ingenic_t32_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t32_isp_reset),
     .chan = &ingenic_t23_isp_chan_regs,
+    .done_unread = true,
+    .done_ptrs = true,
+    .push_begun = true,
+    .cpu_serves = true,
     .drop = 0x20,
     .drop_mark = UINT32_MAX,
     .clr_bit0 = true,
@@ -2432,7 +2440,6 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
     .dma = { 0x300b0, 0x300b8, 0x300b4, 0, 0, false },
     .masks = ingenic_t32_isp_masks,
     .nmasks = ARRAY_SIZE(ingenic_t32_isp_masks),
-    .ivdc_serve = true,
     .ivdc_no_scale = true,
 };
 
@@ -3055,9 +3062,10 @@ static const char *isp_reg_name(IngenicIspState *s, hwaddr off, char *buf)
  * 11:8, the read pointer in 15:12 and the write pointer in 19:16, both
  * running 0 to 4. A T31X with each frame read reads 0x11001, 0x22001, ...
  * 0x44001, 0x1: empty with the pointers equal. The stock driver drains the
- * done while bit 0 is clear. A T40XP's and a T41NQ's done read the same (one
- * entry 0x4100, 0x10100, ... 0x43100, two 0x3200, 0x14200, ...); that a sixth
- * is lost there too is taken from the T31X, their push statuses not looked at.
+ * done while bit 0 is clear. A T32LQ's, a T40XP's and a T41NQ's done read the
+ * same (one entry 0x4100, 0x10100, ... 0x43100, two 0x3200, 0x14200, ...); that
+ * a sixth is lost there too is taken from the T31X, their push statuses not
+ * modelled.
  */
 #define ISP_FIFO_PTRS   5
 
@@ -3473,6 +3481,8 @@ static void isp_ivdc_start(IngenicIspState *s)
     }
 }
 
+static void isp_dones_watch(IngenicIspState *s);
+
 /* The step a frame is at, and those near it: its bits rise */
 static void isp_step(IngenicIspState *s)
 {
@@ -3505,6 +3515,9 @@ static void isp_step(IngenicIspState *s)
     }
     s->core_started |= (bits[0] & l->step_start) != 0;
     s->vic_started |= (bits[3] & l->vic_frame_start) != 0;
+    if (l->cpu_serves && (bits[cw] & l->step_chans)) {
+        isp_dones_watch(s);
+    }
     isp_step_raise(s, bits);
     if (bits[cw] & l->step_chans) {
         isp_ivdc_start(s);
@@ -8911,7 +8924,8 @@ static bool isp_ivdc_begun(IngenicIspState *s)
  * the next frame has begun without one. A T40XP's frame takes only a buffer
  * queued by then: one queued 2 to 24 ms after the last frame's end went to the
  * frame after the next, which is what makes a done entry left behind cost
- * every second frame (a T41NQ loses as many; when it takes them was not
+ * every second frame (a T32LQ loses as many, and left one queued 5 ms into a
+ * frame for the next; a T41NQ loses as many, when it takes them was not
  * looked at). A TCG guest is often later than that with a buffer the part's
  * would have queued in time, so the model holds it to this only while a done
  * entry stays unread for a whole frame (isp_chan_frame()).
@@ -8962,8 +8976,13 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
      * an entry must stay until read (inferred, no T32 Pro to measure).
      */
     unread = ch->done_n && !l->late_done && !l->done_unread;
+    /*
+     * A T32LQ's main over IVDC keeps its rate with an entry left behind: its
+     * handler gives the ring's address back at once, in time on the part
+     */
     late = (ch->done_n || (n && isp_ivdc_begun(s))) &&
-           (s->push_late[p] & BIT(n));
+           (s->push_late[p] & BIT(n)) &&
+           (n || !(ch->y[ch->y_rd] & ISP_IVDC_ADDR));
     if (!ch->y_n || !ch->uv_n || unread || late ||
         (l->push_latch && !p && !n && s->msca_latched[0] &&
          !s->ch0_latched)) {
@@ -12061,6 +12080,89 @@ static bool isp_cpu_away(IngenicIspState *s)
     return s->cpu_masked;
 }
 
+/* Whether the channels' done interrupt of the last frame waits for the guest */
+static bool isp_dones_unserved(IngenicIspState *s)
+{
+    const IngenicIspPipe *pipe = &isp_layout(s)->pipe[0];
+
+    return R(pipe->done_sta) & R(pipe->done_en) & isp_layout(s)->step_chans;
+}
+
+/*
+ * A T32LQ's handler reads one done entry an interrupt: with its interrupts
+ * off for 20 ms nothing is lost at 30 fps, for 40 two frames' dones become
+ * one interrupt and an entry stays behind until the stream restarts. So a
+ * guest does here, but one the host keeps from running must not: its handler
+ * would have served the first long since. While the dones are unserved the
+ * CPU's thread is asked for an answer every ms, which it gives between two
+ * blocks of the guest's code, interrupts on or off, and VIC 0's next frame
+ * waits (isp_dones_wait()) for one that has not had half a frame's time (the
+ * dones rise some ms late here, which leaves less of it than on the part).
+ * -icount's clock stands with the CPU, and qtest has none.
+ */
+#define DONES_WAIT_MAX      1000    /* chosen: ms a frame waits, at most */
+
+static bool isp_cpu_ran(IngenicIspState *s)
+{
+    if (icount_enabled() || qtest_enabled()) {
+        return !s->x_cpu_away;
+    }
+    if (s->cpu_asked) {
+        return false;
+    }
+    s->cpu_asked = true;
+    async_run_on_cpu(first_cpu, isp_cpu_answer, RUN_ON_CPU_HOST_PTR(s));
+    return true;
+}
+
+static void isp_dones_timer(void *opaque)
+{
+    IngenicIspState *s = opaque;
+
+    if (!isp_dones_unserved(s)) {
+        return;
+    }
+    s->dones_ran += isp_cpu_ran(s);
+    timer_mod(s->dones_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
+/* The channels' done rise now */
+static void isp_dones_watch(IngenicIspState *s)
+{
+    if (!isp_dones_unserved(s)) {
+        s->dones_ran = 0;
+    }
+    timer_mod(s->dones_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
+/* The dones are unserved by the guest's own doing: the sensor goes on */
+static bool isp_dones_left(IngenicIspState *s, int64_t period)
+{
+    return isp_layout(s)->cpu_serves && isp_dones_unserved(s) &&
+           s->dones_ran >= period / 2 / SCALE_MS;
+}
+
+static bool isp_dones_wait(IngenicIspState *s, int64_t period)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+
+    if (l->cpu_serves && s->dones_waited < DONES_WAIT_MAX &&
+        ((s->step_bits[4] & l->step_chans) ||
+         (isp_dones_unserved(s) && !isp_dones_left(s, period)))) {
+        s->dones_waited++;
+        if (!timer_pending(s->dones_timer)) {
+            /* a snapshot was loaded meanwhile */
+            timer_mod(s->dones_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+        }
+        return true;
+    }
+    s->dones_waited = 0;
+    return false;
+}
+
 /*
  * VIC @v looks again: the holds start later by what it missed, looking late,
  * and by all of the time since it last looked if the guest's CPU did not run
@@ -12097,7 +12199,12 @@ static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
 
     isp_hold_shift(s, v, now);
     if (!v->n && !isp_turns(s)) {
-        bool busy = s->ivdc_coding || s->ivdc_waiting;
+        /*
+         * With its interrupts off a T32's guest neither takes the frame nor
+         * clears the overflow that brings, and the sensor does not wait
+         */
+        bool busy = s->ivdc_coding ||
+                    (s->ivdc_waiting && !isp_dones_left(s, period));
 
         if (busy && !s->ivdc_held) {
             s->ivdc_held = now;
@@ -12118,6 +12225,9 @@ static const char *isp_frame_held(IngenicIspState *s, IngenicIspVic *v,
             }
         } else {
             s->ivdc_unserved = 0;
+        }
+        if (isp_dones_wait(s, period)) {
+            return "the guest's CPU kept from the last frame's dones";
         }
     }
     if (!isp_vic_waits(s) || v->n) {
@@ -15504,6 +15614,8 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     timer_del(s->start_timer);
     s->start_at = -1;
     s->start_waits = false;
+    timer_del(s->dones_timer);
+    s->dones_ran = s->dones_waited = 0;
     isp_steps_stop(s, true);
     s->hold_stats = false;
     s->held_stats = 0;
@@ -15674,6 +15786,7 @@ static void ingenic_isp_init(Object *obj)
     s->late_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_late_timer, s);
     s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_start_timer, s);
     s->step_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_step_timer, s);
+    s->dones_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_dones_timer, s);
     s->step = UINT32_MAX;
     s->start_at = -1;
     s->bh = aio_bh_new(iohandler_get_aio_context(), isp_due_bh, s);
@@ -16341,6 +16454,8 @@ static int ingenic_isp_pre_load(void *opaque)
     isp_quiesce(s);
     s->due = 0;
     memset(s->push_late, 0, sizeof(s->push_late));
+    timer_del(s->dones_timer);
+    s->dones_ran = s->dones_waited = 0;
     isp_steps_stop(s, true);
     for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
         s->vic[v].polled = 0;           /* on the clock before the load */
