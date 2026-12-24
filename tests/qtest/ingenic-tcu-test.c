@@ -92,8 +92,9 @@ static const TcuCase cases[] = {
     /* a T32LQ's TMR has the bits of eight channels, four of them there */
     { "t32lq", "ingenic-t32", "ingenic-t31", 0x01ff80ff, 4, true },
     { "t32nq", "ingenic-t32", "ingenic-t31", 0x01ff80ff, 4, true },
-    /* the Pro is not measured: it keeps the model's eight */
-    { "t32prozl", "ingenic-t32", "ingenic-t31", 0x01ff80ff },
+    /* the Pro and the T33 are not measured: four, as their kernels name */
+    { "t32prozl", "ingenic-t32", "ingenic-t31", 0x01ff80ff, 4 },
+    { "t33l", "ingenic-t33", "ingenic-t31", 0x00ff80ff, 4 },
     { "t40n", "ingenic-t40", "ingenic-t40", 0x00ff80ff },
     { "t41lq", "ingenic-t41", "ingenic-t40", 0x01ff80ff },
     { "a1n", "ingenic-a1", "ingenic-a1", 0x01ff80ff },

@@ -1924,11 +1924,16 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
          * bit 24, TFSR sets the eight channels' flags, but TFR and TMR
          * take no direct write and TFSR does not set bit 24 (read at a
          * U-Boot prompt). The other revision 4 grades are taken to share
-         * its die; the T32 Pro (revision 5) is unmeasured and keeps eight
+         * its die. The T32 Pro (revision 5) is unmeasured: it has four
+         * channels because the vendor T32 kernel it runs names channels
+         * 0 to 3 only (devicetree and PWM), as it does on every part
+         * measured so far (T10, T20, T21, T31, T32LQ, T40, T41, A1: the
+         * driver's count is the silicon's). Its other T32LQ behaviour
+         * stays unmeasured.
          */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "flags", 0x01ff80ff);
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
         if ((s->harb0_cpuid & 0xf) != 5) {
-            qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
             qdev_prop_set_bit(DEVICE(&s->tcu), "flags-set-only", true);
         }
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tdfr-reset", 0);
@@ -1949,6 +1954,11 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-wdts-runs", true);
         break;
     case 0x0033:
+        /*
+         * Four channels: the vendor T33 kernel names channels 0 to 3
+         * only (devicetree and PWM), as the T32's does; TMR is unmeasured
+         */
+        qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
         /* a T33L's at U-Boot: as a T32's, but its clear lands at once */
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-reset-above", true);
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-tcnt-ro", true);
