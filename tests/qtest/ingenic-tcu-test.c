@@ -1015,7 +1015,7 @@ static void test_wdt_wrap(void)
 
 /*
  * TSR out of reset has only WDTS set on every part measured, read at a
- * U-Boot prompt after two cold boots; the T30, T33 and T40N are unmeasured
+ * U-Boot prompt; the T33 and T40N are unmeasured
  */
 static void test_tsr_reset(void)
 {
@@ -1025,6 +1025,7 @@ static void test_tsr_reset(void)
     } parts[] = {
         { "-machine ingenic-t31", 1u << 16 },
         { "-machine ingenic-t20", 1u << 16 },
+        { "-machine ingenic-t30", 1u << 16 },
         { "-machine ingenic-t21", 1u << 16 },
         { "-machine ingenic-t32", 1u << 16 },
         { "-machine ingenic-t41", 1u << 16 },
@@ -1033,7 +1034,6 @@ static void test_tsr_reset(void)
         { "-machine ingenic-a1", 1u << 16 },
         { "-machine ingenic-t40 -global ingenic-t40.soc-variant=t40xp",
           1u << 16 },
-        { "-machine ingenic-t30", 0 },
         { "-machine ingenic-t33", 0 },
         { "-machine ingenic-t40", 0 },
     };
@@ -1051,8 +1051,9 @@ static void test_tsr_reset(void)
 }
 
 /*
- * With WDTS set a T21N, T23N or T31X drops writes to TDR, TCSR and TCER (a
- * clock-off watchdog, tried at a U-Boot prompt); a T41NQ takes them
+ * With WDTS set a T21N, T23N, T30X or T31X drops writes to TDR, TCSR and
+ * TCER (a clock-off watchdog, tried at a U-Boot prompt, TCER not on the
+ * T30X); a T41NQ takes them
  */
 static void test_wdt_wdts_writes(void)
 {
@@ -1062,6 +1063,7 @@ static void test_wdt_wdts_writes(void)
     } parts[] = {
         { "ingenic-t21", true },
         { "ingenic-t23", true },
+        { "ingenic-t30", true },
         { "ingenic-t31", true },
         { "ingenic-t41", false },
     };

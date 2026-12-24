@@ -1972,20 +1972,22 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     /*
      * TSR out of reset has only WDTS set, so the watchdog's clock is off
      * until a TSCR write: read at a U-Boot prompt after two cold boots on
-     * a T10L, T20X, T21N, T23N, T31X and T32LQ. The T30 and T33 are
-     * unmeasured and keep 0.
+     * a T10L, T20X, T21N, T23N, T30X, T31X and T32LQ. The T33 is unmeasured
+     * and keeps 0.
      */
     if (ingenic_t31_family_bit(s->harb0_cpuid) &
-        (FAM_T10 | FAM_T20 | FAM_T21 | FAM_T23 | FAM_T31 | FAM_T32)) {
+        (FAM_T10 | FAM_T20 | FAM_T21 | FAM_T23 | FAM_T30 | FAM_T31 |
+         FAM_T32)) {
         qdev_prop_set_uint32(DEVICE(&s->tcu), "tsr-reset", 1u << 16);
     }
     /*
-     * With WDTS set a T21N's, T23N's and T31X's watchdog drops writes to
-     * TDR, TCSR and TCER, which read what they held: tried at a U-Boot
-     * prompt, the clock never cleared. The others are unmeasured
+     * With WDTS set a T21N's, T23N's, T30X's and T31X's watchdog drops
+     * writes to TDR, TCSR and TCER, which read what they held: tried at a
+     * U-Boot prompt, the clock never cleared (TCER not on the T30X). The
+     * others are unmeasured
      */
     if (ingenic_t31_family_bit(s->harb0_cpuid) &
-        (FAM_T21 | FAM_T23 | FAM_T31)) {
+        (FAM_T21 | FAM_T23 | FAM_T30 | FAM_T31)) {
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-wdts-drops", true);
     }
     /*
