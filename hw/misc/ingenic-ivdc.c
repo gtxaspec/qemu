@@ -60,6 +60,9 @@
  * every other one with two sensors' mains on the ring. On a T32 with
  * several sensors the next sensor's frame would end an untaken one on
  * the one-frame ring (ivdc_mem_line), its encoder's thread waking late.
+ * With one sensor a T32's or T33's untaken frame overflows as the next is
+ * due instead: libimp leaves those above the main's frame rate, and a
+ * T32LQ's other channel went on at 30 a second beside a main at 15.
  * The ISP also holds its next frame while the Helix codes one
  * (ingenic_isp_ivdc_coding()).
  *
@@ -484,6 +487,7 @@ static void ivdc_frame_in(void *opaque, int n, int level)
     IngenicIvdcState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t period = now - s->began;
+    bool several = s->sensor != n;
 
     if (!level) {
         return;
@@ -511,7 +515,9 @@ static void ivdc_frame_in(void *opaque, int n, int level)
     s->line_ns = MAX(period * 3 / 4 / s->lines, 1);
     s->state = FRAME_LIVE;
     s->held = s->hold_lines;
-    s->held_until = now + MAX(period, IVDC_HOLD_NS);
+    /* with one sensor an untaken frame must not delay the next */
+    s->held_until = now + (s->match && !several ? period * 7 / 8 :
+                           MAX(period, IVDC_HOLD_NS));
     s->taken[0] = s->taken[1] = -1;
     s->pending = INT_ISP_HALF | INT_DDR_UV_OVF;
     R(IVDC_SENSOR) = n;

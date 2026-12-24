@@ -36,6 +36,10 @@
  * channel stopped for good ("the last not read"). VIC 0 holds the next
  * frame until that entry is read, or four frame times.
  *
+ * A frame no encoder takes, libimp leaving those above the main's rate, is
+ * gone by the next one on the T32 and T33 with one sensor: it delayed the
+ * sensor by up to 50 ms, a T32LQ's keeps its rate (main 15, sub 30).
+ *
  * A T32LQ's main scaled from its sensor's frame (1080p from 1440p) put out
  * no frame under direct_mode=1, as the raptor team's silicon runs showed:
  * the model's channel 0 starts no IVDC frame then and keeps its buffers.
@@ -755,6 +759,42 @@ static void test_t32_scaled(void)
     qtest_quit(qts);
 }
 
+/*
+ * A main at half the sensor's rate: libimp takes every other frame. The one
+ * left is gone by the next, which comes when it is due.
+ */
+static void test_t32_untaken(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t32 -device image-sensor,"
+                                 "model=jxq03,bus=i2c0,fps=25");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    qtest_writel(qts, CPM_CIMCDR, 0);
+    qtest_writel(qts, T32_IVDC + 0x10, 64 << 16);
+    qtest_writel(qts, T32_IVDC + 0x40, 0xffffffff);
+    qtest_writel(qts, T32_ISP_CH_EN, 1);
+    t32_push(qts, 64 << 16 | 64);
+    t32_push(qts, 64 << 16 | 64);
+    qtest_writel(qts, T32_ISP_VIC, 1);
+    for (int i = 0; !t32_frame(qts); i++) {
+        g_assert_cmpint(i, <, 100);
+        qtest_clock_step(qts, MS);
+    }
+    for (int i = 0; i < 6; i++) {
+        if (i & 1) {
+            qtest_writel(qts, T32_IVDC + 0x70, 1);
+        }
+        qtest_readl(qts, T32_ISP_CH0 + 0x38);
+        t32_push(qts, 64 << 16 | 64);
+        qtest_clock_step(qts, FRAME_NS - MS);
+        g_assert_false(t32_frame(qts));
+        qtest_clock_step(qts, MS);
+        g_assert_true(t32_frame(qts));
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -789,5 +829,6 @@ int main(int argc, char **argv)
                         GUINT_TO_POINTER(LATE_SAVE | 7800 * 2 | 1), test_late);
     qtest_add_func("/ingenic-ivdc-pace/t32/serve", test_t32_serve);
     qtest_add_func("/ingenic-ivdc-pace/t32/scaled", test_t32_scaled);
+    qtest_add_func("/ingenic-ivdc-pace/t32/untaken", test_t32_untaken);
     return g_test_run();
 }
