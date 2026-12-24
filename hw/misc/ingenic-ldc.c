@@ -32,9 +32,9 @@
  *   no status comes, and TIME_OUT (0x78, at the 400 MHz a thingino T32LQ
  *   clocks it at) ends it with status bits 0 and 1. Columns beyond the
  *   picture do not stop it. On the T30 a job never ends in the full view
- *   mode (CTR bit 4 clear); rows two beyond the picture did not stop it.
- *   The model writes no picture for a job that never ends; the parts write
- *   part of one.
+ *   mode (CTR bit 4 clear) or with its IRQ off (bit 3 clear); rows two
+ *   beyond the picture did not stop it. The model writes no picture for a
+ *   job that never ends; the parts write part of one.
  *
  * - The row shift tables (0x1000 and 0x3000; 0x100 and 0x500 on the T30)
  *   move the line buffer's windows on the T32, which is modelled. On the
@@ -245,6 +245,80 @@ static bool ldc_window(const LdcPlane *p, const int32_t *px, uint32_t x,
 }
 
 /*
+ * A T30 reads the input of each burst of a row, the centre's halves being one
+ * each, through 128 bytes of its line buffer: whole groups of 8, the last
+ * (left of the centre) or first (right of it) of them that of the tap nearest
+ * the centre. A tap up to 16 bytes outside counts 1, up to 32 bytes 2 and so
+ * on, and a pixel takes its pair 8 bytes times the sum of its two counts from
+ * further in. A burst of 128 bytes shows it without a zoom, the vendor's of
+ * 104 from one of about 1.2 on. Pixels outside the picture are its fill as
+ * ever, and a UV pair whose second tap is outside stays. Exact on a T30X's
+ * jobs of all sorts but for the outermost pixel of a burst whose taps count
+ * differently, which takes one of them from another line, and for bursts of
+ * 32 and 64 bytes under a zoom.
+ *
+ * Returns the bytes to add to the taps of output column @x of the row @px,
+ * and in @in the column that placed its window.
+ */
+static int ldc_t30_window(const LdcPlane *p, const int32_t *px, uint32_t x,
+                          uint32_t burst, unsigned bpp, uint32_t *in)
+{
+    int32_t cx = p->w * bpp / 2, c = x * bpp, b = (cx - 1) % burst + 1;
+    int32_t ix = px[x] >> 10, at = ix * bpp, inner, outer, n;
+    int32_t d = c >= cx ? c - cx : cx - bpp - c;
+
+    /* the burst's first byte from the centre, then its pixel */
+    d = d < b ? 0 : b + (d - b) / burst * burst;
+    *in = (c >= cx ? cx + d : cx - bpp - d) / bpp;
+    if (ix < 0 || ix >= (int32_t)p->w ||
+        (bpp == 2 && ix == (int32_t)p->w - 1)) {
+        return 0;
+    }
+    /* how far the two taps are out, the one nearer the centre first */
+    if (c < cx) {
+        outer = ((((px[*in] >> 10) + 2) * (int32_t)bpp - 1) & ~7) - 120 - at;
+        inner = outer - (int32_t)bpp;
+    } else {
+        inner = at - (((px[*in] >> 10) * (int32_t)bpp) & ~7) - 127;
+        outer = inner + bpp;
+    }
+    n = (inner > 0 ? DIV_ROUND_UP(inner, 16) : 0) +
+        (outer > 0 ? DIV_ROUND_UP(outer, 16) : 0);
+    return c < cx ? n * 8 : -n * 8;
+}
+
+/*
+ * A T30X job never ends if enough of its Y pixels with a tap outside their
+ * burst's window lie on another line than the pixel that placed the window: a
+ * tilted line under a zoom. Of 33 jobs with k1 on y, 6 had none and ended, 20
+ * had 158 or more in a quarter of the picture and hung; of the 7 between,
+ * with 6 to 58, 4 ended and 3 hung, by no rule found. The limit is chosen
+ * above those, so that no job ends on the part and not here.
+ */
+#define T30_LDC_TILTED      100
+
+static bool ldc_t30_window_hangs(const LdcPlane *p, const int32_t *px,
+                                 const int32_t *py, uint32_t burst)
+{
+    unsigned n = 0;
+
+    for (uint32_t y = 0; y < p->h / 2; y++) {
+        const int32_t *rx = px + (size_t)y * p->w;
+        const int32_t *ry = py + (size_t)y * p->w;
+
+        for (uint32_t x = p->w / 2; x < p->w; x++) {
+            uint32_t in;
+
+            if (ldc_t30_window(p, rx, x, burst, 1, &in) &&
+                ry[x] >> 10 != ry[in] >> 10 && ++n > T30_LDC_TILTED) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
  * One output row of a plane, y taken from the input read into src (src[0]
  * is input byte lo)
  */
@@ -253,9 +327,12 @@ static void ldc_row(const IngenicLdcState *s, const LdcPlane *p, uint32_t st,
                     const uint8_t *src, int64_t lo, uint32_t y, uint8_t *row)
 {
     uint32_t w = p->w, h = p->h;
+    uint32_t burst = ((s->len & 0xf) + 1) * 8, in;
 
     for (uint32_t x = 0; x < w; x++) {
         size_t i = (size_t)y * w + x;
+        int off = s->t30 ? ldc_t30_window(p, px + (size_t)y * w, x, burst, bpp,
+                                          &in) : 0;
         int32_t ix = px[i] >> 10, iy = py[i] >> 10;
         uint32_t fx = px[i] & 1023, fy = py[i] & 1023;
         uint32_t w11 = fx * fy >> 10;
@@ -291,7 +368,7 @@ static void ldc_row(const IngenicLdcState *s, const LdcPlane *p, uint32_t st,
                            sy >= (int32_t)h) {
                     q = ldc_fill(s, bpp, b);
                 } else {
-                    q = src[(int64_t)sy * st + (int64_t)sx * bpp + b];
+                    q = src[(int64_t)sy * st + (int64_t)sx * bpp + b + off];
                 }
                 v += q * wt[k];
             }
@@ -323,40 +400,6 @@ static bool ldc_t30_band(const IngenicLdcState *s, uint32_t nbytes,
     *lo = b;
     *hi = a;
     return b < a;
-}
-
-/*
- * With 128 byte bursts (wr 15) the output of a T30X is further damaged at
- * the bursts' ends, but for the burst at the centre. In each full burst on
- * the left of it the first pixel but one are replaced by the output 16 bytes
- * on and the last of the first 8 bytes by the one 8 on; in each full burst
- * on the right its last pixel is replaced by the output 8 bytes before it,
- * except in the UV plane at the end of the row. Measured on 448 to 1280
- * wide jobs without zoom or distortion, which is all the model does; with
- * either the damaged bytes hold other values (and the right end more of
- * them), not found. Other burst sizes show nothing.
- */
-static void ldc_t30_burst_edges(const IngenicLdcState *s, uint8_t *row,
-                                uint8_t *tmp, uint32_t nbytes, unsigned bpp)
-{
-    uint32_t burst = ((s->len & 0xf) + 1) * 8;
-    uint32_t cx = nbytes / 2;
-    uint32_t b = (cx - 1) % burst + 1;
-
-    if (burst != 128 || (s->coef[0] | s->coef[1]) & 0x01ff01ff ||
-        (s->zoom & 0x0fff0fff) != 0x08000800) {
-        return;
-    }
-    memcpy(tmp, row, nbytes);
-    for (uint32_t x = 0; x + burst <= cx - b; x += burst) {
-        memcpy(row + x, tmp + x + 16, 8 - bpp);
-        memcpy(row + x + 8 - bpp, tmp + x + 8 - bpp + 8, bpp);
-    }
-    for (uint32_t e = cx + b + burst; e <= nbytes; e += burst) {
-        if (bpp == 1 || e < nbytes) {
-            memcpy(row + e - bpp, tmp + e - bpp - 8, bpp);
-        }
-    }
 }
 
 static void ldc_t30_band_row(uint8_t *row, uint32_t nbytes, uint32_t lo,
@@ -391,7 +434,6 @@ static void ldc_remap(IngenicLdcState *s, const LdcPlane *p, int in, int out,
     g_autofree uint8_t *first = NULL;
     bool band = false, keep = false;
     g_autofree uint8_t *old = NULL;
-    g_autofree uint8_t *tmp = g_malloc((size_t)w * bpp);
 
     if (s->t30) {
         lo = 0;
@@ -476,9 +518,6 @@ static void ldc_remap(IngenicLdcState *s, const LdcPlane *p, int in, int out,
                     row[cx + d] = old[cx + d];
                 }
             }
-        }
-        if (s->t30) {
-            ldc_t30_burst_edges(s, row, tmp, w * bpp, bpp);
         }
         if (mem) {
             memcpy(mem->out + (size_t)y * st, row, (size_t)w * bpp);
@@ -1216,7 +1255,7 @@ static bool ldc_correct(IngenicLdcState *s, uint32_t w, uint32_t h,
         ldc_hang(s);
         return false;
     }
-    if (s->t30 && !(s->ctrl & BIT(4))) {
+    if (s->t30 && (s->ctrl & 0x18) != 0x18) {
         ldc_hang(s);
         return false;
     }
@@ -1261,6 +1300,10 @@ static bool ldc_correct(IngenicLdcState *s, uint32_t w, uint32_t h,
     ldc_positions(&yp, px, py);
     ldc_positions(&cp, cpx, cpy);
     if (s->t30) {
+        if (ldc_t30_window_hangs(&yp, px, py, ((rd & 0xf) + 1) * 8)) {
+            ldc_hang(s);
+            return false;
+        }
         ldc_t30_entry_shift(s, &yp, px, 0, ((rd & 0xf) + 1) * 8, 8, 16);
         ldc_t30_entry_shift(s, &cp, cpx, 1, ((rd & 0xf) + 1) * 4, 4, 0);
     }

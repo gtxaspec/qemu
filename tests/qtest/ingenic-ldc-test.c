@@ -1167,14 +1167,20 @@ static void test_t30_r_wrap(void)
 }
 
 /*
- * A job of w x 64 noise (seed 0x2222) into an output holding noise 0x3333,
- * wr 15 (128 byte bursts), wrs 1, no zoom or distortion: the damaged burst
- * ends of the part's output, checked by its CRC.
+ * Jobs on noise (seed 0x2222) into an output holding noise 0x3333, whose
+ * bursts of (wr + 1) * 8 bytes take in more than the 128 bytes of line buffer
+ * each reads through: the part's output by its CRC, or 0 for none, the job
+ * running on.
  */
-static void t30_wr15_job(uint32_t w, uint32_t crc)
+typedef struct T30Window {
+    uint32_t w, h, wr, wrs, zoom_x, zoom_y, k1x, k1y, k2x, r2, crc;
+} T30Window;
+
+static void t30_window_job(const T30Window *j)
 {
     QTestState *qts = qtest_init("-machine ingenic-t30");
-    size_t len = w * 64 * 3 / 2;
+    uint32_t w = j->w, h = j->h;
+    size_t len = w * h * 3 / 2;
     g_autofree uint8_t *buf = g_malloc0(len);
 
     noise(buf, len, 0x3333);
@@ -1182,33 +1188,92 @@ static void t30_wr15_job(uint32_t w, uint32_t crc)
     noise(buf, len, 0x2222);
     qtest_memwrite(qts, SRC, buf, len);
     qtest_writel(qts, T30_LDC + 0x00, 2);
-    qtest_writel(qts, T30_LDC + 0x18, 15 << 24 | 15 << 16 | 1 << 8 | 15);
-    qtest_writel(qts, T30_LDC + 0x1c, 2048 << 16 | 2048);
-    qtest_writel(qts, T30_LDC + 0x20, 8024);
-    qtest_writel(qts, T30_LDC + 0x24, 0x11 << 16 | 0x22 << 8 | 0x33);
+    qtest_writel(qts, T30_LDC + 0x0c, j->k2x << 16 | j->k1x);
+    qtest_writel(qts, T30_LDC + 0x10, j->k1y);
+    qtest_writel(qts, T30_LDC + 0x18, 15 << 24 | 15 << 16 | j->wrs << 8 |
+                 j->wr);
+    qtest_writel(qts, T30_LDC + 0x1c, j->zoom_y << 16 | j->zoom_x);
+    qtest_writel(qts, T30_LDC + 0x20, j->r2);
+    qtest_writel(qts, T30_LDC + 0x24, 255 << 16 | 128 << 8 | 128);
     for (int i = 0; i < 4; i++) {
         qtest_writel(qts, T30_LDC + 0x3c + 4 * i, w);
     }
-    qtest_writel(qts, T30_LDC + 0x08, 64 << 16 | w);
+    qtest_writel(qts, T30_LDC + 0x08, h << 16 | w);
     qtest_writel(qts, T30_LDC + 0x2c, SRC);
-    qtest_writel(qts, T30_LDC + 0x30, SRC + w * 64);
+    qtest_writel(qts, T30_LDC + 0x30, SRC + w * h);
     qtest_writel(qts, T30_LDC + 0x34, DST);
-    qtest_writel(qts, T30_LDC + 0x38, DST + w * 64);
+    qtest_writel(qts, T30_LDC + 0x38, DST + w * h);
     qtest_writel(qts, T30_LDC + 0x00, 0x38);
     qtest_writel(qts, T30_LDC + 0x00, 0x39);
     qtest_clock_step(qts, 1000);
-    g_assert_cmphex(qtest_readl(qts, T30_LDC + 0x04), ==, 0x30010001);
-    qtest_memread(qts, DST, buf, len);
-    g_assert_cmphex(crc32_le(buf, len), ==, crc);
+    if (j->crc) {
+        g_assert_cmphex(qtest_readl(qts, T30_LDC + 0x04), ==, 0x30010001);
+        qtest_memread(qts, DST, buf, len);
+        g_assert_cmphex(crc32_le(buf, len), ==, j->crc);
+    } else {
+        g_assert_cmphex(qtest_readl(qts, T30_LDC + 0x04), ==, 0x30010002);
+    }
     qtest_quit(qts);
 }
 
-static void test_t30_burst_edges(void)
+static void test_t30_window(void)
 {
-    t30_wr15_job(448, 0xa2f39aa1);
-    t30_wr15_job(640, 0x55b60931);
-    t30_wr15_job(960, 0x4561853f);
-    t30_wr15_job(1280, 0x3e3dbccc);
+    static const T30Window jobs[] = {
+        /* 128 byte bursts: at their ends without a zoom, too */
+        { 448, 64, 15, 1, 2048, 2048, 0, 0, 0, 8024, 0xa2f39aa1 },
+        { 640, 64, 15, 1, 2048, 2048, 0, 0, 0, 8024, 0x55b60931 },
+        { 960, 64, 15, 1, 2048, 2048, 0, 0, 0, 8024, 0x4561853f },
+        { 1280, 64, 15, 1, 2048, 2048, 0, 0, 0, 8024, 0x3e3dbccc },
+        { 640, 64, 15, 1, 2100, 2000, 0, 0, 0, 8024, 0x8d05dab1 },
+        { 640, 64, 15, 1, 2048, 2048, 100, 100, 0, 8024, 0x4899adf7 },
+        { 640, 64, 15, 2, 2100, 2000, 100, 100, 0, 8024, 0x02c13d04 },
+        /* with larger ones, and shorter bursts */
+        { 640, 64, 15, 1, 2300, 2048, 0, 0, 0, 8024, 0x40f05a2d },
+        { 640, 64, 15, 1, 2800, 2048, 0, 0, 0, 8024, 0x82c14a88 },
+        { 640, 64, 15, 1, 3200, 2048, 0, 0, 0, 8024, 0x39dbf7a4 },
+        { 592, 200, 15, 4, 2358, 1747, 0, 0, 19, 8191, 0x7670499f },
+        { 480, 128, 15, 13, 2266, 2033, 0, 0, 0, 8191, 0xc2c9c861 },
+        { 1152, 360, 15, 7, 2330, 1772, 0, 0, 0, 2653, 0xd8a93ae0 },
+        { 768, 128, 15, 15, 2377, 1892, 0, 0, 0, 6376, 0x689c3206 },
+        { 688, 360, 15, 10, 2538, 1846, 0, 0, 0, 6410, 0x5624b605 },
+        { 672, 200, 15, 9, 2479, 1713, 0, 0, 21, 4368, 0xb4976dfc },
+        { 640, 64, 13, 1, 2300, 2048, 0, 0, 0, 8024, 0xcd24098e },
+        { 640, 64, 14, 1, 2300, 2048, 0, 0, 0, 8024, 0x0f3184f2 },
+        /* tilted lines through a window that is left */
+        { 1280, 200, 15, 15, 2648, 1909, 88, 188, 0, 2303, 0 },
+        { 1072, 200, 15, 2, 2562, 2002, 92, 174, 0, 1805, 0 },
+    };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(jobs); i++) {
+        t30_window_job(&jobs[i]);
+    }
+}
+
+/* A T30X's job without the IRQ enabled (CTR bit 3) or bit 4 never ends */
+static void test_t30_ctr(void)
+{
+    static const uint32_t ctr[] = { 0x38, 0x18, 0x30, 0x28, 0x10 };
+
+    for (unsigned i = 0; i < ARRAY_SIZE(ctr); i++) {
+        QTestState *qts = qtest_init("-machine ingenic-t30");
+
+        qtest_writel(qts, T30_LDC + 0x18, 15 << 24 | 15 << 16 | 1 << 8 | 12);
+        qtest_writel(qts, T30_LDC + 0x1c, 2048 << 16 | 2048);
+        qtest_writel(qts, T30_LDC + 0x08, 64 << 16 | 640);
+        qtest_writel(qts, T30_LDC + 0x2c, SRC);
+        qtest_writel(qts, T30_LDC + 0x30, SRC + 640 * 64);
+        qtest_writel(qts, T30_LDC + 0x34, DST);
+        qtest_writel(qts, T30_LDC + 0x38, DST + 640 * 64);
+        for (int k = 0; k < 4; k++) {
+            qtest_writel(qts, T30_LDC + 0x3c + 4 * k, 640);
+        }
+        qtest_writel(qts, T30_LDC + 0x00, ctr[i]);
+        qtest_writel(qts, T30_LDC + 0x00, ctr[i] | 1);
+        qtest_clock_step(qts, 20000000);
+        g_assert_cmphex(qtest_readl(qts, T30_LDC + 0x04), ==,
+                        i < 2 ? 0x30010001 : 0x30010002);
+        qtest_quit(qts);
+    }
 }
 
 /*
@@ -1436,7 +1501,8 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-ldc/t30/rows-past", test_t30_rows_past);
     qtest_add_func("ingenic-ldc/t30/x-climb", test_t30_x_climb);
     qtest_add_func("ingenic-ldc/t30/table-x", test_t30_table_x);
-    qtest_add_func("ingenic-ldc/t30/burst-edges", test_t30_burst_edges);
+    qtest_add_func("ingenic-ldc/t30/window", test_t30_window);
+    qtest_add_func("ingenic-ldc/t30/ctr", test_t30_ctr);
     qtest_add_func("ingenic-ldc/t30/line-len", test_t30_line_len);
     qtest_add_data_func("ingenic-ldc/t33/isp", "t33", test_isp_ldc);
     qtest_add_data_func("ingenic-ldc/t32pro/isp", "t32prozn", test_isp_ldc);
