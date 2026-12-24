@@ -218,12 +218,14 @@ typedef struct IngenicAvpuPic {
      * H.265 P pictures: search for motion as a T31 does (the coding on the
      * calling thread, the whole-sample search on the threads); else a block
      * is skipped, intra or merged with the last picture with a residual.
-     * The property is h265-motion, "search" or "off" (the default). The
+     * The property is h265-motion, "search", "fast" (h265_fast as well: a
+     * walk in place of the whole-sample scan) or "off" (the default). The
      * search leaves the AVPU's H.265 motion vector records for
      * ingenic_avpu_hevc_mvrec(): four words for each 16x16 unit, the CTBs in
      * raster order and the units of each in Z order
      */
     bool h265_search;
+    bool h265_fast;
 } IngenicAvpuPic;
 
 /* What the hardware counts while it encodes */

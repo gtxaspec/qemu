@@ -291,7 +291,9 @@ static void radix_encode(IngenicRadixState *s)
     j->pic.qp = MIN(extract32(cfg, 5, 6), 51);
     j->pic.hevc = true;
     j->pic.threads = s->h265_threads;
-    j->pic.h265_search = !g_strcmp0(s->h265_motion, "search");
+    j->pic.h265_fast = !g_strcmp0(s->h265_motion, "fast");
+    j->pic.h265_search = j->pic.h265_fast ||
+                         !g_strcmp0(s->h265_motion, "search");
     j->pic.intra = type == 2;
     j->pic.cabac = true;
     j->pic.syntax = &j->syn;

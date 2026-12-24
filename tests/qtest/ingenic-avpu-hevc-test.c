@@ -315,6 +315,70 @@ static void test_lattice(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * The fast search: a smooth texture (noise averaged over 9x9) moved on by
+ * (6, -2) samples a picture. Its walk finds the vector of most units, as the
+ * scan does, and the streams are nowhere near as long as with the search off
+ */
+#define TEX_W           (WIDTH + 64)
+#define TEX_H           (ROWS + 64)
+
+static void texture_pic(uint8_t *pic, int dx, int dy)
+{
+    g_autofree uint32_t *sum = g_new0(uint32_t, (TEX_W + 1) * (TEX_H + 1));
+
+    /* sums of all above and to the left */
+    for (int y = 0; y < TEX_H; y++) {
+        for (int x = 0; x < TEX_W; x++) {
+            sum[(y + 1) * (TEX_W + 1) + x + 1] = noise(x, y) +
+                sum[y * (TEX_W + 1) + x + 1] + sum[(y + 1) * (TEX_W + 1) + x] -
+                sum[y * (TEX_W + 1) + x];
+        }
+    }
+    for (int y = 0; y < ROWS; y++) {
+        for (int x = 0; x < WIDTH; x++) {
+            const uint32_t *a = &sum[(y + dy + 20) * (TEX_W + 1) + x + dx + 20];
+            const uint32_t *b = a + 9 * (TEX_W + 1);
+            int mean = (b[9] - b[0] - a[9] + a[0]) / 81;
+
+            pic[y * WIDTH + x] = CLAMP(128 + (mean - 124) * 8, 16, 235);
+        }
+    }
+    memset(pic + WIDTH * ROWS, 128, WIDTH * ROWS / 2);
+}
+
+static void test_fast(void)
+{
+    static const char *const motion[] = { "off", "fast", "search" };
+    g_autofree uint8_t *pic = g_malloc(WIDTH * ROWS * 3 / 2);
+    uint8_t out[ROOM];
+    uint32_t mv[UNITS * 4], want = 24 | (uint32_t)(-8 & 0xffff) << 16;
+    size_t len[3] = { 0 };
+    int hit[3] = { 0 };
+
+    for (int m = 0; m < 3; m++) {
+        QTestState *qts = qtest_initf("-machine ingenic-t31 -global "
+                                      "ingenic-avpu.h265-motion=%s",
+                                      motion[m]);
+
+        texture_pic(pic, 0, 0);
+        encode(qts, pic, idr_w, out, NULL);
+        for (int k = 1; k <= 3; k++) {
+            texture_pic(pic, 6 * k, -2 * k);
+            len[m] += encode(qts, pic, p_w, out, m ? mv : NULL);
+            for (int u = 0; m && u < UNITS; u++) {
+                hit[m] += mv[u * 4] == want;
+            }
+        }
+        g_test_message("%s: %zu bytes, %d of %d units", motion[m], len[m],
+                       hit[m], 3 * UNITS);
+        qtest_quit(qts);
+    }
+    g_assert_cmpuint(len[1] * 4, <, len[0]);
+    g_assert_cmpuint(len[1] * 10, <=, len[2] * 13);
+    g_assert_cmpint(hit[1] * 10, >=, hit[2] * 9);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -340,5 +404,6 @@ int main(int argc, char **argv)
 
         qtest_add_data_func(p, &lcases[i], test_lattice);
     }
+    qtest_add_func("ingenic/avpu/el150/h265-motion/fast", test_fast);
     return g_test_run();
 }

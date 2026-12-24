@@ -4506,19 +4506,168 @@ static int64_t hevc_ime_full(const HevcEnc *e, int lam, int x0, int y0, int n,
     return best;
 }
 
+/* Whether @d, whole samples off the window's centre, is inside it */
+static inline bool hevc_in_span(int d)
+{
+    return d >= -ME_SPAN / 2 && d < ME_SPAN / 2;
+}
+
+/* The cost of whole-sample vector (vx, vy), as the scan has it, up to @limit */
+static int64_t hevc_walk_cost(const HevcEnc *e, int lam, int x0, int y0, int n,
+                              int vx, int vy, int64_t limit)
+{
+    int64_t bits = (int64_t)lam * (hevc_mvd_bits(4 * vx) +
+                                   hevc_mvd_bits(4 * vy));
+
+    if (bits >= limit) {
+        return limit;
+    }
+    return bits + hevc_sad_lim(e->src[0] + y0 * e->src_stride[0] + x0,
+                               e->src_stride[0],
+                               e->pad + (size_t)(y0 + vy + ME_PAD) *
+                               e->pad_stride + x0 + vx + ME_PAD,
+                               e->pad_stride, n,
+                               MIN(limit - bits, UINT32_MAX));
+}
+
+/* The same of a vector of (2 vx, 2 vy), at half size, four times over */
+static int64_t hevc_walk_cost2(const HevcEnc *e, int lam, int x0, int y0,
+                               int n, int vx, int vy, int64_t limit)
+{
+    int64_t bits = (int64_t)lam * (hevc_mvd_bits(8 * vx) +
+                                   hevc_mvd_bits(8 * vy));
+
+    if (bits >= limit) {
+        return limit;
+    }
+    return bits + 4 * (int64_t)hevc_sad_lim(
+        e->dsrc + (y0 / 2) * e->dsrc_stride + x0 / 2, e->dsrc_stride,
+        e->dpad + (size_t)(y0 / 2 + vy + ME_DPAD) * e->dpad_stride +
+        x0 / 2 + vx + ME_DPAD, e->dpad_stride, n / 2,
+        MIN((limit - bits + 3) / 4, UINT32_MAX));
+}
+
+/*
+ * h265-motion=fast: in place of the two scans, no motion, the window's
+ * centre, @seed and the vectors the last picture had round the block; where
+ * the best of them still differs much from the source, a walk from it at half
+ * size inside the window, by ever smaller steps, then the whole samples round
+ * where that ends. Of the last picture alone, so that the helpers' results do
+ * not depend on their order. How good a match ends it is a fit
+ */
+static int64_t hevc_ime_walk(const HevcEnc *e, int lam, int x0, int y0, int n,
+                             int cx, int cy, const HevcMv *seed, HevcMv *out)
+{
+    static const int8_t nb[5][2] = {
+        { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+    };
+    int cand[8][2] = { { 0, 0 }, { cx, cy } }, nc = 2, bx = 0, by = 0;
+    int64_t best = INT64_MAX, low = n * n * 3 / 4 + 8 * lam, c;
+
+    if (seed) {
+        cand[nc][0] = seed->x >> 2;
+        cand[nc++][1] = seed->y >> 2;
+    }
+    for (int i = 0; e->col && i < 5; i++) {
+        int ux = (x0 + n / 2 + nb[i][0] * n) >> 4;
+        int uy = (y0 + n / 2 + nb[i][1] * n) >> 4;
+        const HevcMvf *f;
+
+        if (ux < 0 || uy < 0 || ux >= e->w16 || uy * 16 >= e->h) {
+            continue;
+        }
+        f = &e->col[uy * e->w16 + ux];
+        if (f->inter) {
+            cand[nc][0] = (f->mv.x + 2) >> 2;
+            cand[nc++][1] = (f->mv.y + 2) >> 2;
+        }
+    }
+    for (int i = 0; i < nc; i++) {
+        int vx = cand[i][0], vy = cand[i][1];
+
+        if (!hevc_in_span(vx - cx) || !hevc_in_span(vy - cy)) {
+            continue;
+        }
+        c = hevc_walk_cost(e, lam, x0, y0, n, vx, vy, best);
+        if (c < best) {
+            best = c;
+            bx = vx;
+            by = vy;
+        }
+        if (best <= low) {
+            break;
+        }
+    }
+    if (best > low) {
+        /* a block of 8, at the picture's edge, walks in whole samples */
+        int sh = n >= 16, hx = bx >> sh, hy = by >> sh;
+        int64_t hb = sh ? hevc_walk_cost2(e, lam, x0, y0, n, hx, hy,
+                                          INT64_MAX) : best;
+
+        for (int step = 8; step; step >>= 1) {
+            for (int it = 0; it < 8; it++) {
+                int ox = hx, oy = hy;
+
+                for (int k = 0; k < 9; k++) {
+                    int vx = ox + (k % 3 - 1) * step;
+                    int vy = oy + (k / 3 - 1) * step;
+
+                    if (k == 4 || !hevc_in_span(vx * (1 << sh) - cx) ||
+                        !hevc_in_span(vy * (1 << sh) - cy)) {
+                        continue;
+                    }
+                    c = sh ? hevc_walk_cost2(e, lam, x0, y0, n, vx, vy, hb) :
+                             hevc_walk_cost(e, lam, x0, y0, n, vx, vy, hb);
+                    if (c < hb) {
+                        hb = c;
+                        hx = vx;
+                        hy = vy;
+                    }
+                }
+                if (hx == ox && hy == oy) {
+                    break;
+                }
+            }
+        }
+        for (int k = 0; k < 9 && sh; k++) {
+            int vx = 2 * hx + k % 3 - 1, vy = 2 * hy + k / 3 - 1;
+
+            if (!hevc_in_span(vx - cx) || !hevc_in_span(vy - cy)) {
+                continue;
+            }
+            c = hevc_walk_cost(e, lam, x0, y0, n, vx, vy, best);
+            if (c < best) {
+                best = c;
+                bx = vx;
+                by = vy;
+            }
+        }
+        if (!sh) {
+            best = hb;
+            bx = hx;
+            by = hy;
+        }
+    }
+    *out = (HevcMv){ 4 * bx, 4 * by };
+    return best;
+}
+
 /*
  * The best whole-sample vector of a block of 16 or 32: the coarse stage's
  * best position and the whole samples round it (and zero and the centre):
  * a block no coarse match lands near is not found
  */
 static int64_t hevc_ime(const HevcEnc *e, int lam, int x0, int y0, int n,
-                        int cx, int cy, HevcMv *out)
+                        int cx, int cy, const HevcMv *seed, HevcMv *out)
 {
     const uint8_t *s = e->src[0] + y0 * e->src_stride[0] + x0;
     HevcMv c, cand[11];
     int64_t best;
     int nc = 0;
 
+    if (e->pic->h265_fast) {
+        return hevc_ime_walk(e, lam, x0, y0, n, cx, cy, seed, out);
+    }
     if (n < 16) {
         return hevc_ime_full(e, lam, x0, y0, n, cx, cy, ME_SPAN, out);
     }
@@ -5033,7 +5182,7 @@ static HevcMv hevc_block_ime(HevcEnc *e, int x0, int y0, int n)
                                          ((x0 - e->ime_x) >> 4))];
     }
     hevc_centre(e, x0, y0, &cx, &cy);
-    hevc_ime(e, e->lam_me, x0, y0, n, cx, cy, &m);
+    hevc_ime(e, e->lam_me, x0, y0, n, cx, cy, NULL, &m);
     return m;
 }
 
@@ -5295,11 +5444,11 @@ static void hevc_ime_make(const HevcEnc *e, int lam, int x0, int y0,
     int cx, cy;
 
     hevc_centre(e, x0, y0, &cx, &cy);
-    t->c32 = hevc_ime(e, lam, x0, y0, 32, cx, cy, &t->v[0]);
+    t->c32 = hevc_ime(e, lam, x0, y0, 32, cx, cy, NULL, &t->v[0]);
     t->c16 = 0;
     for (int q = 0; q < 4; q++) {
         t->c16 += hevc_ime(e, lam, x0 + 16 * (q & 1), y0 + 16 * (q >> 1), 16,
-                           cx, cy, &t->v[1 + q]);
+                           cx, cy, &t->v[0], &t->v[1 + q]);
     }
 }
 

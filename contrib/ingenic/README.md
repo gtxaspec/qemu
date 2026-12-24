@@ -795,7 +795,15 @@ quarter samples) and the third 0x100 where the block is inter. The search
 runs on the calling thread alone (`h265-threads` does not spread it) and
 costs about 0.8 s of a 1080p P picture of a moving scene on an x86 core, a
 still textured scene 0.5 s, against 0.3 s for the stand-in: it is for
-checking a stream or a decoder, not for a guest that needs its rate. Not
+checking a stream or a decoder, not for a guest that needs its rate.
+`h265-motion=fast` (on `ingenic-radix` too) walks to the whole-sample
+vectors, from the last picture's and at half size first, where the search
+scans, and is the search in everything else. Against 95 sequences a T31
+coded, of still, moving and noisy pictures, its P pictures come to 1.14 times
+the camera's bytes (the search 1.04, off 7.8, and off 1.5 dB worse). It
+takes less host CPU time than off and about 40% of the search's, but like the
+search codes on one thread, where off spreads over `h265-threads`: on four
+of them a picture is ready 1.5 to 2 times as late as with off. Not
 modelled: partitions below the coding block, bi-prediction and the T31's
 choice of when the record's 0x100 is set.
 The HERA hands a picture over in the halves `libimp` asks for (250 KiB
