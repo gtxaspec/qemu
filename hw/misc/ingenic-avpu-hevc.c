@@ -352,6 +352,7 @@ struct HevcSnap;
 typedef struct HevcImeEnt {
     HevcMv v[5];                /* the 32x32's best, then the four 16x16's */
     int64_t c32, c16;           /* its cost, and the four's summed */
+    uint32_t lo, hi;            /* SADs of the quarters at the 32x32's */
     int state;                  /* 0 not started, 1 being made, 2 made */
 } HevcImeEnt;
 
@@ -4959,28 +4960,33 @@ static void hevc_inter_make_r(const HevcEnc *e, int x0, int y0, int log2,
         int16_t *r = e->sc->res;
         int32_t *level = e->sc->level;
         uint8_t *rec = ic->rec[i];
-        bool cbf = false;
+        int qpi = i ? e->qp_c[i - 1] : e->qp;
+        uint32_t sad = 0, ssd = 0;
+        bool cbf;
 
         hevc_mc(e->sc, e->ref[i], stride, e->h / sub, bx, by, m, m, mv.x, mv.y,
                 i ? 3 : 2, rec, m);
-        if (res) {
-            for (int y = 0; y < m; y++) {
-                for (int x = 0; x < m; x++) {
-                    r[y * m + x] = src[y * e->src_stride[i] + x] -
-                                   rec[y * m + x];
-                }
+        for (int y = 0; y < m; y++) {
+            for (int x = 0; x < m; x++) {
+                int d = src[y * e->src_stride[i] + x] - rec[y * m + x];
+
+                r[y * m + x] = d;
+                sad += abs(d);
+                ssd += d * d;
             }
-            cbf = hevc_quant(r, sz, i ? e->qp_c[i - 1] : e->qp,
-                             !e->pic->scaling_list, e->syn->sign_hiding,
-                             true, round, 0, level,
-                             HEVC_TX_DCT, NULL);
         }
-        if (cbf) {
-            ic->cbf |= 1 << i;
-            for (int k = 0; k < m * m; k++) {
-                ic->level[i][k] = level[k];
-                rec[k] = MIN(MAX(rec[k] + r[k], 0), 255);
-            }
+        cbf = res && !hevc_levels_vanish(sad, ssd, sz, qpi, round) &&
+              hevc_quant(r, sz, qpi, !e->pic->scaling_list,
+                         e->syn->sign_hiding, true, round, 0, level,
+                         HEVC_TX_DCT, NULL);
+        if (!cbf) {
+            ic->ssd += ssd;
+            continue;
+        }
+        ic->cbf |= 1 << i;
+        for (int k = 0; k < m * m; k++) {
+            ic->level[i][k] = level[k];
+            rec[k] = MIN(MAX(rec[k] + r[k], 0), 255);
         }
         for (int y = 0; y < m; y++) {
             for (int x = 0; x < m; x++) {
@@ -5450,6 +5456,15 @@ static void hevc_ime_make(const HevcEnc *e, int lam, int x0, int y0,
         t->c16 += hevc_ime(e, lam, x0 + 16 * (q & 1), y0 + 16 * (q >> 1), 16,
                            cx, cy, &t->v[0], &t->v[1 + q]);
     }
+    t->lo = UINT32_MAX;
+    t->hi = 0;
+    for (int q = 0; q < 4; q++) {
+        uint32_t sad = hevc_mv_sad(e, x0 + 16 * (q & 1), y0 + 16 * (q >> 1),
+                                   16, t->v[0]);
+
+        t->lo = MIN(t->lo, sad);
+        t->hi = MAX(t->hi, sad);
+    }
 }
 
 /* The block's whole-sample search: a helper's, or made here at once */
@@ -5510,8 +5525,7 @@ static int hevc_p_split(HevcEnc *e, int x0, int y0)
     HevcMv ml[5];
     HevcInter *ic = &e->ic[0];
     const HevcImeEnt *t;
-    int64_t c32, c16;
-    uint32_t lo = UINT32_MAX, hi = 0;
+    bool four, flat;
 
     e->ime_ok = false;
     hevc_merge_list(e, x0, y0, 32, ml);
@@ -5520,26 +5534,18 @@ static int hevc_p_split(HevcEnc *e, int x0, int y0)
         return 0;
     }
     t = hevc_ime_get(e, x0, y0);
-    c32 = t->c32;
-    c16 = t->c16;
     memcpy(e->ime, t->v, sizeof(e->ime));
-    for (int q = 0; q < 4; q++) {
-        int qx = x0 + 16 * (q & 1), qy = y0 + 16 * (q >> 1);
-        uint32_t sad;
-
-        sad = hevc_mv_sad(e, qx, qy, 16, e->ime[0]);
-        lo = MIN(lo, sad);
-        hi = MAX(hi, sad);
-    }
     e->ime_ok = true;
     e->ime_x = x0;
     e->ime_y = y0;
-    if (c16 + (hevc_noisy32(e, x0, y0, hevc_cu_qpy(e)) ? HEVC_P_SPLIT_K :
-                                                   HEVC_P_SPLIT_K_FLAT) *
-        e->lam_me < c32) {
+    /* whether the block is noisy takes its transforms: only where it tells */
+    four = t->c16 + HEVC_P_SPLIT_K * e->lam_me < t->c32;
+    flat = t->c16 + HEVC_P_SPLIT_K_FLAT * e->lam_me < t->c32;
+    if (four == flat ? four :
+        hevc_noisy32(e, x0, y0, hevc_cu_qpy(e)) ? four : flat) {
         return 1;
     }
-    return hi >= 1024 && (uint64_t)lo * 8 < hi ? 2 : 0;
+    return t->hi >= 1024 && (uint64_t)t->lo * 8 < t->hi ? 2 : 0;
 }
 
 /*
