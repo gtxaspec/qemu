@@ -469,6 +469,7 @@ typedef struct HevcEnc {
     bool ime_ok;
     int ime_x, ime_y;
     HevcInter *ic;              /* a coding block's inter options */
+    bool first_ok;              /* ic[0] is the CTB's first candidate made */
     HevcMemo **memo;            /* by CTB, newest first; or NULL */
     bool memo_put;              /* a helper: what is found out goes in */
     uint8_t (*row_ctx)[CTX_COUNT];      /* the last picture's, or NULL */
@@ -5695,6 +5696,14 @@ static int hevc_p_split(HevcEnc *e, int x0, int y0)
 
     e->ime_ok = false;
     hevc_merge_list(e, x0, y0, 32, ml);
+    if (e->pic->h265_fast && e->pic->el200_p) {
+        /* the first candidate with nothing to code is a skip: see below */
+        hevc_inter_make(e, x0, y0, 5, ml[0], true, ic, true);
+        if (!ic->cbf) {
+            e->first_ok = true;
+            return 0;
+        }
+    }
     if (hevc_skip_sure(e, x0, y0, 5, hevc_skip_ctx(e, x0, y0), ml,
                        hevc_p_lam(e, x0, y0, 32), ic)) {
         return 0;
@@ -5988,7 +5997,10 @@ static int hevc_pcu_el200(HevcEnc *e, int x0, int y0, int log2)
     hevc_save(e, &sv);
     hevc_amvp(e, x0, y0, n, amvp);
     /* the first candidate with nothing to code is the skip, found or not */
-    hevc_inter_make(e, x0, y0, log2, ml[0], true, best, true);
+    if (!e->first_ok) {
+        hevc_inter_make(e, x0, y0, log2, ml[0], true, best, true);
+    }
+    e->first_ok = false;
     if (!best->cbf) {
         best->merge = 0;
         best->mv = ml[0];
@@ -6417,6 +6429,7 @@ static void hevc_search_ctb(HevcEnc *e, uint32_t i, uint32_t j)
     e->lambda = hevc_p_lambda(qp);
     e->lam_me = hevc_lam_me(e, qp);
     e->ime_ok = false;
+    e->first_ok = false;
     if (!i && e->row_ctx_new) {
         memcpy(e->row_ctx_new[j], e->c.state, CTX_COUNT);
     }

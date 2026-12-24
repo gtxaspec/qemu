@@ -795,17 +795,20 @@ quarter samples) and the third 0x100 where the block is inter. The search
 decides every block in order on one thread, by the bits the coder's contexts
 make of it; the other `h265-threads` code the rows ahead of it by a guess of
 those and leave it the vectors and residuals they found, so the stream is the
-same on any number. A 1080p P picture at QP 28 takes a 2.1 GHz Xeon 105 to
-210 ms on one thread and 45 to 86 on four, against 82 to 112 and 31 to 52
+same on any number. A 1080p P picture at QP 28 takes a 2.1 GHz Xeon 119 to
+239 ms on one thread and 56 to 93 on four, against 71 to 146 and 34 to 62
 for the stand-in.
 `h265-motion=fast` (on `ingenic-radix` too) walks to the whole-sample
 vectors, from the last picture's and at half size first, where the search
-scans, and is the search in everything else. Against 95 sequences a T31
-coded, of still, moving and noisy pictures, its P pictures come to 1.14 times
-the camera's bytes (the search 1.04, off 7.8, and off 1.5 dB worse). It
-takes 29 to 74 ms and 20 to 44 where the search and off take the above. Not
-modelled: partitions below the coding block, bi-prediction and the T31's
-choice of when the record's 0x100 is set.
+scans, and skips a CTB whose first merge candidate leaves no level before
+it looks for a vector; it is the search in everything else. Against 95
+sequences a T31 coded, of still, moving and noisy pictures, its P pictures
+come to 1.14 times the camera's bytes (the search 1.04, off 7.8, and off
+1.5 dB worse). It takes 24 to 75 ms and 15 to 31 where the search and off
+take the above; on the clean bars at QP 15, where off skips nearly all, it
+takes 36 and 30 ms to off's 31 and 21. Not modelled: partitions below the
+coding block, bi-prediction and the T31's choice of when the record's 0x100
+is set.
 The HERA hands a picture over in the halves `libimp` asks for (250 KiB
 each by default), stopping at each until `libimp` has copied it. A T33L's
 core stops a little past a half, the bytes already in the next one and
