@@ -277,13 +277,14 @@ static uint32_t mv_word(int x, int y)
 
 static void test_motion(const void *data)
 {
-    bool search = data != NULL;
-    QTestState *qts = qtest_initf("-machine %s %s", el150.machine,
-                                  search ? "-global "
-                                  "ingenic-avpu.h264-motion=search" : "");
+    const char *motion = data;
+    bool search = strcmp(motion, "off");
+    QTestState *qts = qtest_initf("-machine %s -global "
+                                  "ingenic-avpu.h264-motion=%s",
+                                  el150.machine, motion);
     static uint8_t tex[TW * TH];
     uint32_t mv[MW / 16 * MH / 16 * 8];
-    int n = MW / 16 * MH / 16;
+    int n = MW / 16 * MH / 16, found = 0;
 
     make_texture(tex);
 
@@ -316,11 +317,16 @@ static void test_motion(const void *data)
         }
     }
 
-    /* back to where it began: the same vector the other way */
+    /*
+     * back to where it began: the same vector the other way, which the walk
+     * of the fast search, not a scan, may miss here and there
+     */
     encode_h264(qts, tex, 0, 0, false, mv);
     for (int mb = 0; mb < n; mb++) {
-        g_assert_cmphex(mv[mb * 8], ==, mv_word(-12, 4));
+        found += mv[mb * 8] == mv_word(-12, 4);
     }
+    g_test_message("back: %d of %d", found, n);
+    g_assert_cmpint(found, >=, strcmp(motion, "fast") ? n : n * 9 / 10);
 
     /* and still: every macroblock skipped, at no motion */
     g_assert_cmpuint(encode_h264(qts, tex, 0, 0, false, mv), ==, n * 4);
@@ -959,8 +965,11 @@ int main(int argc, char **argv)
                         test_transform_skip);
     qtest_add_data_func("ingenic/avpu/el200/transform-skip", &el200,
                         test_transform_skip);
-    qtest_add_data_func("ingenic/avpu/el150/h264-stand-in", NULL, test_motion);
-    qtest_add_data_func("ingenic/avpu/el150/h264-motion", &el150,
+    qtest_add_data_func("ingenic/avpu/el150/h264-stand-in", "off",
+                        test_motion);
+    qtest_add_data_func("ingenic/avpu/el150/h264-motion", "search",
+                        test_motion);
+    qtest_add_data_func("ingenic/avpu/el150/h264-motion-fast", "fast",
                         test_motion);
     for (int i = 0; i < ARRAY_SIZE(picture_cases); i++) {
         g_autofree char *path = g_strdup_printf(

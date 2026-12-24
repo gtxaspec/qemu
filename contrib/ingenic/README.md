@@ -765,6 +765,14 @@ QP 44 comes out at about two thirds of the stand-in's encoded frames.
 wavefront's count stays) spreads the search over that many threads at the
 host's cores' expense, and did not raise the stock camera's frames. Use it
 to check a stream's size or how a decoder takes a moving scene.
+`h264-motion=fast` makes the search's decisions without its scan: no motion,
+the prediction, the last picture's and the neighbours' vectors, then a walk
+from the best of them inside the same window where that does not match well.
+On 584 P pictures of moving textures a T31 coded it agrees with its choice of
+skip, coded and intra on 95, 93, 89 and 90% of macroblocks at QP 24, 30, 36
+and 42 (the search 95, 93, 90 and 92%, off 42, 32, 19 and 11%). It takes the
+stand-in's host time or less: a 1080p P picture at QP 28 of a still scene 21
+ms against 19 on a 2.1 GHz Xeon, of a pan 44 against 99.
 An H.265 P picture is by default each block skipped or intra, every vector
 zero. `h265-motion=search` on `ingenic-avpu` and `ingenic-hera` (`off` is the
 default, and codes what it always did) has it search for motion as a T31's

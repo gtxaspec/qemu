@@ -53,6 +53,7 @@
 #define I_ROWS          64
 #define P_ROWS          96
 #define P_MBS           (WIDTH / 16 * 4)    /* the rows whose window fits */
+#define FAST_SLACK      12      /* macroblocks the fast search may lose */
 
 typedef struct {
     const char *name;
@@ -131,7 +132,7 @@ typedef struct {
     unsigned seq;
 } Rig;
 
-static Rig *rig_new(const char *types, bool search)
+static Rig *rig_new(const char *types, const char *motion)
 {
     Rig *r = g_new0(Rig, 1);
     g_autoptr(GError) err = NULL;
@@ -144,8 +145,8 @@ static Rig *rig_new(const char *types, bool search)
                            "%s%s %s%s", r->dir,
                            types ? "-global ingenic-avpu.x-h264-types=" : "",
                            types ?: "",
-                           search ? "-global ingenic-avpu.h264-motion=" : "",
-                           search ? "search" : "");
+                           motion ? "-global ingenic-avpu.h264-motion=" : "",
+                           motion ?: "");
     r->qts = qtest_init(args);
     return r;
 }
@@ -254,7 +255,7 @@ static void test_intra(const void *data)
     g_assert_cmpuint(strlen(c->types), ==, nmb);
 
     /* silicon's kinds: its bytes */
-    r = rig_new(c->types, false);
+    r = rig_new(c->types, NULL);
     n = encode(r, pic, I_ROWS, c->w, out, kinds, NULL);
     g_assert_cmpuint(n, ==, c->len);
     g_assert_cmphex(crc32_le(out, n), ==, c->crc);
@@ -273,7 +274,7 @@ static void test_intra(const void *data)
     }
 
     /* its own decision: the model's bytes, and how often silicon's kind */
-    r = rig_new(NULL, false);
+    r = rig_new(NULL, NULL);
     n = encode(r, pic, I_ROWS, c->w, out, kinds, NULL);
     g_assert_cmpuint(n, ==, c->free_len);
     g_assert_cmphex(crc32_le(out, n), ==, c->free_crc);
@@ -285,11 +286,13 @@ static void test_intra(const void *data)
     rig_free(r);
 }
 
-static void test_inter(const void *data)
+/*
+ * With the fast search the model's own bytes are not pinned: its classes
+ * must agree with silicon's nearly as often
+ */
+static void inter_case(const IngenicP264Case *c, bool fast)
 {
-    const IngenicP264Case *c = data;
     size_t picsize = WIDTH * P_ROWS * 3 / 2;
-    int nmb = WIDTH / 16 * P_ROWS / 16;
     g_autofree uint8_t *pic[3] = { NULL };
     uint8_t out[ROOM], kinds[WIDTH / 16 * P_ROWS / 16];
     uint32_t mv[WIDTH / 16 * P_ROWS / 16 * 8];
@@ -300,7 +303,7 @@ static void test_inter(const void *data)
         pic[i] = g_base64_decode(frames[i], &len);
         g_assert_cmpuint(len, ==, picsize);
     }
-    r = rig_new(c->idr_types, true);
+    r = rig_new(c->idr_types, fast ? "fast" : "search");
     encode(r, pic[0], P_ROWS, c->idr, out, kinds, mv);
 
     for (int j = 0; j < 2; j++) {
@@ -313,8 +316,10 @@ static void test_inter(const void *data)
         g_assert_cmpuint(len, ==, P_MBS * 16);
         g_assert_cmpuint(strlen(p->cls), ==, P_MBS);
         n = encode(r, pic[p->frame], P_ROWS, p->w, out, kinds, mv);
-        g_assert_cmpuint(n, ==, p->len);
-        g_assert_cmphex(crc32_le(out, n), ==, p->crc);
+        if (!fast) {
+            g_assert_cmpuint(n, ==, p->len);
+            g_assert_cmphex(crc32_le(out, n), ==, p->crc);
+        }
 
         for (int mb = 0; mb < P_MBS; mb++) {
             int k = kinds[mb] & 7;
@@ -330,13 +335,22 @@ static void test_inter(const void *data)
                          mv[mb * 8 + 6] == le32_to_cpu(vec[mb * 4 + 3]);
             }
         }
-        g_test_message("P+%d: class %u/%d, vectors %u/%u", p->frame, cls_ok,
-                       P_MBS, mv_ok, both);
-        g_assert_cmpuint(cls_ok, >=, p->class_ok);
-        g_assert_cmpuint(mv_ok, >=, p->mv_ok);
+        g_test_message("P+%d: class %u/%d, vectors %u/%u, %zu bytes",
+                       p->frame, cls_ok, P_MBS, mv_ok, both, n);
+        g_assert_cmpuint(cls_ok + (fast ? FAST_SLACK : 0), >=, p->class_ok);
+        g_assert_cmpuint(mv_ok + (fast ? FAST_SLACK : 0), >=, p->mv_ok);
     }
-    g_assert_cmpuint(nmb, ==, WIDTH / 16 * P_ROWS / 16);
     rig_free(r);
+}
+
+static void test_inter(const void *data)
+{
+    inter_case(data, false);
+}
+
+static void test_inter_fast(const void *data)
+{
+    inter_case(data, true);
 }
 
 /*
@@ -398,7 +412,7 @@ static void test_lattice(const void *data)
     Rig *r;
 
     lattice_pics(ref, cur, c->sx, c->sy);
-    r = rig_new(types, true);
+    r = rig_new(types, "search");
     encode(r, ref, P_ROWS, idr, out, kinds, mv);
     encode(r, cur, P_ROWS, pw, out, kinds, mv);
     for (int i = 0; i < 5; i++) {
@@ -453,7 +467,7 @@ static void test_flat(void)
             cur[y * WIDTH + x] = 128 + (noise(x, y) & 1 ? 2 : -2);
         }
     }
-    r = rig_new(types, true);
+    r = rig_new(types, "search");
     encode(r, ref, P_ROWS, idr, out, kinds, mv);
     encode(r, cur, P_ROWS, pw, out, kinds, mv);
     for (int my = 1; my < 4; my++) {
@@ -509,7 +523,7 @@ static void test_floor(void)
                 ref[y * WIDTH + x] = noise(x, y);
             }
         }
-        r = rig_new(types, true);
+        r = rig_new(types, "search");
         encode(r, ref, P_ROWS, idr, out, kinds, mv);
         encode(r, cur, P_ROWS, pw, out, kinds, mv);
         for (int i = 0; i < 4; i++) {
@@ -570,7 +584,7 @@ static void test_window(void)
             }
         }
     }
-    r = rig_new(types, true);
+    r = rig_new(types, "search");
     encode(r, a, P_ROWS, idr, out, kinds, mv);
     encode(r, b, P_ROWS, pw, out, kinds, mv);
     encode(r, c, P_ROWS, pw, out, kinds, mv);
@@ -700,7 +714,7 @@ static void test_window_vectors(gconstpointer data)
         put_cell(c, w->r - 1, w->c + 1, w->ur, w->ys);
         put_copy(c, w->r, w->c, w->tx, w->ty);
     }
-    r = rig_new(types, true);
+    r = rig_new(types, "search");
     encode(r, a, P_ROWS, idr, out, kinds, mv);
     encode(r, b, P_ROWS, pw, out, kinds, mv);
     encode(r, c, P_ROWS, pw, out, kinds, mv);
@@ -767,7 +781,7 @@ static void test_cut(void)
                                noise(x, y) : smooth(x, y, 2);
         }
     }
-    r = rig_new(types, true);
+    r = rig_new(types, "search");
     encode(r, a, P_ROWS, idr, out, kinds, mv);
     encode(r, b, P_ROWS, pw, out, kinds, mv);
     for (int my = 2; my < P_ROWS / 16; my++) {
@@ -795,8 +809,10 @@ int main(int argc, char **argv)
         g_autofree char *path = g_strdup_printf("ingenic/avpu/el150/"
                                                 "h264-inter/%s",
                                                 pcases[i].name);
+        g_autofree char *fast = g_strdup_printf("%s-fast", path);
 
         qtest_add_data_func(path, &pcases[i], test_inter);
+        qtest_add_data_func(fast, &pcases[i], test_inter_fast);
     }
     for (int i = 0; i < ARRAY_SIZE(lcases); i++) {
         g_autofree char *path = g_strdup_printf("ingenic/avpu/el150/"

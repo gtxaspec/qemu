@@ -924,6 +924,7 @@ static void hera_encode(IngenicHeraState *s)
     j->pic.hevc = !j->h264;
     j->pic.threads = s->h265_threads;
     j->pic.h264_search = !g_strcmp0(s->h264_motion, "search");
+    j->pic.h264_fast = !g_strcmp0(s->h264_motion, "fast");
     j->pic.h265_search = !g_strcmp0(s->h265_motion, "search");
     if (j->h264 && j->pic.h264_search) {
         j->pic.threads = s->h264_threads;

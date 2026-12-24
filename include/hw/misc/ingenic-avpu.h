@@ -206,12 +206,14 @@ typedef struct IngenicAvpuPic {
     const uint8_t *force_kind;
     int threads;                /* host threads: H.265 0 auto, H.264 search 1 */
     /*
-     * H.264 P pictures: search for motion as a T31 does (cost: a 1080p
-     * picture takes a few hundred ms); else a macroblock is skipped, coded
-     * with no motion or intra. The property is h264-motion, "search" or
+     * H.264 P pictures: search for motion as a T31 does, every place of its
+     * window, or fast, by a walk from the vectors round the macroblock, with
+     * the same decisions after; else a macroblock is skipped, coded with no
+     * motion or intra. The property is h264-motion, "search", "fast" or
      * "off" (the default); h264-threads (default 1) spreads the search.
      */
     bool h264_search;
+    bool h264_fast;
     /*
      * H.265 P pictures: search for motion as a T31 does (the coding on the
      * calling thread, the whole-sample search on the threads); else a block

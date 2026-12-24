@@ -1418,6 +1418,7 @@ static void avpu_enc1(IngenicAvpuState *s, int core)
     j->sl[0].rows = ~0u;
     j->pic.threads = s->h265_threads;
     j->pic.h264_search = !g_strcmp0(s->h264_motion, "search");
+    j->pic.h264_fast = !g_strcmp0(s->h264_motion, "fast");
     j->pic.h265_search = !g_strcmp0(s->h265_motion, "search");
     if (j->pic.h264_search) {
         j->pic.threads = s->h264_threads;
@@ -1758,11 +1759,18 @@ static void avpu_vm_change(void *opaque, bool running, RunState state)
     }
 }
 
-/* The h264-motion and h265-motion properties: "off" (or unset) or "search" */
+/*
+ * The h264-motion and h265-motion properties: "off" (or unset), "search",
+ * and "fast" for H.264
+ */
 bool ingenic_avpu_motion_parse(const char *name, const char *v, Error **errp)
 {
-    if (v && strcmp(v, "off") && strcmp(v, "search")) {
-        error_setg(errp, "%s is \"off\" or \"search\", not \"%s\"", name, v);
+    bool fast = !strcmp(name, "h264-motion");
+
+    if (v && strcmp(v, "off") && strcmp(v, "search") &&
+        (!fast || strcmp(v, "fast"))) {
+        error_setg(errp, "%s is \"off\"%s or \"search\", not \"%s\"", name,
+                   fast ? ", \"fast\"" : "", v);
         return false;
     }
     return true;

@@ -2884,7 +2884,8 @@ static H264Mv mv_skip(const H264Enc *e, int mbx, int mby)
 /* The predictor the syntax is coded against: none without the search */
 static H264Mv mb_pred16(const H264Enc *e, int mbx, int mby)
 {
-    return e->pic->h264_search ? mv_pred16(e, mbx, mby) : (H264Mv){ 0, 0 };
+    return e->pic->h264_search || e->pic->h264_fast ?
+           mv_pred16(e, mbx, mby) : (H264Mv){ 0, 0 };
 }
 
 static inline int clampi(int v, int lo, int hi)
@@ -3075,8 +3076,10 @@ static void mc_luma_slow(const uint8_t *ref, int w, int h, int x, int y, int n,
     }
     /*
      * Only what the position needs: the whole-sample neighbours, b, h and
-     * j are the ones between, and the quarters average two of them
+     * j are the ones between, and the quarters average two of them (the
+     * stores are for GCC, which takes a plane not made for one used)
      */
+    b1[0][0] = h1[0][0] = j1[0][0] = 0;
     {
         int k = fy * 4 + fx;
         bool nj = k == 10 || k == 6 || k == 14 || k == 9 || k == 11;
@@ -3841,7 +3844,266 @@ static H264Mv mv_search(H264Enc *e, int mbx, int mby, int qp, int lam,
 }
 
 
-/* The inter 16x16 candidate at @mv, and its chroma */
+/* The predictor a macroblock will most likely have, from the last picture's */
+static int nb_prev(const H264Enc *e, int cur, int mbx, int mby, int b8,
+                   H264Mv *mv)
+{
+    const uint32_t *r = e->chan->mvrec;
+
+    if (mbx < 0 || mby < e->srow[cur] || mbx >= e->mbw) {
+        return NB_NA;
+    }
+    r += (mby * e->mbw + mbx) * 8 + b8 * 2;
+    if (r[0] == 0xfc000000) {
+        return NB_INTRA;
+    }
+    mv->x = ((r[0] & 0x3fff) ^ 0x2000) - 0x2000;
+    mv->y = (((r[0] >> 14) & 0xfff) ^ 0x800) - 0x800;
+    return NB_MV;
+}
+
+/* The spatial candidates: the left, upper and upper right vectors */
+static int mv_cands(const H264Enc *e, int mbx, int mby, H264Mv *c)
+{
+    int n = 0;
+
+    if (nb_mv(e, mby, mbx - 1, mby, 1, &c[n]) == NB_MV) {
+        n++;
+    }
+    if (nb_mv(e, mby, mbx, mby - 1, 2, &c[n]) == NB_MV) {
+        n++;
+    }
+    if (nb_mv(e, mby, mbx + 1, mby - 1, 2, &c[n]) == NB_MV) {
+        n++;
+    }
+    return n;
+}
+
+/* A vector's whole samples, rounded to the window's grid of 8 */
+static int grid8(int v)
+{
+    return ((v + 4) >> 3) * 8;
+}
+
+/*
+ * Where the search window of macroblock (mbx, mby) is centred, in whole
+ * samples, from the vectors of the macroblocks four to the left (n4), above
+ * and to the left (UL), above (U) and above and to the right (UR), as
+ * silicon does. Along x the mean of n4's and U's, to the grid of 8 and
+ * within 16 of zero (of 16 where UL has an x of 24 or more); U's alone
+ * where n4 is intra or off the picture, and n4's alone in the first row.
+ * An intra U gives way to UR, a skipped macroblock counts as a vector of
+ * zero. Along y half of UL's, or of U's where UL is intra, and zero where
+ * UL was skipped. Otherwise, or where nothing is there to go by, the window
+ * of @zw or round the last picture's vector. An inter macroblock whose rate
+ * is two fifths of intra's or more counts as intra. @guess takes the
+ * neighbours from the last picture, which is where the search ahead has them
+ */
+static void win_centre(const H264Enc *e, int mbx, int mby, bool zw, bool guess,
+                       int *cx, int *cy)
+{
+    static const int dx[4] = { -4, -1, 0, 1 }, dy[4] = { 0, -1, -1, -1 };
+    enum { C_NONE, C_INTER, C_INTRA, C_SKIP };
+    int cls[4], wx[4] = { 0 }, wy[4] = { 0 };
+    H264Mv c;
+    int u;
+    bool n4;
+
+    for (int i = 0; i < 4; i++) {
+        H264Mv v = { 0, 0 };
+        int t = guess ? nb_prev(e, mby, mbx + dx[i], mby + dy[i], 0, &v) :
+                nb_mv(e, mby, mbx + dx[i], mby + dy[i], 0, &v);
+        const H264Mb *m = t == NB_NA || guess ? NULL :
+                          &e->mbs[(mby + dy[i]) * e->mbw + mbx + dx[i]];
+
+        if (t == NB_NA) {
+            cls[i] = C_NONE;
+        } else if (t == NB_INTRA || (m && m->weak)) {
+            cls[i] = C_INTRA;
+        } else if (m && m->type == MB_SKIP) {
+            cls[i] = C_SKIP;
+        } else {
+            cls[i] = C_INTER;
+            wx[i] = (v.x + 2) >> 2;
+            wy[i] = (v.y + 2) >> 2;
+        }
+    }
+    if (!mv_prev(e, mbx, mby, &c)) {
+        c = (H264Mv){ 0, 0 };
+    }
+    *cx = zw ? 0 : grid8((c.x + 2) >> 2);
+    *cy = zw ? 0 : grid8((c.y + 2) >> 2);
+    u = cls[2] == C_INTER || cls[2] == C_SKIP ? 2 :
+        cls[3] == C_INTER || cls[3] == C_SKIP ? 3 : -1;
+    n4 = cls[0] == C_INTER || cls[0] == C_SKIP;
+    if (u >= 0 || (n4 && cls[1] == C_NONE && cls[2] == C_NONE &&
+                   cls[3] == C_NONE)) {
+        int x = u < 0 ? grid8(wx[0]) :
+                n4 ? ((wx[0] + wx[u] + 8) >> 4) * 8 : grid8(wx[u]);
+        int mid = cls[1] == C_INTER && wx[1] >= 24 ? 16 : 0;
+
+        *cx = CLAMP(x, mid - 16, mid + 16);
+    }
+    if (cls[1] == C_INTER) {
+        *cy = ((wy[1] + 8) >> 4) * 8;
+    } else if (cls[1] == C_SKIP) {
+        *cy = 0;
+    } else if (cls[1] == C_INTRA && u >= 0) {
+        *cy = ((wy[u] + 8) >> 4) * 8;
+    }
+}
+
+/*
+ * Whether the window round zero alone is scanned: one of the macroblocks four
+ * to the left in the row, and up-left, up and up-right, was skipped or was
+ * searched round zero only. Intra ones, and ones searched round the last
+ * vector, leave the window as it was
+ */
+static bool zero_window(const H264Enc *e, int mbx, int mby)
+{
+    const H264Mb *m = &e->mbs[mby * e->mbw + mbx];
+    const H264Mb *cell[4] = {
+        mbx >= 4 ? m - 4 : NULL,
+        mby && mbx ? m - e->mbw - 1 : NULL,
+        mby ? m - e->mbw : NULL,
+        mby && mbx < e->mbw - 1 ? m - e->mbw + 1 : NULL,
+    };
+
+    for (int i = 0; i < 4; i++) {
+        if (cell[i] && (cell[i]->type == MB_SKIP ||
+                        (cell[i]->type >= MB_P16 && cell[i]->zwin))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A vector, straight from the reference where it is one of whole samples */
+static void fast_try(const H264Enc *e, H264Me *m, int mbx, int mby, H264Mv mv)
+{
+    int x = mbx * 16 + (mv.x >> 2), y = mby * 16 + (mv.y >> 2);
+    uint32_t bits, cost;
+
+    if ((mv.x | mv.y) & 3) {
+        me_try(e, m, mbx, mby, mv);
+        return;
+    }
+    bits = m->lam * (se_bits(mv.x - m->pred.x) + se_bits(mv.y - m->pred.y));
+    if (bits >= m->best) {
+        return;
+    }
+    cost = m->best - bits;
+    if (x >= 0 && y >= 0 && x + 16 <= e->w && y + 16 <= e->h) {
+        cost = sad_limit(m->s, e->w, e->chan->ref[0] + y * e->w + x, e->w, 16,
+                         cost);
+    } else {
+        cost = sad_edge(m->s, e->w, e->chan->ref[0], e->w, e->h, x, y, cost);
+    }
+    if (cost + bits < m->best) {
+        m->best = cost + bits;
+        m->mv = mv;
+    }
+}
+
+/*
+ * Steps of @step whole samples from *@c to wherever it costs less, up to
+ * @rounds of them, inside the window round (wx, wy) and on its lattice
+ */
+static void fast_walk(const H264Enc *e, H264Me *m, int mbx, int mby, H264Mv *c,
+                      int step, bool square, int rounds, int wx, int wy)
+{
+    static const int8_t dx[8] = { 0, -1, 1, 0, -1, 1, -1, 1 };
+    static const int8_t dy[8] = { -1, 0, 0, 1, -1, -1, 1, 1 };
+
+    for (int r = 0; r < rounds; r++) {
+        uint32_t best = m->best;
+
+        for (int i = 0; i < (square ? 8 : 4); i++) {
+            int x = (c->x >> 2) + step * dx[i], y = (c->y >> 2) + step * dy[i];
+
+            if (!((x + y) & 1) && x - wx < ME_R && x - wx >= -ME_R &&
+                y - wy < ME_R && y - wy >= -ME_R) {
+                fast_try(e, m, mbx, mby, (H264Mv){ x * 4, y * 4 });
+            }
+        }
+        if (m->best == best) {
+            break;
+        }
+        *c = m->mv;
+    }
+}
+
+/*
+ * A cheap stand-in for silicon's search, h264-motion=fast. It asks P_Skip's
+ * vector and no motion first, which settles a still scene, then the
+ * prediction, the last picture's vector and the neighbours', and where the
+ * best still differs much from the source it walks from there in whole
+ * samples, to what silicon's scan of the whole window could have found: the
+ * same window, the same lattice, both windows from QP 36. Quarter samples as
+ * silicon has them. How good a match ends it is a fit: bytes and time over
+ * still, moving and noisy scenes
+ */
+static H264Mv mv_fast(H264Enc *e, int mbx, int mby, int qp, int lam,
+                      H264Mv skip, H264Mv *pr, bool *zw)
+{
+    H264Me m = { .s = e->src[0] + mby * 16 * e->w + mbx * 16,
+                 .lam = lam, .best = UINT32_MAX, .bidx = UINT32_MAX };
+    uint32_t low = 192 + 32 * lam, high = 2 * low, was;
+    H264Mv c, cd[3];
+    int nc, wx, wy;
+
+    *pr = m.pred = mv_pred16(e, mbx, mby);
+    fast_try(e, &m, mbx, mby, skip);
+    fast_try(e, &m, mbx, mby, (H264Mv){ 0, 0 });
+    *zw = true;
+    if (m.best <= low) {
+        return m.mv;
+    }
+    fast_try(e, &m, mbx, mby, m.pred);
+    if (mv_prev(e, mbx, mby, &c)) {
+        fast_try(e, &m, mbx, mby, c);
+    }
+    nc = mv_cands(e, mbx, mby, cd);
+    for (int i = 0; i < nc; i++) {
+        fast_try(e, &m, mbx, mby, cd[i]);
+    }
+    if (m.best <= low ||
+        (m.best <= high && m.mv.x == m.pred.x && m.mv.y == m.pred.y)) {
+        return m.mv;
+    }
+    if (m.best > high) {
+        *zw = zero_window(e, mbx, mby);
+        win_centre(e, mbx, mby, *zw, false, &wx, &wy);
+        c.x = (m.mv.x + 2) & ~3;
+        c.y = (m.mv.y + 2) & ~3;
+        c.x += (c.x ^ c.y) & 4;
+        for (int pass = 0; pass < 2; pass++) {
+            was = m.best;
+            fast_try(e, &m, mbx, mby, (H264Mv){ wx * 4, wy * 4 });
+            if (m.best < was) {
+                c = m.mv;
+            }
+            fast_walk(e, &m, mbx, mby, &c, 8, true, 2, wx, wy);
+            fast_walk(e, &m, mbx, mby, &c, 4, true, 2, wx, wy);
+            fast_walk(e, &m, mbx, mby, &c, 2, false, 12, wx, wy);
+            fast_walk(e, &m, mbx, mby, &c, 1, true, 2, wx, wy);
+            if (qp < ME_ZERO_QP || (!wx && !wy)) {
+                break;
+            }
+            wx = wy = 0;
+        }
+    }
+    for (int ring = 0; ring < 2 && m.best > low; ring++) {
+        c = m.mv;
+        me_ring(e, &m, mbx, mby, c);
+        if (m.mv.x == c.x && m.mv.y == c.y) {
+            break;
+        }
+    }
+    return m.mv;
+}
+
+/* The inter 16x16 candidate at @mv, and its chroma (@ch NULL: not asked) */
 static void cand_inter_mv(H264Enc *e, int mbx, int mby, int qp, H264Mv mv,
                           bool t8, H264Cand *k, H264Chroma *ch)
 {
@@ -3867,8 +4129,10 @@ static void cand_inter_mv(H264Enc *e, int mbx, int mby, int qp, H264Mv mv,
         k->mv[i] = mv;
     }
     cand_finish(e, mbx, mby, k);
-    memset(ch, 0, sizeof(*ch));
-    code_chroma(e, mbx, mby, qp, 1, cp, ch);
+    if (ch) {
+        memset(ch, 0, sizeof(*ch));
+        code_chroma(e, mbx, mby, qp, 1, cp, ch);
+    }
 }
 
 /* P_Skip at @mv: its prediction, and the chroma that comes with it */
@@ -4823,24 +5087,6 @@ static void mb_put(H264Enc *e, int mbx, int mby, const H264Cand *k,
     }
 }
 
-/* The predictor a macroblock will most likely have, from the last picture's */
-static int nb_prev(const H264Enc *e, int cur, int mbx, int mby, int b8,
-                   H264Mv *mv)
-{
-    const uint32_t *r = e->chan->mvrec;
-
-    if (mbx < 0 || mby < e->srow[cur] || mbx >= e->mbw) {
-        return NB_NA;
-    }
-    r += (mby * e->mbw + mbx) * 8 + b8 * 2;
-    if (r[0] == 0xfc000000) {
-        return NB_INTRA;
-    }
-    mv->x = ((r[0] & 0x3fff) ^ 0x2000) - 0x2000;
-    mv->y = (((r[0] >> 14) & 0xfff) ^ 0x800) - 0x800;
-    return NB_MV;
-}
-
 static H264Mv guess_pred(const H264Enc *e, int mbx, int mby)
 {
     H264Mv a = { 0, 0 }, b = { 0, 0 }, c = { 0, 0 };
@@ -4852,23 +5098,6 @@ static H264Mv guess_pred(const H264Enc *e, int mbx, int mby)
         nc = nb_prev(e, mby, mbx - 1, mby - 1, 3, &c);
     }
     return mv_median(na, a, nb, b, nc, c);
-}
-
-/* The spatial candidates: the left, upper and upper right vectors */
-static int mv_cands(const H264Enc *e, int mbx, int mby, H264Mv *c)
-{
-    int n = 0;
-
-    if (nb_mv(e, mby, mbx - 1, mby, 1, &c[n]) == NB_MV) {
-        n++;
-    }
-    if (nb_mv(e, mby, mbx, mby - 1, 2, &c[n]) == NB_MV) {
-        n++;
-    }
-    if (nb_mv(e, mby, mbx + 1, mby - 1, 2, &c[n]) == NB_MV) {
-        n++;
-    }
-    return n;
 }
 
 static int mv_cands_guess(const H264Enc *e, int mbx, int mby, H264Mv *c)
@@ -4885,80 +5114,6 @@ static int mv_cands_guess(const H264Enc *e, int mbx, int mby, H264Mv *c)
         n++;
     }
     return n;
-}
-
-/* A vector's whole samples, rounded to the window's grid of 8 */
-static int grid8(int v)
-{
-    return ((v + 4) >> 3) * 8;
-}
-
-/*
- * Where the search window of macroblock (mbx, mby) is centred, in whole
- * samples, from the vectors of the macroblocks four to the left (n4), above
- * and to the left (UL), above (U) and above and to the right (UR), as
- * silicon does. Along x the mean of n4's and U's, to the grid of 8 and
- * within 16 of zero (of 16 where UL has an x of 24 or more); U's alone
- * where n4 is intra or off the picture, and n4's alone in the first row.
- * An intra U gives way to UR, a skipped macroblock counts as a vector of
- * zero. Along y half of UL's, or of U's where UL is intra, and zero where
- * UL was skipped. Otherwise, or where nothing is there to go by, the window
- * of @zw or round the last picture's vector. An inter macroblock whose rate
- * is two fifths of intra's or more counts as intra. @guess takes the
- * neighbours from the last picture, which is where the search ahead has them
- */
-static void win_centre(const H264Enc *e, int mbx, int mby, bool zw, bool guess,
-                       int *cx, int *cy)
-{
-    static const int dx[4] = { -4, -1, 0, 1 }, dy[4] = { 0, -1, -1, -1 };
-    enum { C_NONE, C_INTER, C_INTRA, C_SKIP };
-    int cls[4], wx[4] = { 0 }, wy[4] = { 0 };
-    H264Mv c;
-    int u;
-    bool n4;
-
-    for (int i = 0; i < 4; i++) {
-        H264Mv v = { 0, 0 };
-        int t = guess ? nb_prev(e, mby, mbx + dx[i], mby + dy[i], 0, &v) :
-                nb_mv(e, mby, mbx + dx[i], mby + dy[i], 0, &v);
-        const H264Mb *m = t == NB_NA || guess ? NULL :
-                          &e->mbs[(mby + dy[i]) * e->mbw + mbx + dx[i]];
-
-        if (t == NB_NA) {
-            cls[i] = C_NONE;
-        } else if (t == NB_INTRA || (m && m->weak)) {
-            cls[i] = C_INTRA;
-        } else if (m && m->type == MB_SKIP) {
-            cls[i] = C_SKIP;
-        } else {
-            cls[i] = C_INTER;
-            wx[i] = (v.x + 2) >> 2;
-            wy[i] = (v.y + 2) >> 2;
-        }
-    }
-    if (!mv_prev(e, mbx, mby, &c)) {
-        c = (H264Mv){ 0, 0 };
-    }
-    *cx = zw ? 0 : grid8((c.x + 2) >> 2);
-    *cy = zw ? 0 : grid8((c.y + 2) >> 2);
-    u = cls[2] == C_INTER || cls[2] == C_SKIP ? 2 :
-        cls[3] == C_INTER || cls[3] == C_SKIP ? 3 : -1;
-    n4 = cls[0] == C_INTER || cls[0] == C_SKIP;
-    if (u >= 0 || (n4 && cls[1] == C_NONE && cls[2] == C_NONE &&
-                   cls[3] == C_NONE)) {
-        int x = u < 0 ? grid8(wx[0]) :
-                n4 ? ((wx[0] + wx[u] + 8) >> 4) * 8 : grid8(wx[u]);
-        int mid = cls[1] == C_INTER && wx[1] >= 24 ? 16 : 0;
-
-        *cx = CLAMP(x, mid - 16, mid + 16);
-    }
-    if (cls[1] == C_INTER) {
-        *cy = ((wy[1] + 8) >> 4) * 8;
-    } else if (cls[1] == C_SKIP) {
-        *cy = 0;
-    } else if (cls[1] == C_INTRA && u >= 0) {
-        *cy = ((wy[u] + 8) >> 4) * 8;
-    }
 }
 
 static void me_params(const H264Enc *e, int mb, int *qp, int *lam)
@@ -5063,31 +5218,6 @@ static int intra_gate(int qp)
 }
 
 /*
- * Whether the window round zero alone is scanned: one of the macroblocks four
- * to the left in the row, and up-left, up and up-right, was skipped or was
- * searched round zero only. Intra ones, and ones searched round the last
- * vector, leave the window as it was
- */
-static bool zero_window(const H264Enc *e, int mbx, int mby)
-{
-    const H264Mb *m = &e->mbs[mby * e->mbw + mbx];
-    const H264Mb *cell[4] = {
-        mbx >= 4 ? m - 4 : NULL,
-        mby && mbx ? m - e->mbw - 1 : NULL,
-        mby ? m - e->mbw : NULL,
-        mby && mbx < e->mbw - 1 ? m - e->mbw + 1 : NULL,
-    };
-
-    for (int i = 0; i < 4; i++) {
-        if (cell[i] && (cell[i]->type == MB_SKIP ||
-                        (cell[i]->type >= MB_P16 && cell[i]->zwin))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-/*
  * Whether the macroblocks to the left, above and above and to the right are
  * all intra. Silicon then codes an inter macroblock intra unless its match is
  * good, which is less than a quarter of intra's rate or less than nine
@@ -5102,6 +5232,22 @@ static bool intra_ring(const H264Enc *e, int mbx, int mby)
            m[-e->mbw].type < MB_P16 && m[-e->mbw + 1].type < MB_P16;
 }
 
+/* Whether the source's luma is one value: all that intra may match exactly */
+static bool mb_flat_src(const H264Enc *e, int mbx, int mby)
+{
+    const uint8_t *s = e->src[0] + mby * 16 * e->w + mbx * 16;
+
+    if (memcmp(s, s + 1, 15)) {
+        return false;
+    }
+    for (int y = 1; y < 16; y++) {
+        if (memcmp(s, s + y * e->w, 16)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
                       IngenicAvpuStats *st)
 {
@@ -5109,7 +5255,8 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
     /* a P picture's search and decisions have EP1's other two bytes */
     bool search = e->pic->h264_search;
     int lam_me = e->pic->lambda_p[qp][0] ?: lam;
-    int lam_pm = search ? e->pic->lambda_p[qp][1] ?: lam : lam;
+    bool fast = e->pic->h264_fast, vec = search || fast;
+    int lam_pm = vec ? e->pic->lambda_p[qp][1] ?: lam : lam;
     int64_t lamp2 = (int64_t)lam_pm * lam_pm;
     int wl = 100, wc = 100;
     /* the candidates' builders clear what they fill */
@@ -5121,7 +5268,7 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
     bool coded, zw = false, weak = false;
     int wx = 0, wy = 0;
 
-    if (search) {
+    if (vec) {
         mode_weights(qp, &wl, &wc);
     }
     if (e->p && e->chan->have_ref) {
@@ -5130,8 +5277,8 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
         H264Mv smv = { 0, 0 };
         H264Mv pr = { 0, 0 }, bmv = { 0, 0 };
         const H264Spec *sp = e->spec ? &e->spec[mby * e->mbw + mbx] : NULL;
-        int64_t ji, jp, js;
-        bool still;
+        int64_t ji, jp, js, fl = 0;
+        bool zero;
 
         if (search) {
             smv = mv_skip(e, mbx, mby);
@@ -5149,10 +5296,19 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
                 bmv = mv_search(e, mbx, mby, qp, lam_me, pr, cd, nc, wx, wy);
             }
         }
-        still = !smv.x && !smv.y && !bmv.x && !bmv.y;
+        if (fast) {
+            smv = mv_skip(e, mbx, mby);
+            zero = !smv.x && !smv.y && inter_zero(e, mbx, mby, qp);
+            if (!zero) {
+                bmv = mv_fast(e, mbx, mby, qp, lam_me, smv, &pr, &zw);
+            }
+        } else {
+            zero = !smv.x && !smv.y && !bmv.x && !bmv.y &&
+                   inter_zero(e, mbx, mby, qp);
+        }
 
         cand_skip_mv(e, mbx, mby, smv, skip, &chs);
-        if (still && inter_zero(e, mbx, mby, qp)) {
+        if (zero) {
             /* what cand_p16 and chroma_inter would find: no level at all */
             *p16 = *skip;
             p16->type = MB_P16;
@@ -5168,22 +5324,20 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
              lamp2 * (skip->rate >> 6);
         jp = (p16->ssd * wl + chp.ssd * wc) / 100 +
              lamp2 * (p16->rate >> 6);
-        if (search && e->pic->transform_8x8 && p16->cbp) {
+        if (vec && e->pic->transform_8x8 && p16->cbp) {
             QEMU_UNINITIALIZED H264Cand pt;
-            QEMU_UNINITIALIZED H264Chroma cpt;
             int64_t jt;
 
-            cand_inter_mv(e, mbx, mby, qp, bmv, true, &pt, &cpt);
-            rate_of(e, mbx, mby, qp, &pt, &cpt);
-            jt = (pt.ssd * wl + cpt.ssd * wc) / 100 +
+            cand_inter_mv(e, mbx, mby, qp, bmv, true, &pt, NULL);
+            rate_of(e, mbx, mby, qp, &pt, &chp);
+            jt = (pt.ssd * wl + chp.ssd * wc) / 100 +
                  lamp2 * (pt.rate >> 6);
             if (jt < jp && pt.cbp) {
                 *p16 = pt;
-                chp = cpt;
                 jp = jt;
             }
         }
-        if (search) {
+        if (vec) {
             /*
              * A candidate that keeps no level but leaves a distortion
              * loses to an intra macroblock that predicts the source exactly
@@ -5193,12 +5347,11 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
              * after, whatever the distortion, and the inter ones that
              * went before push the bin the other way
              */
-            int64_t fl = 0;
             int64_t ds = (skip->ssd * wl + chs.ssd * wc) / 100;
             int64_t dp = (p16->ssd * wl + chp.ssd * wc) / 100;
             bool inexact = skip->ssd + chs.ssd > 0;
 
-            if (inexact) {
+            if (inexact && (search || mb_flat_src(e, mbx, mby))) {
                 QEMU_UNINITIALIZED Cabac est;
 
                 cabac_fork(&est, &e->c);
@@ -5228,7 +5381,7 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
          * macroblock intra, not as a vector into flat ground; the 4x4 and
          * 8x8 types only where intra 16x16 beats inter
          */
-        if ((search || p16->cbp || chp.cbp) &&
+        if ((search || (fast && fl) || p16->cbp || chp.cbp) &&
             MIN(js, jp) > lamp2 * (intra_floor(e, mbx, mby) >> 6)) {
             chroma_intra_memo(e, mbx, mby, qp, lam, &chi);
             cand_i16_memo(e, mbx, mby, qp, &k[2]);
@@ -5237,7 +5390,7 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
                  lamp2 * (k[2].rate >> 6);
             weak = pick->rate * 5 >= k[2].rate * 2;
             if (ji < MIN(js, jp) ||
-                (search && pick != skip && intra_ring(e, mbx, mby) &&
+                (vec && pick != skip && intra_ring(e, mbx, mby) &&
                  (int64_t)pick->rate * 4 >= k[2].rate &&
                  (pick->ssd + ch->ssd) * 10 >= (k[2].ssd + chi.ssd) * 9)) {
                 k[0] = *mb_intra(e, mbx, mby, qp, lam, k, &chi, true);
@@ -5435,7 +5588,8 @@ static void deblock_mb(const H264Enc *e, uint8_t *pl[3], int mbx, int mby)
                 uint8_t *q0 = pl[0] + y * e->w + x;
 
                 bs[edge][s] = deblock_bs(p, q, !edge, pi, qi,
-                                         e->pic->h264_search);
+                                         e->pic->h264_search ||
+                                         e->pic->h264_fast);
                 if (bs[edge][s] && flat[0] < 0) {
                     flat[0] = deblock_flat(pl[0] + mby * 16 * e->w + mbx * 16,
                                            e->w, 16, 4, mbx > 0, mby > 0);
