@@ -7,6 +7,7 @@
  * sensor's lines. Noted on
  *
  * - a T32LQ (sc4336p) at three ISP clocks
+ * - a T23N (sc2336) at two
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -31,6 +32,7 @@
 #define BUF             0x00400000
 #define AE_BUF          0x01030000
 #define AF_BUF          0x01090000
+#define ADR_BUF         0x010a0000
 #define STEPS_MAX       16
 
 /* Bits that rise together: the core's, modules', channels', VIC's */
@@ -84,6 +86,29 @@ static void t32_blocks(QTestState *qts)
     qtest_writel(qts, ISP + 0x18118, 0x10013);
 }
 
+/* AE, ADR, defog and AF, their registers the T31's too */
+static void t23_blocks(QTestState *qts)
+{
+    qtest_writel(qts, ISP + 0xa004, 0xf001f001);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(qts, ISP + 0xa008 + i * 4, 0x40404040);
+        qtest_writel(qts, ISP + 0xa018 + i * 4, 0x24242424);
+        qtest_writel(qts, ISP + 0xb808 + i * 4, 0xeeeeeeee);
+        qtest_writel(qts, ISP + 0xb818 + i * 4, 0x86868686);
+        qtest_writel(qts, ISP + 0xb8a8 + i * 4, AF_BUF + i * 0x1000);
+        qtest_writel(qts, ISP + 0x4494 + i * 4, ADR_BUF + i * 0x1000);
+        qtest_writel(qts, ISP + 0x5b84 + i * 4, ADR_BUF + (i + 4) * 0x1000);
+    }
+    qtest_writel(qts, ISP + 0xa02c, AE_BUF);
+    qtest_writel(qts, ISP + 0xa03c, AE_BUF + 0x1000);
+    qtest_writel(qts, ISP + 0xa000, 1);
+    qtest_writel(qts, ISP + 0xb804, 0x80018003);
+    qtest_writel(qts, ISP + 0xb828, 0xc8f1);
+    qtest_writel(qts, ISP + 0xb8b8, 3);
+    qtest_writel(qts, ISP + 0x4490, 3);
+    qtest_writel(qts, ISP + 0x5b80, 3);
+}
+
 static const Part parts[] = {
     {
         .name = "t32",
@@ -106,6 +131,31 @@ static const Part parts[] = {
             { .core = 1u << 20, .tick = 1, .next = true, .lines = 1 },
         },
         .nsteps = 7,
+    }, {
+        .name = "t23", .args = "-machine ingenic-t23",
+        .mpll = 0x06405109, .pll_khz = 1200000, .div = { 6, 12 },
+        .size = 0x04, .vic = 0xe0000, .vic_size = 0x04, .vic_ctrl = 0,
+        .vic_stop = 4, .vic_sta = 0x1e0, .vic_clr = 0x1f0,
+        .en = 0xb0, .sta = 0xb4, .clr = 0xb8, .tick_en = 0,
+        .ch = 0xd100, .ch_en = 0xd040, .ch_size = 0x04, .y_stride = 0x40,
+        .uv_stride = 0x60, .y_push = 0x30, .uv_push = 0x50, .done_y = 0x38,
+        .done_uv = 0x58, .blocks = t23_blocks, .near_us = 30,
+        .steps = {
+            { .vic = 1 },
+            { .core = 1u << 13 },
+            { .core = 1u << 16, .rows = 2 },
+            { .core = 0x0c044000, .rows = 3 },
+            { .core = 1u << 17, .rows = 4 },
+            { .core = 0xfu << 19, .rows = 8 },
+            { .core = 1u << 24, .rows = 15 },
+            { .core = 1u << 31, .rows = 17 },
+            { .core = 1u << 25, .rows = 21 },
+            { .core = 1u << 23, .rows = 23 },
+            { .core = 1, .rows = 25 },
+            { .vic = 1u << 4, .next = true, .lines = -4 },
+            { .core = 1u << 12, .next = true },
+        },
+        .nsteps = 13,
     },
 };
 

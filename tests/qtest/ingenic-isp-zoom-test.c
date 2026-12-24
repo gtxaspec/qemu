@@ -586,6 +586,8 @@ static void test_t23_load(void)
     g_assert_true(streams_on(qts, 0, 512, 671, false));
     g_assert_false(streams_on(qts, 0, 512, 672, false));
     /* measured raw: frame start with the stall bits, no frame done */
+    qtest_writel(qts, ISP_STATUS + 4, ~0u);
+    qtest_clock_step(qts, 80000000);
     g_assert_cmphex(qtest_readl(qts, ISP_STATUS) & 0x3600, ==, 0x1600);
     /* a window 32 lines high: 3494 * 36000 / 33270 = 3780 */
     qtest_writel(qts, ISP + 0xd090, 0);

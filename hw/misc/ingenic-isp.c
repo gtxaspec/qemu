@@ -210,7 +210,7 @@
  *   A VIC's status (bit 0: frame done, bit 4 on the T40: frame start) is
  *   masked by VIC_INT_MSK and cleared through VIC_INT_CLR. All of a
  *   frame's bits rise together as it is made, but on a T31 its end's, a
- *   period later, and on a T32, a T40 and a T41 all in steps
+ *   period later, and on a T23, a T32, a T40 and a T41 all in steps
  *   (see ingenic_t31_isp_steps and its like). A T40's second pipeline
  *   raises its own together, as a T32 does with several sensors.
  *
@@ -632,9 +632,11 @@ typedef struct IngenicIspStats {
     bool awb_pairs;                 /* T40, T41: pairs of AWB records */
     hwaddr sec;                     /* pipeline 1's blocks, this far up */
     bool older;                     /* T21: its histogram, AWB zones, tags */
-    bool tagged;                    /* T31, T40: AE counts the frames' tags */
+    bool tagged;                    /* T23, T31, T40: AE counts the frames' */
+                                    /* tags */
     const IngenicIspAf *af;         /* the T31's kind */
-    bool t31;                       /* T31: its ADR and defog blocks */
+    bool t31;                       /* T23, T31: their ADR and defog blocks */
+    bool wdr;                       /* T31: its WDR block and AE1 */
     bool t41;                       /* T41: its AF, GSM, LCE, ADR, defog */
                                     /* and TMO blocks */
     bool t33_defog;                 /* T33 / T32 Pro: defog sums, bit 10 */
@@ -653,13 +655,15 @@ static const IngenicIspAf ingenic_t32_isp_af = {
     .frame = 0x18120,
 };
 
-static const IngenicIspStats ingenic_isp_stats = {
+static const IngenicIspStats ingenic_t31_isp_stats = {
     .size = 0x004, .ae = 0xa000, .awb = 0xb000,
     .int_ae_zones = BIT(26), .int_ae_hist = BIT(27), .int_awb = BIT(30),
     .sum_bits = 21, .count_bits = 13, .hist_ir = true,
+    .tagged = true, .t31 = true, .wdr = true, .af = &ingenic_t31_isp_af,
 };
 
-static const IngenicIspStats ingenic_t31_isp_stats = {
+/* a T23N's (sc2336) blocks have the T31's registers, tags and buffers */
+static const IngenicIspStats ingenic_t23_isp_stats = {
     .size = 0x004, .ae = 0xa000, .awb = 0xb000,
     .int_ae_zones = BIT(26), .int_ae_hist = BIT(27), .int_awb = BIT(30),
     .sum_bits = 21, .count_bits = 13, .hist_ir = true,
@@ -2117,6 +2121,45 @@ static const IngenicIspLayout ingenic_t30_mscaler_layout = {
     .drop_mark = 1,
 };
 
+/*
+ * A T23N (sc2336, 1920x1080) as the T32LQ below, at 200 and 100 MHz, in rows
+ * of 2020 ISP clocks after the VIC's frame done: with it 13 (frame end), then
+ *
+ *   2   16
+ *   3   14, 26 and 27 (AE), 30 (AWB), 18 (ADR)
+ *   4   17
+ *   8   19, 20 (defog), 21, 22
+ *   15  24
+ *   17  31 (AF)
+ *   21  25
+ *   23  23
+ *   24  1 and 0 (the channels' done), a row apart
+ *
+ * the T31's, but for its AF; none is named beyond those of the T31. The VIC's
+ * frame start comes 4 lines before the next frame's first, the core's four
+ * and a half lines later. The driver's handler finds the core's in five runs
+ * at 200 MHz and in eleven at 100, 4.8 a frame with a streamer. "All done" (15
+ * of 0xc8) is taken to come with the channels'.
+ */
+#define T23_CHANS_DONE      0x7
+#define T23_CORE_START      BIT(12)
+
+static const IngenicIspStep ingenic_t23_isp_steps[] = {
+    { .vic = VIC_INT_FRAME_DONE },
+    { .core = 0x3000aff8 },
+    { .core = BIT(16), .rows = 2 },
+    { .core = 0x4c044000, .rows = 1 },
+    { .core = BIT(17), .rows = 1 },
+    { .core = BIT(19) | BIT(20) | BIT(21) | BIT(22), .rows = 4 },
+    { .core = BIT(24), .rows = 7 },
+    { .core = BIT(31), .rows = 2 },
+    { .core = BIT(25), .rows = 4 },
+    { .core = BIT(23), .rows = 2 },
+    { .core = T23_CHANS_DONE, .tick = ~0u, .rows = 2 },
+    { .vic = BIT(4), .blank = 100, .lines = -4, .rows = -25 },
+    { .core = T23_CORE_START, .lines = 4 },
+};
+
 static const IngenicIspLayout ingenic_t23_isp_layout = {
     .reset = ingenic_t23_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t23_isp_reset),
@@ -2129,12 +2172,20 @@ static const IngenicIspLayout ingenic_t23_isp_layout = {
         { .int_en = 0x0b0, .int_sta = 0x0b4, .int_clr = 0x0b8,
           .ch_en = 0xd040, .ch = 0xd100, .busy = 0xd054 },
     },
-    .int_frame_start = BIT(12),
-    .int_frame_end = BIT(13) | BIT(27),    /* 27: AE histogram done */
+    .int_frame_start = T23_CORE_START,
+    .int_frame_end = BIT(13) | BIT(14) | BIT(16) | BIT(17) | BIT(19) |
+                     BIT(21) | BIT(22) | BIT(23) | BIT(24) | BIT(25) |
+                     BIT(27),       /* AE histogram done */
+    .steps = ingenic_t23_isp_steps,
+    .nsteps = ARRAY_SIZE(ingenic_t23_isp_steps),
+    .step_start = T23_CORE_START,
+    .step_near_us = 30,             /* as the T31's */
+    .step_chans = T23_CHANS_DONE,
+    .vic_frame_start = BIT(4),
     /* "all done": the dual-sensor firmware moves on to the next sensor */
     .tick = { 0x0c0, 0x0c8, 0x0c4, BIT(15) },
     .idle = 0x028,                  /* its reset waits for it after 0x24 */
-    .stats = &ingenic_isp_stats,
+    .stats = &ingenic_t23_isp_stats,
     .chans_at_start = true,
     .gate_holds = true,
     .vic_ungate = BIT(4) | BIT(9),
@@ -3241,7 +3292,7 @@ static void isp_step_raise(IngenicIspState *s, const uint32_t *bits)
 
 /*
  * A row of the frame through the core: its width and 100 clocks of the ISP,
- * as measured at 2560 on a T31X and a T32LQ
+ * as measured at 2560 on a T31X and a T32LQ and at 1920 on a T23N
  */
 static int64_t isp_step_row(IngenicIspState *s)
 {
@@ -9704,7 +9755,7 @@ static bool isp_t31_wdr(IngenicIspState *s, ImageSensorState *sensor)
 {
     const IngenicIspStats *st = isp_layout(s)->stats;
 
-    return st->t31 && (R(0x10) & T31_WDR_ON) && image_sensor_wdr(sensor);
+    return st->wdr && (R(0x10) & T31_WDR_ON) && image_sensor_wdr(sensor);
 }
 
 /*
@@ -11600,7 +11651,8 @@ static int64_t isp_ready_by(IngenicIspState *s, ImageSensorState *sensor,
         return next;
     }
     blank = isp_period(s, sensor) - (int64_t)fh * NANOSECONDS_PER_SECOND / rate;
-    return now + MAX(blank - FLIP_READY, 0);
+    /* "all done" is some way behind the frame's end, which is now */
+    return now + MAX(blank + isp_step_chans_after(s) - FLIP_READY, 0);
 }
 
 /* The guest was not ready for the frame now due: wait for the one it is */

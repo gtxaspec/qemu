@@ -534,17 +534,27 @@ static void all_done(QTestState *qts, unsigned k, int64_t slow)
     qtest_writel(qts, ISP_CH0 + 0x50, BUF_Y + k * 0x10000 + 0x8000);
 }
 
-/* Time to the next "all done", which no other sign of a frame comes before */
+/*
+ * Time to the next "all done", the interrupts before it served: no sign of a
+ * frame but its own first steps, which come within 0.4 ms of it
+ */
 static int64_t next_frame(QTestState *qts, unsigned k)
 {
-    int64_t ns = 0;
+    int64_t ns = 0, out = -1, step = STEP;
 
     while (!(qtest_readl(qts, ISP_TICK_STA) & ALL_DONE)) {
-        g_assert_cmphex(qtest_readl(qts, ISP_INT_STA), ==, 0);
-        g_assert_cmphex(qtest_readl(qts, ISP_VIC + 0x1e0), ==, 0);
-        g_assert_cmphex(qtest_readl(qts, ISP_CH0 + 0x3c) & 1, ==, 1);
-        qtest_clock_step(qts, STEP);
-        ns += STEP;
+        uint32_t vic = qtest_readl(qts, ISP_VIC + 0x1e0);
+
+        qtest_writel(qts, ISP_VIC + 0x1f0, vic);
+        qtest_writel(qts, ISP_INT_CLR, qtest_readl(qts, ISP_INT_STA));
+        if (out < 0 && !(qtest_readl(qts, ISP_CH0 + 0x3c) & 1)) {
+            g_assert_cmphex(vic & 1, ==, 1);
+            out = ns;
+            step = STEP / 20;
+        }
+        g_assert_true(out < 0 || ns < out + 4 * STEP);
+        qtest_clock_step(qts, step);
+        ns += step;
         g_assert_cmpint(ns, <, 10 * (int64_t)FRAME_NS);
     }
     /* into the buffer queued for it, and no other */
