@@ -1101,8 +1101,10 @@ static inline void ldc_plan_row(const LdcPlan *pl, const LdcPos *pos,
 static uint8_t ldc_plan_tap(const IngenicLdcState *s, const uint8_t *src,
                             int32_t tap)
 {
+    unsigned r = tap - RING_OLD;
+
     return tap < RING_OLD + (int)sizeof(s->ring) ?
-           s->ring[0][tap - RING_OLD] : src[tap];
+           s->ring[r / INGENIC_LDC_LINE][r % INGENIC_LDC_LINE] : src[tap];
 }
 
 /* Correct plane @c as its plan has it, and leave the line buffer so */
