@@ -50,6 +50,7 @@ struct IngenicGmacState {
     uint32_t dma_regs[INGENIC_GMAC_DMA_REGS];
     uint16_t phy_regs[INGENIC_GMAC_PHY_REGS];
 
+    uint32_t tx_held;           /* a frame fetched while TE is off */
     uint32_t tx_len;            /* a frame in flight across descriptors */
     uint32_t tx_flags;
     uint8_t tx_buf[16400];

@@ -219,7 +219,7 @@ static uint32_t gmac_status(IngenicGmacState *s)
     uint32_t ctl = s->dma_regs[DMA_IDX(DMA_CONTROL)];
     uint32_t ev = s->dma_regs[DMA_IDX(DMA_STATUS)];
     uint32_t st = ev & ~(DMA_STATUS_NIS | DMA_STATUS_AIS);
-    uint32_t rs = 0;
+    uint32_t rs = 0, ts = 0;
 
     if (ctl & DMA_CONTROL_SR) {
         rs = s->rx_suspended ? 4 : 3;
@@ -231,8 +231,10 @@ static uint32_t gmac_status(IngenicGmacState *s)
         st |= DMA_STATUS_AIS;
     }
     st |= rs << DMA_STATUS_RS_S;
-    st |= ((ctl & DMA_CONTROL_ST) && !s->tx_stopped ? 6u : 0u) <<
-          DMA_STATUS_TS_S;
+    if ((ctl & DMA_CONTROL_ST) && !s->tx_stopped) {
+        ts = s->tx_held ? 2 : 6;
+    }
+    st |= ts << DMA_STATUS_TS_S;
     return st;
 }
 
@@ -617,6 +619,39 @@ static void gmac_tx_send(IngenicGmacState *s, size_t len)
     }
 }
 
+/*
+ * With the MAC's transmitter off the DMA fetches one frame, whose descriptor
+ * stays its own, and waits for its end (a T41LQ: TS 2, ETI and TU set, the
+ * cursor on the next descriptor). The frame goes out once TE is set.
+ */
+static void gmac_tx_hold(IngenicGmacState *s, uint32_t base)
+{
+    uint32_t first = s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)] ?: base;
+    uint32_t addr = first, des[4];
+    int count;
+
+    if (s->tx_held) {
+        return;
+    }
+    for (count = 0; count < NUM_TX_DESCS; count++) {
+        gmac_desc_read(s, addr, des);
+        if (!(des[0] & TDES0_OWN)) {
+            gmac_raise(s, DMA_STATUS_TU);
+            return;
+        }
+        addr = gmac_next_desc(s, base, addr, des[0] & TDES0_TCH,
+                              des[0] & TDES0_TER, des[3]);
+        if (des[0] & TDES0_LS) {
+            s->tx_held = first;
+            s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)] = addr;
+            gmac_desc_read(s, addr, des);
+            gmac_raise(s, DMA_STATUS_ETI |
+                          (des[0] & TDES0_OWN ? 0 : DMA_STATUS_TU));
+            return;
+        }
+    }
+}
+
 static void ingenic_gmac_do_tx(IngenicGmacState *s)
 {
     uint32_t base = s->dma_regs[DMA_IDX(DMA_TX_BASE_ADDR)];
@@ -625,6 +660,14 @@ static void ingenic_gmac_do_tx(IngenicGmacState *s)
     if (!base || s->tx_stopped ||
         !(s->dma_regs[DMA_IDX(DMA_CONTROL)] & DMA_CONTROL_ST)) {
         return;
+    }
+    if (!(s->mac_regs[MAC_IDX(MAC_CONFIG)] & MAC_CONFIG_TE)) {
+        gmac_tx_hold(s, base);
+        return;
+    }
+    if (s->tx_held) {
+        s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)] = s->tx_held;
+        s->tx_held = 0;
     }
 
     for (count = 0; count < NUM_TX_DESCS; count++) {
@@ -1206,6 +1249,7 @@ static void gmac_dma_reset(IngenicGmacState *s)
                                          (s->has_phy ? 0 : DMA_BUS_MODE_SWR);
     s->rx_suspended = false;
     s->tx_stopped = false;
+    s->tx_held = 0;
     s->tx_len = 0;
     timer_del(s->rx_wd);
     timer_del(s->rx_wire);
@@ -1248,6 +1292,9 @@ static void ingenic_gmac_write(void *opaque, hwaddr offset,
         if (offset == MAC_CONFIG) {
             /* The CPM's MAC PHY control reads this speed, as silicon does */
             qemu_set_irq(s->speed_100, !!(value & MAC_CONFIG_FES));
+            if (s->tx_held) {
+                ingenic_gmac_do_tx(s);
+            }
         }
         if (offset == MAC_MII_ADDR && (value & MII_ADDR_BUSY)) {
             if (value & MII_ADDR_WRITE) {
@@ -1295,6 +1342,7 @@ static void ingenic_gmac_write(void *opaque, hwaddr offset,
         /* Setting TX base address resets the DMA's TX desc pointer to base */
         s->dma_regs[idx] = v & dma_write_mask(dma_off);
         s->dma_regs[DMA_IDX(DMA_CUR_TX_DESC)] = s->dma_regs[idx];
+        s->tx_held = 0;
         break;
     case DMA_RX_BASE_ADDR:
         s->dma_regs[idx] = v & dma_write_mask(dma_off);
@@ -1425,7 +1473,7 @@ static int ingenic_gmac_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ingenic_gmac = {
     .name = TYPE_INGENIC_GMAC,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = ingenic_gmac_post_load,
     .fields = (const VMStateField[]) {
@@ -1440,6 +1488,7 @@ static const VMStateDescription vmstate_ingenic_gmac = {
         VMSTATE_TIMER_PTR_V(rx_wd, IngenicGmacState, 3),
         VMSTATE_BOOL_V(ephy_up, IngenicGmacState, 3),
         VMSTATE_UINT8_V(phy_intf, IngenicGmacState, 4),
+        VMSTATE_UINT32_V(tx_held, IngenicGmacState, 5),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -46,6 +46,7 @@
 #define DMA_INTR_EN     0x1c
 #define DMA_MISSED      0x20
 #define DMA_RIWT        0x24
+#define DMA_CUR_TX      0x48
 #define DMA_HW_FEATURE  0x58
 
 #define CFG_RE          (1 << 2)
@@ -1032,6 +1033,54 @@ static void test_close_first(void)
     qtest_quit(qts);
 }
 
+/*
+ * With TE off a frame stays the DMA's, which waits for its end: TS 2, ETI,
+ * and TU for the empty descriptor after it, as a T41LQ read with its
+ * transmitter off. Setting TE sends it. With RE off nothing is stored.
+ */
+static void test_te_re(void)
+{
+    QTestState *qts = new_gmac();
+    Setup su = { 0 };
+    Frame f;
+    Rx rx;
+
+    frame_eth(&f, ME, SRC, 0x88b5, 60);
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, GMAC + MAC_CONFIG, CFG_RE | CFG_DM | CFG_LM);
+    tx_desc(qts, 1, f.d, 0, 0);
+    qtest_writel(qts, TXD + STRIDE, 0);
+    tx_desc(qts, 0, f.d, f.len, TD_FS | TD_LS | TD_IC);
+    gmac_poll(qts);
+    gmac_poll(qts);
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, TD_OWN);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) &
+                    (7 << 20 | ST_TI | ST_TU | ST_ETI), ==,
+                    2 << 20 | ST_TU | ST_ETI);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_CUR_TX), ==, TXD + STRIDE);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 0);
+
+    qtest_writel(qts, GMAC + MAC_CONFIG, CFG_TE | CFG_RE | CFG_DM | CFG_LM);
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) &
+                    (7 << 20 | ST_TI | ST_RI), ==, 6 << 20 | ST_TI | ST_RI);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_CUR_TX), ==, TXD + STRIDE);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 1);
+
+    gmac_prepare(qts, &su);
+    qtest_writel(qts, GMAC + MAC_CONFIG, CFG_TE | CFG_DM | CFG_LM);
+    tx_desc(qts, 0, f.d, f.len, TD_FS | TD_LS | TD_TER | TD_IC);
+    gmac_poll(qts);
+    g_assert_cmphex(tx_status(qts, 0) & TD_OWN, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, DMA + DMA_STATUS) & (ST_TI | ST_RI), ==,
+                    ST_TI);
+    rx_collect(qts, &su, &rx);
+    g_assert_cmpint(rx.n, ==, 0);
+    qtest_quit(qts);
+}
+
 /* frames from the wire: padded to 60, FCS appended, filtered the same */
 static int wire_open(struct sockaddr_in *peer, int *qemu_port)
 {
@@ -1410,6 +1459,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-gmac/csum/rx", test_csum_rx);
     qtest_add_func("ingenic-gmac/status", test_status);
     qtest_add_func("ingenic-gmac/close-first", test_close_first);
+    qtest_add_func("ingenic-gmac/te-re", test_te_re);
     qtest_add_func("ingenic-gmac/wire", test_wire);
     qtest_add_func("ingenic-gmac/riwt", test_riwt);
     qtest_add_func("ingenic-gmac/rx-wire", test_rx_wire);
