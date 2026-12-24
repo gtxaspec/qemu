@@ -11,7 +11,8 @@
  * with the next macroblock; the model's own bytes are pinned by CRC. On its
  * own mode decision the model's kinds must agree with silicon's on at least
  * the macroblocks they did when the floor was set. The CAVLC picture has no
- * silicon behind it: the model's own bytes only.
+ * silicon behind it: the model's own bytes only, with those of its own
+ * decision by CAVLC's header bits.
  *
  * Where the search looks: noise squares, a macroblock each, moved by a known
  * shift between an IDR and a P picture. As measured on a T31, the whole

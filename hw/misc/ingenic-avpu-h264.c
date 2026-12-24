@@ -832,6 +832,7 @@ static void h264_tables_init(void)
 typedef struct H264Quant {
     uint32_t q4[2][6][16], q8[2][6][64];
     uint32_t dq4[2][6][16], dq8[2][6][64];
+    int16_t none8[52][64];      /* the largest inter level 0, transposed */
 } H264Quant;
 
 static int class4(int x, int y)
@@ -877,6 +878,14 @@ static void quant_setup(H264Quant *q, bool lists, const uint8_t *const *scale8)
                 q->q8[t][m][i] = ((mf8[m][c] << 4) + w / 2) / w;
                 q->dq8[t][m][i] = w * v8[m][c];
             }
+        }
+    }
+    for (int qp = 0; qp < 52; qp++) {
+        uint32_t one = 1u << (16 + qp / 6);
+
+        for (int i = 0; i < 64; i++) {
+            q->none8[qp][(i & 7) * 8 + (i >> 3)] =
+                MIN((one - 1 - one / 6) / q->q8[1][qp % 6][i], INT16_MAX);
         }
     }
 }
@@ -1224,6 +1233,7 @@ typedef struct H264Spec {
     H264Mv cand[3];
     int ncand;
     int wx, wy;                 /* the window's centre */
+    bool done;                  /* not left out as a likely skip */
 } H264Spec;
 
 typedef struct H264Enc {
@@ -1410,7 +1420,7 @@ static void idct4_add(int *d, const uint8_t *p, int ps, uint8_t *dst, int ds)
 }
 
 /* The JM's 8x8 butterfly, which the EL150 runs down the columns first */
-static void fdct8_1d(int *v, int s)
+static inline QEMU_ALWAYS_INLINE void fdct8_1d(int *v, int s)
 {
     int a0 = v[0] + v[7 * s], a1 = v[s] + v[6 * s];
     int a2 = v[2 * s] + v[5 * s], a3 = v[3 * s] + v[4 * s];
@@ -1636,6 +1646,30 @@ static bool code4(const H264Enc *e, const uint8_t *s, int ss, const uint8_t *p,
     return true;
 }
 
+static void transpose8(const int *restrict a, int *restrict b)
+{
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            b[8 * y + x] = a[8 * x + y];
+        }
+    }
+}
+
+/* Eight columns at a time, which compilers make vectors of */
+static void fdct8(int *restrict d)
+{
+    int t[64];
+
+    for (int x = 0; x < 8; x++) {
+        fdct8_1d(d + x, 8);
+    }
+    transpose8(d, t);
+    for (int y = 0; y < 8; y++) {
+        fdct8_1d(t + y, 8);
+    }
+    transpose8(t, d);
+}
+
 static bool code8(const H264Enc *e, const uint8_t *s, int ss, const uint8_t *p,
                   int ps, int qp, int inter, int16_t *lv, uint8_t *dst, int ds)
 {
@@ -1649,22 +1683,37 @@ static bool code8(const H264Enc *e, const uint8_t *s, int ss, const uint8_t *p,
             d[8 * y + x] = s[y * ss + x] - p[y * ps + x];
         }
     }
-    for (int x = 0; x < 8; x++) {
-        fdct8_1d(d + x, 8);
+    fdct8(d);
+#ifdef CONFIG_AVX2_OPT
+    {
+        __m128i any = _mm_setzero_si128(), dz64 = _mm_set_epi32(0, dz, 0, dz);
+        __m128i qbv = _mm_cvtsi32_si128(qb);
+
+        for (int i = 0; i < 64; i += 4) {
+            __m128i w = _mm_loadu_si128((const __m128i *)(d + i));
+            __m128i m = _mm_loadu_si128((const __m128i *)
+                                        (e->q.q8[inter][qp % 6] + i));
+            __m128i q = qlevel_x4(w, m, dz64, qbv);
+
+            any = _mm_or_si128(any, q);
+            _mm_storeu_si128((__m128i *)(l + i), q);
+        }
+        nz = _mm_movemask_epi8(_mm_cmpeq_epi32(any, _mm_setzero_si128())) !=
+             0xffff;
     }
-    for (int y = 0; y < 8; y++) {
-        fdct8_1d(d + 8 * y, 1);
-    }
+#else
     for (int i = 0; i < 64; i++) {
         l[i] = qlevel(d[i], e->q.q8[inter][qp % 6][i], qb, dz);
         nz |= l[i] != 0;
     }
-    for (int k = 0; k < 64; k++) {
-        lv[k] = l[zz8[k]];
-    }
+#endif
     if (!nz) {
+        memset(lv, 0, 64 * sizeof(*lv));
         copy_block(p, ps, dst, ds, 8);
         return false;
+    }
+    for (int k = 0; k < 64; k++) {
+        lv[k] = l[zz8[k]];
     }
     for (int i = 0; i < 64; i++) {
         d[i] = dequant8(l[i], e->q.dq8[inter][qp % 6][i], qp);
@@ -1682,6 +1731,81 @@ static bool code8(const H264Enc *e, const uint8_t *s, int ss, const uint8_t *p,
         }
     }
     return nz;
+}
+
+/* fdct8_1d() of eight columns of 16 bits, from @a into the rows of @o */
+static inline QEMU_ALWAYS_INLINE void
+fdct8_x8(const int16_t *restrict a, int16_t *restrict o)
+{
+    for (int x = 0; x < 8; x++) {
+        int16_t a0 = a[x] + a[56 + x], a1 = a[8 + x] + a[48 + x];
+        int16_t a2 = a[16 + x] + a[40 + x], a3 = a[24 + x] + a[32 + x];
+        int16_t a4 = a[x] - a[56 + x], a5 = a[8 + x] - a[48 + x];
+        int16_t a6 = a[16 + x] - a[40 + x], a7 = a[24 + x] - a[32 + x];
+        int16_t b0 = a0 + a3, b1 = a1 + a2, b2 = a0 - a3, b3 = a1 - a2;
+        int16_t b4 = a5 + a6 + (a4 >> 1) + a4;
+        int16_t b5 = a4 - a7 - (a6 >> 1) - a6;
+        int16_t b6 = a4 + a7 - (a5 >> 1) - a5;
+        int16_t b7 = a5 - a6 + (a7 >> 1) + a7;
+
+        o[x] = b0 + b1;
+        o[8 + x] = b4 + (b7 >> 2);
+        o[16 + x] = b2 + (b3 >> 1);
+        o[24 + x] = b5 + (b6 >> 2);
+        o[32 + x] = b0 - b1;
+        o[40 + x] = b6 - (b5 >> 2);
+        o[48 + x] = (b2 >> 1) - b3;
+        o[56 + x] = (b4 >> 2) - b7;
+    }
+}
+
+#ifdef CONFIG_AVX2_OPT
+static void transpose8_epi16(const int16_t *a, int16_t *b)
+{
+    __m128i r[8], t[8];
+
+    for (int i = 0; i < 8; i++) {
+        r[i] = _mm_loadu_si128((const __m128i *)(a + 8 * i));
+    }
+    /* three rounds of interleaving row i with row i + 4 */
+    for (int n = 0; n < 3; n++) {
+        for (int i = 0; i < 4; i++) {
+            t[2 * i] = _mm_unpacklo_epi16(r[i], r[i + 4]);
+            t[2 * i + 1] = _mm_unpackhi_epi16(r[i], r[i + 4]);
+        }
+        memcpy(r, t, sizeof(r));
+    }
+    for (int i = 0; i < 8; i++) {
+        _mm_storeu_si128((__m128i *)(b + 8 * i), r[i]);
+    }
+}
+#endif
+
+/* Whether code8() would find no level in an inter block */
+static bool none8(const H264Enc *e, const uint8_t *s, int ss, const uint8_t *p,
+                  int ps, int qp)
+{
+    const int16_t *top = e->q.none8[qp];
+    int16_t d[64], t[64], u[64], over = 0;
+
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            d[8 * y + x] = s[y * ss + x] - p[y * ps + x];
+        }
+    }
+    fdct8_x8(d, t);
+#ifdef CONFIG_AVX2_OPT
+    transpose8_epi16(t, u);
+#else
+    for (int i = 0; i < 64; i++) {
+        u[i] = t[(i & 7) * 8 + (i >> 3)];
+    }
+#endif
+    fdct8_x8(u, t);
+    for (int i = 0; i < 64; i++) {
+        over |= (t[i] > top[i]) | (t[i] < -top[i]);
+    }
+    return !over;
 }
 
 static uint64_t ssd(const uint8_t *s, int ss, const uint8_t *r, int rs, int n)
@@ -4762,12 +4886,60 @@ static void cavlc_mb(H264Enc *e, int mbx, int mby, const H264Cand *k,
 
 /* Macroblocks */
 
+static bool codes_dqp(const H264Cand *k, const H264Chroma *ch)
+{
+    return k->type == MB_I16 ||
+           (k->type != MB_SKIP && (k->cbp || (ch && ch->cbp)));
+}
+
+static int ue_bits(uint32_t v)
+{
+    return 63 - 2 * clz32(v + 1);
+}
+
+/* The bits cavlc_mb() writes ahead of the levels, none for a skip */
+static int cavlc_header_bits(const H264Enc *e, int mbx, int mby,
+                             const H264Cand *k, const H264Chroma *ch, int dqp)
+{
+    bool intra = k->type <= MB_I16;
+    int n = e->p;
+
+    if (k->type == MB_SKIP) {
+        return 0;
+    }
+    if (k->type == MB_I16) {
+        n += ue_bits((e->p ? 5 : 0) + 1 + k->i16mode + 4 * ch->cbp +
+                     (k->cbp ? 12 : 0));
+    } else {
+        n += ue_bits(intra && e->p ? 5 : 0) +
+             ue_bits(cbp_code[intra][ch->cbp << 4 | k->cbp]);
+    }
+    if (k->type == MB_I4 || k->type == MB_I8) {
+        n += e->pic->transform_8x8;
+        for (int i = 0; i < (k->type == MB_I4 ? 16 : 4); i++) {
+            n += k->mode[i] == k->mpm[i] ? 1 : 4;
+        }
+    }
+    if (intra) {
+        n += ue_bits(ch->mode);
+    } else {
+        H264Mv pr = mb_pred16(e, mbx, mby);
+
+        n += se_bits(k->mv[0].x - pr.x) + se_bits(k->mv[0].y - pr.y) +
+             (k->cbp && e->pic->transform_8x8);
+    }
+    return n + (codes_dqp(k, ch) ? se_bits(dqp) : 0);
+}
+
 static uint32_t header_rate(const H264Enc *e, int mbx, int mby,
                             const H264Cand *k, const H264Chroma *ch, int dqp)
 {
     /* an estimate reads no more than cabac_fork() sets */
     QEMU_UNINITIALIZED Cabac est;
 
+    if (!e->pic->cabac) {
+        return cavlc_header_bits(e, mbx, mby, k, ch, dqp) * 64;
+    }
     cabac_fork(&est, &e->c);
     cabac_header(e, &est, mbx, mby, k, ch, dqp);
     return est.cost;
@@ -4778,12 +4950,6 @@ static int dqp_of(const H264Enc *e, int qp)
     int d = qp - e->qp_prev;
 
     return d > 25 ? d - 52 : d < -26 ? d + 52 : d;
-}
-
-static bool codes_dqp(const H264Cand *k, const H264Chroma *ch)
-{
-    return k->type == MB_I16 ||
-           (k->type != MB_SKIP && (k->cbp || (ch && ch->cbp)));
 }
 
 static void rate_of(const H264Enc *e, int mbx, int mby, int qp, H264Cand *k,
@@ -4997,7 +5163,7 @@ static H264Cand *mb_intra(H264Enc *e, int mbx, int mby, int qp, int lam,
     return pick;
 }
 
-/* No intra macroblock of a P slice costs less than these two bins */
+/* No intra macroblock of a P slice costs less than these elements */
 static uint32_t intra_floor(const H264Enc *e, int mbx, int mby)
 {
     int mb = mby * e->mbw + mbx;
@@ -5005,6 +5171,9 @@ static uint32_t intra_floor(const H264Enc *e, int mbx, int mby)
     const H264Mb *b = has_top(e, mby) ? &e->mbs[mb - e->mbw] : NULL;
     Cabac est;
 
+    if (!e->pic->cabac) {
+        return 8 * 64;          /* mb_skip_run, mb_type, chroma, dqp */
+    }
     cabac_fork(&est, &e->c);
     cabac_bin(&est, CTX_SKIP + (a && a->type != MB_SKIP) +
                     (b && b->type != MB_SKIP), 0);
@@ -5142,6 +5311,10 @@ static void *ahead_rows(void *opaque)
 
             me_params(e, mb, &qp, &lam);
             sp->pred = guess_pred(e, mbx, row);
+            if (!sp->pred.x && !sp->pred.y && inter_zero(e, mbx, row, qp)) {
+                continue;
+            }
+            sp->done = true;
             sp->ncand = mv_cands_guess(e, mbx, row, sp->cand);
             win_centre(e, mbx, row, false, true, &sp->wx, &sp->wy);
             sp->mv = mv_search(e, mbx, row, qp, lam, sp->pred, sp->cand,
@@ -5181,29 +5354,15 @@ static void search_ahead(H264Enc *e)
 /*
  * Silicon's skip, inter and intra choice counts a macroblock's distortion for
  * more than the model's rate-distortion cost does, and the chroma's more than
- * the luma's: percent of the SSD against the rate at lambda squared, fitted to
- * the decoded streams at QP 24, 30, 36 and 42 (zero-mean noise on a flat
- * macroblock is no reason to code it, a level offset is), held outside them
+ * the luma's: percent of the SSD against the rate at lambda squared. A skip
+ * may cost SKIP_BITS more than the inter candidate, and the skip's vector
+ * MV_BITS more than the search's and is still the one coded. Fitted to a
+ * T31's choices at QP 22 to 42 with the model in its place at each macroblock
  */
-static const struct { int qp, wl, wc; } mode_weight[] = {
-    { 24, 100, 400 }, { 30, 160, 160 }, { 36, 150, 300 }, { 42, 100, 100 },
-};
-
-static void mode_weights(int qp, int *wl, int *wc)
-{
-    int n = ARRAY_SIZE(mode_weight), i, span, at;
-
-    qp = CLAMP(qp, mode_weight[0].qp, mode_weight[n - 1].qp);
-    for (i = 0; i < n - 2 && qp > mode_weight[i + 1].qp; i++) {
-        /* the segment qp is in */
-    }
-    span = mode_weight[i + 1].qp - mode_weight[i].qp;
-    at = qp - mode_weight[i].qp;
-    *wl = mode_weight[i].wl +
-          (mode_weight[i + 1].wl - mode_weight[i].wl) * at / span;
-    *wc = mode_weight[i].wc +
-          (mode_weight[i + 1].wc - mode_weight[i].wc) * at / span;
-}
+#define LUMA_WEIGHT     125
+#define CHROMA_WEIGHT   350
+#define SKIP_BITS       4
+#define MV_BITS         5
 
 /*
  * What the intra mb_type bin of a P slice costs, in 64ths of a bit, below
@@ -5218,18 +5377,20 @@ static int intra_gate(int qp)
 }
 
 /*
- * Whether the macroblocks to the left, above and above and to the right are
- * all intra. Silicon then codes an inter macroblock intra unless its match is
- * good, which is less than a quarter of intra's rate or less than nine
- * tenths of intra's distortion: the cheap match a scene cut turns up by
- * chance does not stay inter and hand its vector to the windows below
+ * Whether the macroblocks to the left, above and above and to the right, as
+ * far as the picture has them, are all intra. Silicon then codes an inter
+ * macroblock intra unless its match is good, which is less than a sixth of
+ * intra's rate or less than seven tenths of intra's distortion: the cheap
+ * match a scene cut turns up by chance does not stay inter and hand its
+ * vector to the windows below
  */
 static bool intra_ring(const H264Enc *e, int mbx, int mby)
 {
     const H264Mb *m = &e->mbs[mby * e->mbw + mbx];
 
-    return mbx && mby && mbx < e->mbw - 1 && m[-1].type < MB_P16 &&
-           m[-e->mbw].type < MB_P16 && m[-e->mbw + 1].type < MB_P16;
+    return mby && (!mbx || m[-1].type < MB_P16) &&
+           m[-e->mbw].type < MB_P16 &&
+           (mbx == e->mbw - 1 || m[-e->mbw + 1].type < MB_P16);
 }
 
 /* Whether the source's luma is one value: all that intra may match exactly */
@@ -5248,6 +5409,77 @@ static bool mb_flat_src(const H264Enc *e, int mbx, int mby)
     return true;
 }
 
+/*
+ * Whether P_Skip's prediction leaves no level to code. Silicon skips 97 % of
+ * such macroblocks at any distortion and whatever a search would find
+ */
+static bool skip_exact(H264Enc *e, int mbx, int mby, int qp,
+                       const H264Cand *skip, const H264Chroma *chs)
+{
+    int off = mby * 16 * e->w + mbx * 16;
+    bool t8 = e->pic->transform_8x8;
+    QEMU_UNINITIALIZED H264Chroma ch;
+    int16_t lv[16];
+
+    if ((!skip->ssd && !chs->ssd) ||
+        (!skip->mv[0].x && !skip->mv[0].y && inter_zero(e, mbx, mby, qp))) {
+        return true;
+    }
+    for (int b = 0; b < (t8 ? 4 : 16); b++) {
+        int x = t8 ? b % 2 * 8 : blk_x[b], y = t8 ? b / 2 * 8 : blk_y[b];
+        int o = off + y * e->w + x;
+        const uint8_t *p = skip->rec + y * 16 + x;
+
+        if (t8 ? !none8(e, e->src[0] + o, e->w, p, 16, qp) :
+                 code4(e, e->src[0] + o, e->w, p, 16, qp, 1, lv,
+                       e->rec[0] + o, e->w)) {
+            return false;
+        }
+    }
+    memset(&ch, 0, sizeof(ch));
+    code_chroma(e, mbx, mby, qp, 1, chs->rec, &ch);
+    return !ch.cbp;
+}
+
+/* Whether P_Skip's vector does for a coded macroblock too */
+static bool skip_mv_does(const H264Enc *e, int mbx, int mby, int lam,
+                         H264Mv smv, H264Mv mv)
+{
+    H264Me m = { .s = e->src[0] + mby * 16 * e->w + mbx * 16, .lam = lam,
+                 .best = UINT32_MAX, .pred = mv_pred16(e, mbx, mby) };
+
+    fast_try(e, &m, mbx, mby, mv);
+    m.best += MV_BITS * lam + 1;
+    fast_try(e, &m, mbx, mby, smv);
+    return m.mv.x == smv.x && m.mv.y == smv.y;
+}
+
+/*
+ * Whether an intra macroblock that predicts the source exactly beats every
+ * candidate that keeps no level but leaves a distortion: once the picture has
+ * coded enough intra ones for the mb_type bin that says "intra" to be cheap.
+ * Silicon skips a flat macroblock a few levels off until then and codes it
+ * intra after, whatever the distortion, and the inter ones that went before
+ * push the bin the other way
+ */
+static bool flat_intra(H264Enc *e, int mbx, int mby, int qp, int lam,
+                       H264Cand *i16, H264Chroma *chi)
+{
+    QEMU_UNINITIALIZED Cabac est;
+
+    if (!e->pic->h264_search && !mb_flat_src(e, mbx, mby)) {
+        return false;
+    }
+    cabac_fork(&est, &e->c);
+    cabac_bin(&est, CTX_MB_TYPE_P, 1);
+    if ((int)est.cost >= intra_gate(qp)) {
+        return false;
+    }
+    chroma_intra_memo(e, mbx, mby, qp, lam, chi);
+    cand_i16_memo(e, mbx, mby, qp, i16);
+    return !i16->ssd && !chi->ssd;
+}
+
 static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
                       IngenicAvpuStats *st)
 {
@@ -5258,7 +5490,7 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
     bool fast = e->pic->h264_fast, vec = search || fast;
     int lam_pm = vec ? e->pic->lambda_p[qp][1] ?: lam : lam;
     int64_t lamp2 = (int64_t)lam_pm * lam_pm;
-    int wl = 100, wc = 100;
+    int wl = vec ? LUMA_WEIGHT : 100, wc = vec ? CHROMA_WEIGHT : 100;
     /* the candidates' builders clear what they fill */
     QEMU_UNINITIALIZED H264Cand k[5];
     QEMU_UNINITIALIZED H264Chroma chi, chp, chs;
@@ -5268,9 +5500,6 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
     bool coded, zw = false, weak = false;
     int wx = 0, wy = 0;
 
-    if (vec) {
-        mode_weights(qp, &wl, &wc);
-    }
     if (e->p && e->chan->have_ref) {
         /* skipped, inter, or intra: by luma and chroma */
         H264Cand *p16 = &k[3], *skip = &k[4];
@@ -5280,34 +5509,44 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
         int64_t ji, jp, js, fl = 0;
         bool zero;
 
-        if (search) {
+        if (vec) {
             smv = mv_skip(e, mbx, mby);
+            zw = zero_window(e, mbx, mby);
+        }
+        cand_skip_mv(e, mbx, mby, smv, skip, &chs);
+        if (vec) {
+            bool inexact = skip->ssd + chs.ssd > 0;
+
+            if (inexact && flat_intra(e, mbx, mby, qp, lam, &k[2], &chi)) {
+                fl = INT64_MAX / 4;
+            } else if (skip_exact(e, mbx, mby, qp, skip, &chs)) {
+                pick = skip;
+                ch = &chs;
+                goto picked;
+            }
+        }
+        if (search) {
             H264Mv cd[3];
             int nc = mv_cands(e, mbx, mby, cd);
 
             pr = mv_pred16(e, mbx, mby);
-            zw = zero_window(e, mbx, mby);
             win_centre(e, mbx, mby, zw, false, &wx, &wy);
-            if (sp && sp->wx == wx && sp->wy == wy && sp->pred.x == pr.x &&
-                sp->pred.y == pr.y && sp->ncand == nc &&
+            if (sp && sp->done && sp->wx == wx && sp->wy == wy &&
+                sp->pred.x == pr.x && sp->pred.y == pr.y && sp->ncand == nc &&
                 !memcmp(sp->cand, cd, nc * sizeof(cd[0]))) {
                 bmv = sp->mv;
             } else {
                 bmv = mv_search(e, mbx, mby, qp, lam_me, pr, cd, nc, wx, wy);
             }
+        } else if (fast) {
+            bmv = mv_fast(e, mbx, mby, qp, lam_me, smv, &pr, &zw);
         }
-        if (fast) {
-            smv = mv_skip(e, mbx, mby);
-            zero = !smv.x && !smv.y && inter_zero(e, mbx, mby, qp);
-            if (!zero) {
-                bmv = mv_fast(e, mbx, mby, qp, lam_me, smv, &pr, &zw);
-            }
-        } else {
-            zero = !smv.x && !smv.y && !bmv.x && !bmv.y &&
-                   inter_zero(e, mbx, mby, qp);
+        if (vec && (smv.x != bmv.x || smv.y != bmv.y) &&
+            skip_mv_does(e, mbx, mby, lam_me, smv, bmv)) {
+            bmv = smv;
         }
-
-        cand_skip_mv(e, mbx, mby, smv, skip, &chs);
+        zero = !smv.x && !smv.y && !bmv.x && !bmv.y &&
+               inter_zero(e, mbx, mby, qp);
         if (zero) {
             /* what cand_p16 and chroma_inter would find: no level at all */
             *p16 = *skip;
@@ -5332,48 +5571,28 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
             rate_of(e, mbx, mby, qp, &pt, &chp);
             jt = (pt.ssd * wl + chp.ssd * wc) / 100 +
                  lamp2 * (pt.rate >> 6);
-            if (jt < jp && pt.cbp) {
+            if (jt < jp) {
                 *p16 = pt;
+                p16->t8 = pt.cbp;       /* no flag without a level */
                 jp = jt;
             }
         }
-        if (vec) {
-            /*
-             * A candidate that keeps no level but leaves a distortion
-             * loses to an intra macroblock that predicts the source exactly
-             * once the picture has coded enough intra ones for the mb_type
-             * bin that says "intra" to be cheap: silicon skips a flat
-             * macroblock a few levels off until then and codes it intra
-             * after, whatever the distortion, and the inter ones that
-             * went before push the bin the other way
-             */
+        if (fl) {
             int64_t ds = (skip->ssd * wl + chs.ssd * wc) / 100;
             int64_t dp = (p16->ssd * wl + chp.ssd * wc) / 100;
-            bool inexact = skip->ssd + chs.ssd > 0;
 
-            if (inexact && (search || mb_flat_src(e, mbx, mby))) {
-                QEMU_UNINITIALIZED Cabac est;
-
-                cabac_fork(&est, &e->c);
-                cabac_bin(&est, CTX_MB_TYPE_P, 1);
-                if ((int)est.cost < intra_gate(qp)) {
-                    chroma_intra_memo(e, mbx, mby, qp, lam, &chi);
-                    cand_i16_memo(e, mbx, mby, qp, &k[2]);
-                    if (!k[2].ssd && !chi.ssd) {
-                        fl = INT64_MAX / 4;
-                    }
-                }
-            }
-            if (inexact && ds < fl) {
-                js += fl - ds;
-            }
-            if (!p16->cbp && !chp.cbp &&
-                (inexact || p16->ssd + chp.ssd > 0) && dp < fl) {
+            js += fl - ds;
+            if (!p16->cbp && !chp.cbp) {
                 jp += fl - dp;
             }
         }
-        pick = js <= jp ? skip : p16;
-        ch = js <= jp ? &chs : &chp;
+        if (js <= jp + (vec ? SKIP_BITS * lamp2 : 0)) {
+            pick = skip;
+            ch = &chs;
+        } else {
+            pick = p16;
+            ch = &chp;
+        }
         /*
          * Intra is tried where the residual against the last picture keeps
          * a level and the inter cost leaves room for it, and with the search
@@ -5391,8 +5610,8 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
             weak = pick->rate * 5 >= k[2].rate * 2;
             if (ji < MIN(js, jp) ||
                 (vec && pick != skip && intra_ring(e, mbx, mby) &&
-                 (int64_t)pick->rate * 4 >= k[2].rate &&
-                 (pick->ssd + ch->ssd) * 10 >= (k[2].ssd + chi.ssd) * 9)) {
+                 (int64_t)pick->rate * 6 >= k[2].rate &&
+                 (pick->ssd + ch->ssd) * 10 >= (k[2].ssd + chi.ssd) * 7)) {
                 k[0] = *mb_intra(e, mbx, mby, qp, lam, k, &chi, true);
                 pick = &k[0];
                 ch = &chi;
@@ -5402,6 +5621,7 @@ static void mb_encode(H264Enc *e, int mbx, int mby, int qp, bool last,
         chroma_intra_memo(e, mbx, mby, qp, lam, &chi);
         pick = mb_intra(e, mbx, mby, qp, lam, k, &chi, false);
     }
+picked:
     coded = codes_dqp(pick, ch);
     dqp = coded ? dqp_of(e, qp) : 0;
     qp_dec = coded ? qp : e->qp_prev;

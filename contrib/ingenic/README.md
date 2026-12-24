@@ -754,12 +754,12 @@ for motion as a T31's AVPU does (whole-sample candidates on a quincunx
 lattice in a window of -16 to +15 samples round the last picture's vector
 on a grid of 8, the neighbours' vectors, then two rings of quarter samples;
 8x8 transforms; the vector buffer at entry word 0x2e then holds them, and
-holds zeros without it), which matches the T31's choice of skip, coded and
-intra on about 87% of macroblocks of moving scenes and its streams' size
-within 10%, where the stand-in's were 3 times too big. A search costs: a
-1080p P picture of a still scene takes about twice the stand-in's host
-time (a macroblock whose inputs did not change costs a hash), a moving
-one less than the stand-in's. On a 4-core aarch64 host a stock T31LC at
+holds zeros without it). A macroblock P_Skip's vector leaves no level in is
+skipped before any search, as the T31 does. Against 79 High sequences a T31
+coded, QP 22 to 42, the model agrees with its choice of skip, coded and intra
+on 90% of macroblocks of 41 of them and 86% of the 38 that move more, all of
+which its rules were fitted to, with P pictures 1.01 and 1.02 times its bytes; the
+stand-in's are 3 and 6 times too big. On a 4-core aarch64 host a stock T31LC at
 QP 44 comes out at about two thirds of the stand-in's encoded frames.
 `h264-threads` (default 1, own property so the H.265
 wavefront's count stays) spreads the search over that many threads at the
@@ -768,11 +768,11 @@ to check a stream's size or how a decoder takes a moving scene.
 `h264-motion=fast` makes the search's decisions without its scan: no motion,
 the prediction, the last picture's and the neighbours' vectors, then a walk
 from the best of them inside the same window where that does not match well.
-On 584 P pictures of moving textures a T31 coded it agrees with its choice of
-skip, coded and intra on 95, 93, 89 and 90% of macroblocks at QP 24, 30, 36
-and 42 (the search 95, 93, 90 and 92%, off 42, 32, 19 and 11%). It takes the
-stand-in's host time or less: a 1080p P picture at QP 28 of a still scene 21
-ms against 19 on a 2.1 GHz Xeon, of a pan 44 against 99.
+On the same two sets it agrees on 90 and 84%, with 1.04 and 1.15 times the
+bytes and a PSNR 0.2 to 0.3 dB below the T31's. A 1080p P picture at QP 28
+takes a 2.1 GHz Xeon 15 to 37 ms, where the stand-in takes 16 to 78 and the
+search 16 to 70; at QP 15, where little can be skipped, noise and motion take
+up to 1.7 times the stand-in's time.
 An H.265 P picture is by default each block skipped or intra, every vector
 zero. `h265-motion=search` on `ingenic-avpu` and `ingenic-hera` (`off` is the
 default, and codes what it always did) has it search for motion as a T31's
