@@ -1,7 +1,7 @@
 /*
  * QTest testcase for the T23's, T32's and T41's MSCA filter, which scales
- * with the coefficients the guest writes, and the T40's, whose filter is
- * fixed
+ * with the coefficients the guest writes, and the T21's, T31's and T40's,
+ * whose table of phases is fixed
  *
  * A channel at 1:1 is the frame as it is. Another channel scaled to a smaller
  * or larger size takes the frame through the filter the guest programmed: per
@@ -12,6 +12,10 @@
  * coefficients, vertical pass first rounded to 8 bits, chroma with the luma
  * weights in pairs. Under a level of 128 each pass is made with the curve
  * and with a box of all the taps, both rounded but not clamped, and mixed.
+ * The "driver" cases put a made picture through channel 1 with the settings
+ * and curves each part's driver writes, against the CRC of what the filters
+ * give; those match whole frames of a T21N, T23N, T31X, T32LQ and T40XP byte
+ * for byte.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -32,6 +36,9 @@
 #define MAXN            3
 #define FIXED           1       /* the channel takes its first taps */
 #define LEVEL           2       /* a level under 128 */
+#define WEIGHTS_V       4       /* a fixed filter's vertical pass takes the */
+#define WEIGHTS_H       8       /* guest's four weights, its horizontal one */
+#define PICK            16      /* a T40's chroma: a pixel, not the mean */
 #define POLY_T21        1       /* the T21's fixed filter */
 #define POLY_T40        2       /* the T40's */
 #define POLY_T31        3       /* the T31's */
@@ -46,6 +53,8 @@ typedef struct Part {
     unsigned taps, ncoef;
     uint32_t lin[MAXN][2];      /* 0: the T41's RAM ports at ram */
     uint32_t ram, mode, level, level_step;
+    uint32_t mode_v, mode_h, pick;      /* a fixed filter's bits, for */
+                                        /* channel 0, in mode and pick */
     uint32_t first_ms;
 } Part;
 
@@ -68,6 +77,7 @@ static const Part t40 = {
     .ch_en = 0x16008, .ch = 0x16100, .size = 0x00, .y = 0x6c, .uv = 0x84,
     .y_stride = 0x80, .uv_stride = 0x98, .done = 0x7c, .done_y = 0x74,
     .vic_start = 0x80000, .first_ms = 135,
+    .mode = 0x16028, .mode_v = BIT(0), .mode_h = BIT(4), .pick = 0x1602c,
 };
 
 static const Part t21 = {
@@ -84,6 +94,7 @@ static const Part t31 = {
     .ch_en = 0x9804, .ch = 0x9900, .size = 0x00, .y = 0x6c, .uv = 0x84,
     .y_stride = 0x80, .uv_stride = 0x98, .done = 0x7c, .done_y = 0x74,
     .vic_start = 0xe0000, .first_ms = 135,
+    .mode = 0x9804, .mode_v = BIT(8), .mode_h = BIT(11),
 };
 
 static const Part t32 = {
@@ -288,20 +299,18 @@ static void scale(const Part *p, unsigned ch, const uint8_t *src, unsigned sw,
 }
 
 /*
- * The T21's and T40's four taps, as the T31's MSCA has them: the weights of
- * a phase in 1/512 in Q9 (the table of the model, measured on a T21N and a
- * T31X: the rows of a half turn, the other half their mirror), the position
- * of output x at x * step, the taps the samples from the integer part minus
- * one, and four samples alike are that sample. A T21 has the T31's step,
- * in * 512 / out, and chroma pairs that take the sample at the integer part;
- * a T40's step is (in * 512 - 1) / out, its chroma pairs filtered as luma,
- * and a box of four on the vertical axis when the horizontal one is scaled
- * too. A T31 takes a box of four over a step of 1024 (2:1); its chroma pairs
- * there are the sample at the integer part below phase 1/2 and the mean of
- * it and the next from there; below 2:1 they are an approximation fitted to
- * a T31X, the sample up to phase 1/2 and the two mixed by twice the phase
- * less one from there. The T31 cases compare the model with that rule as
- * written here, not with the part's output: they pin the rule.
+ * The T21's, T31's and T40's four taps: the weights of a phase in 1/512 in
+ * Q9 (the table of the model, measured on a T21N and a T31X: the rows of a
+ * half turn, the other half their mirror), the position of output x at
+ * x * step, the taps the samples from the integer part minus one, and four
+ * samples alike are that sample. The step is in * 512 / out, on a T40
+ * (in * 512 - 1) / out. A T31's and a T40's phase 0 takes the guest's four
+ * weights, and with a mode bit an axis's every phase does. A chroma pair is
+ * filtered at twice its column, on a T21 and a T31 with each pair standing
+ * for two luma columns; a T40 enlarges the plane by two, odd rows and columns
+ * the mean of their neighbours (rows before the vertical pass, columns after
+ * it), and puts out a pixel of the result or the mean of 2x2. A luma axis at
+ * 1:1 passes.
  */
 static const int16_t rows9[257][4] = {
     { 0, 512, 0, 0 }, { 0, 512, 0, 0 }, { 0, 512, 0, 0 },
@@ -392,51 +401,37 @@ static const int16_t rows9[257][4] = {
     { -32, 289, 286, -32 }, { -32, 288, 288, -32 },
 };
 
-static void set4(int *w, int a, int b, int c, int d)
-{
-    w[0] = a;
-    w[1] = b;
-    w[2] = c;
-    w[3] = d;
-}
+/* The guest's weights: vertical, horizontal */
+static const int weights[2][4] = { { 68, 188, 188, 68 }, { 0, 308, 204, 0 } };
 
-static void poly_cols(unsigned kind, unsigned n_in, unsigned n_out,
-                      unsigned nc, bool box, int *k0, int w[][4])
+/* @chroma: an axis at 1:1 does not pass */
+static void poly_cols(unsigned kind, unsigned axis, unsigned n_in,
+                      unsigned n_out, bool all, bool chroma, int *k0,
+                      int w[][4])
 {
-    unsigned step = kind == POLY_T40 ?
-                    (n_in == n_out ? 512 : ((n_in << 9) - 1) / n_out) :
-                    (n_in << 9) / n_out;
+    unsigned step = n_in == n_out ? 512 :
+                    ((n_in << 9) - (kind == POLY_T40)) / n_out;
 
     for (unsigned x = 0; x < n_out; x++) {
         unsigned pos = x * step, ph = pos & 511;
 
         k0[x] = (pos >> 9) - 1;
         for (unsigned t = 0; t < 4; t++) {
-            w[x][t] = (ph <= 256 ? rows9[ph][t] : rows9[512 - ph][3 - t]) * 8;
-            if (box) {
-                w[x][t] = 1024;
-            } else if (kind == POLY_T21 && nc == 2) {
-                w[x][t] = t == 1 ? 4096 : 0;
+            w[x][t] = ph <= 256 ? rows9[ph][t] : rows9[512 - ph][3 - t];
+            if (kind != POLY_T21 && (all || !ph)) {
+                w[x][t] = weights[axis][t];
             }
-        }
-        if (kind == POLY_T31 && step == 512) {
-            set4(w[x], 0, 4096, 0, 0);
-        } else if (kind == POLY_T31 && step > 1024 && nc == 2) {
-            set4(w[x], 0, ph < 256 ? 4096 : 2048, ph < 256 ? 0 : 2048, 0);
-        } else if (kind == POLY_T31 && step > 1024) {
-            set4(w[x], 1024, 1024, 1024, 1024);
-        } else if (kind == POLY_T31 && nc == 2) {
-            int f = MIN(MAX(2 * (int)ph - 512, 0), 512) * 8;
-
-            set4(w[x], 0, 4096 - f, f, 0);
+            if (n_in == n_out && !chroma) {
+                w[x][t] = t == 1 ? 512 : 0;
+            }
         }
     }
 }
 
-/* Four samples through four weights in Q12, rounded, or one if alike */
+/* Four samples through four weights in Q9, rounded, or one if alike */
 static int poly_tap(const int *s, const int *w)
 {
-    int acc = 2048;
+    int acc = 256;
 
     if (s[0] == s[1] && s[1] == s[2] && s[2] == s[3]) {
         return s[1];
@@ -444,46 +439,86 @@ static int poly_tap(const int *s, const int *w)
     for (unsigned t = 0; t < 4; t++) {
         acc += s[t] * w[t];
     }
-    return clamp8(acc >> 12);
+    return clamp8(acc >> 9);
 }
 
-static void poly_scale(unsigned kind, const uint8_t *src, unsigned sw,
-                       unsigned sh, unsigned stride, unsigned nc,
-                       uint8_t *dst, unsigned dw, unsigned dh,
-                       unsigned dstride)
+static int mean_up(int a, int b)
 {
-    bool both = kind == POLY_T40 && sw != dw && sh != dh;
+    return (a + b + 1) >> 1;
+}
+
+/* Row @r (or column) of a plane's @n enlarged by two: its two and their mean */
+static int up_a(int r, int n)
+{
+    return CLAMP(r, 0, 2 * n - 1) / 2;
+}
+
+static int up_b(int r, int n)
+{
+    return MIN((CLAMP(r, 0, 2 * n - 1) + 1) / 2, n - 1);
+}
+
+/* A plane sw x sh of the luma's size, chroma half that, to dw x dh */
+static void poly_scale(unsigned kind, const uint8_t *src, unsigned sw,
+                       unsigned sh, bool chroma, uint8_t *dst, unsigned dw,
+                       unsigned dh, unsigned flags)
+{
+    unsigned nc = chroma ? 2 : 1, pw = sw / nc, ph = sh / nc;
+    bool up = kind == POLY_T40 && chroma;
     int *vk = g_new(int, dh), *hk = g_new(int, dw);
     int (*vw)[4] = g_malloc(dh * sizeof(*vw));
     int (*hw)[4] = g_malloc(dw * sizeof(*hw));
-    uint8_t *tmp = g_malloc(sw * nc * dh);
+    uint8_t *tmp = g_malloc(sw * dh), *full = g_malloc(dw * dh * nc);
 
-    poly_cols(kind, sh, dh, nc, both, vk, vw);
-    poly_cols(kind, sw, dw, nc, false, hk, hw);
+    poly_cols(kind, 0, sh, dh, flags & WEIGHTS_V, chroma, vk, vw);
+    poly_cols(kind, 1, sw, dw, flags & WEIGHTS_H, chroma, hk, hw);
     for (unsigned y = 0; y < dh; y++) {
-        for (unsigned x = 0; x < sw * nc; x++) {
+        for (unsigned x = 0; x < pw * nc; x++) {
             int s[4];
 
-            for (unsigned t = 0; t < 4; t++) {
-                s[t] = src[CLAMP(vk[y] + (int)t, 0, (int)sh - 1) * stride + x];
+            for (int t = 0; t < 4; t++) {
+                int r = vk[y] + t;
+
+                if (up) {
+                    s[t] = mean_up(src[up_a(r, ph) * sw + x],
+                                   src[up_b(r, ph) * sw + x]);
+                } else {
+                    s[t] = src[CLAMP(r, 0, (int)sh - 1) / nc * sw + x];
+                }
             }
-            tmp[y * sw * nc + x] = poly_tap(s, vw[y]);
+            tmp[y * sw + x] = poly_tap(s, vw[y]);
         }
     }
     for (unsigned y = 0; y < dh; y++) {
-        for (unsigned x = 0; x < dw; x++) {
-            for (unsigned k = 0; k < nc; k++) {
-                int s[4];
+        for (unsigned x = 0; x < dw * nc; x++) {
+            const uint8_t *row = tmp + y * sw;
+            unsigned c = x / nc, k = x % nc;
+            int s[4];
 
-                for (unsigned t = 0; t < 4; t++) {
-                    int r = CLAMP(hk[x] + (int)t, 0, (int)sw - 1);
+            for (int t = 0; t < 4; t++) {
+                int r = hk[c] + t;
 
-                    s[t] = tmp[y * sw * nc + r * nc + k];
+                if (up) {
+                    s[t] = mean_up(row[up_a(r, pw) * nc + k],
+                                   row[up_b(r, pw) * nc + k]);
+                } else {
+                    s[t] = row[CLAMP(r, 0, (int)sw - 1) / nc * nc + k];
                 }
-                dst[y * dstride + x * nc + k] = poly_tap(s, hw[x]);
             }
+            full[y * dw * nc + x] = poly_tap(s, hw[c]);
         }
     }
+    for (unsigned y = 0; y < dh / nc; y++) {
+        for (unsigned x = 0; x < dw; x++) {
+            const uint8_t *f = full + y * nc * dw * nc + x / nc * nc * nc +
+                               x % nc;
+
+            int four = up ? f[0] + f[2] + f[dw * 2] + f[dw * 2 + 2] : 0;
+
+            dst[y * dw + x] = !up || flags & PICK ? f[0] : (four + 2) >> 2;
+        }
+    }
+    g_free(full);
     g_free(tmp);
     g_free(vk);
     g_free(hk);
@@ -531,6 +566,27 @@ static void test_scale(const Part *p, unsigned ch, unsigned ow, unsigned oh,
         qtest_writel(qts, ISP + p->level + ch * p->level_step,
                      0x80000000 | lv * 0x101);
     }
+    if (p->fixed && p->mode) {
+        uint32_t reg = ISP + p->ch + ch * 0x100 + 0xc0;
+        uint32_t bits = (flags & WEIGHTS_V ? p->mode_v << ch : 0) |
+                        (flags & WEIGHTS_H ? p->mode_h << ch : 0);
+
+        for (unsigned a = 0; a < 2; a++) {
+            const int *w = weights[a];
+
+            qtest_writel(qts, reg + a * 8, w[0] << 11 | w[1]);
+            qtest_writel(qts, reg + a * 8 + 4, w[2] << 11 | w[3]);
+        }
+        if (p->mode == p->ch_en) {
+            bits |= BIT(rc) | BIT(ch);
+        }
+        qtest_writel(qts, ISP + p->mode, bits);
+    }
+    if (p->pick) {
+        /* the reference's chroma as it goes in */
+        qtest_writel(qts, ISP + p->pick,
+                     BIT(8 + rc) | (flags & PICK ? BIT(8 + ch) : 0));
+    }
     if (p->step_v) {
         qtest_writel(qts, ISP + p->step_v + ch * p->step_ch, sy);
         qtest_writel(qts, ISP + p->step_h + ch * p->step_ch, sx);
@@ -550,9 +606,9 @@ static void test_scale(const Part *p, unsigned ch, unsigned ow, unsigned oh,
     qtest_memread(qts, BUF0, ref, FW * FH * 3 / 2);
     qtest_memread(qts, BUF1, got, ow * oh * 3 / 2);
     if (p->fixed) {
-        poly_scale(p->fixed, ref, FW, FH, FW, 1, want, ow, oh, ow);
-        poly_scale(p->fixed, ref + FW * FH, FW / 2, FH / 2, FW, 2,
-                   want + ow * oh, ow / 2, oh / 2, ow);
+        poly_scale(p->fixed, ref, FW, FH, false, want, ow, oh, flags);
+        poly_scale(p->fixed, ref + FW * FH, FW, FH, true, want + ow * oh, ow,
+                   oh, flags);
     } else {
         scale(p, ch, ref, FW, FH, FW, 1, want, ow, oh, ow, sx, sy, flags, lv,
               false);
@@ -588,11 +644,150 @@ static const Case cases[] = {
     { &t21, 1, 40, 22 }, { &t21, 1, 32, 16 },
     { &t31, 1, 96, 48 }, { &t31, 1, 106, 54 }, { &t31, 1, 128, 32 },
     { &t31, 1, 64, 32 }, { &t31, 1, 40, 22 },
+    { &t31, 1, 40, 22, WEIGHTS_V | WEIGHTS_H }, { &t31, 1, 96, 48, WEIGHTS_V },
+    { &t31, 1, 96, 48, WEIGHTS_H }, { &t31, 1, 160, 40 },
+    { &t31, 0, FW, FH, WEIGHTS_V | WEIGHTS_H },
+    { &t40, 1, 96, 48, PICK }, { &t40, 1, 106, 54, PICK },
+    { &t40, 1, 40, 22, WEIGHTS_V }, { &t40, 1, 96, 48, WEIGHTS_H },
+    { &t40, 1, 32, 16, WEIGHTS_V | WEIGHTS_H | PICK }, { &t40, 0, FW, FH },
     { &t23, 1, 96, 48, LEVEL, 64 }, { &t23, 1, 66, 38, FIXED },
     { &t23, 1, FW, FH, LEVEL, 96 }, { &t32, 1, 128, 48 },
     { &t32, 1, 96, 48, LEVEL, 0 }, { &t32, 2, 66, 38, LEVEL, 100 },
     { &t32, 1, 66, 38, FIXED }, { &t32, 1, FW, FH, LEVEL, 32 },
 };
+
+/* A made picture through channel 1 with a driver's settings */
+#define SW              48
+#define SH              32
+
+typedef struct Driver {
+    const Part *part;
+    const char *name;
+    unsigned w, h;
+    uint32_t crc_y, crc_uv;
+    struct {
+        uint32_t reg, val;
+    } r[24];
+} Driver;
+
+static const Driver drivers[] = {
+    /* T21N, 1200x688 of 1920x1080 */
+    { &t21, "t21n", 30, 20, 0xa8e80f6d, 0x8214f5ce,
+      { { 0x2504, 0x03330323 } } },
+    /* T31X, 1920x1080 of 2560x1440 */
+    { &t31, "t31x", 36, 24, 0x8d6b0ce8, 0xfeabe868,
+      { { 0x9a04, 0x02aa02aa }, { 0x9ac0, 0x200 }, { 0x9ac8, 0x200 } } },
+    /* T40XP, the same size, weights of its scaler level for phase 0 */
+    { &t40, "t40xp", 36, 24, 0x01083962, 0x29c97c10,
+      { { 0x16204, 0x02aa02aa }, { 0x162c0, 0x220bc }, { 0x162c4, 0x5e044 },
+        { 0x162c8, 0x134 }, { 0x162cc, 0x66000 }, { 0x1602c, 0x7300 } } },
+    /* T23N, 1280x720 of 1920x1080 at a level of 96 */
+    { &t23, "t23n", 32, 20, 0xefdecd72, 0x41c7866b,
+      { { 0xd210, 0x6000 }, { 0xd214, 0x6000 }, { 0xd274, 0x80004060 },
+        { 0xd860, 0x04f40501 }, { 0xd864, 0x047004c2 }, { 0xd868, 0x03780400 },
+        { 0xd86c, 0x024b02e4 }, { 0xd870, 0x012e01b6 }, { 0xd874, 0x005100b6 },
+        { 0xd878, 0x1fc70000 }, { 0xd87c, 0x1f931fa4 }, { 0xd880, 0x00001f93 },
+        { 0xd890, 0x04f40501 }, { 0xd894, 0x047004c2 }, { 0xd898, 0x03780400 },
+        { 0xd89c, 0x024b02e4 }, { 0xd8a0, 0x012e01b6 }, { 0xd8a4, 0x005100b6 },
+        { 0xd8a8, 0x1fc70000 }, { 0xd8ac, 0x1f931fa4 },
+        { 0xd8b0, 0x00001f93 } } },
+    /* T32LQ, 1280x720 of 2560x1440 at a level of 32: its curve below */
+    { &t32, "t32lq", 24, 16, 0xfd653077, 0xded0c1d8,
+      { { 0xf0210, 0x8000 }, { 0xf0214, 0x8000 }, { 0xf0274, 0x80002020 } } },
+};
+
+static const uint32_t t32_curve[] = {
+    0x03d403d7, 0x039d03c1, 0x0329036a, 0x028b02de, 0x01df0234, 0x013a018c,
+    0x00a300ea, 0x002c0063, 0x1fdf0000, 0x1fb31fc4, 0x1faa1fac, 0x1fb71fae,
+    0x00001fc1,
+};
+
+static uint32_t crc32_le(const uint8_t *p, size_t n)
+{
+    uint32_t crc = ~0u;
+
+    while (n--) {
+        crc ^= *p++;
+        for (int i = 0; i < 8; i++) {
+            crc = crc >> 1 ^ (crc & 1 ? 0xedb88320 : 0);
+        }
+    }
+    return ~crc;
+}
+
+/*
+ * A ramp both ways, hard edges and noise side by side, coloured stripes
+ * with noise below them for the chroma: a planar 4:2:0 picture
+ */
+static void draw(uint8_t *pic)
+{
+    static const uint8_t colour[4][2] = {
+        { 44, 142 }, { 156, 44 }, { 100, 212 }, { 184, 198 },
+    };
+    uint32_t seed = 0x2545f491;
+
+    for (unsigned y = 0; y < SH; y++) {
+        for (unsigned x = 0; x < SW; x++) {
+            seed = seed * 1664525 + 1013904223;
+            *pic++ = x < SW / 3 ? 16 + x * 9 + y * 3 :
+                     x < SW * 2 / 3 ? ((x / 3 + y / 5) & 1 ? 235 : 16) :
+                     seed >> 24;
+        }
+    }
+    for (unsigned k = 0; k < 2; k++) {
+        for (unsigned y = 0; y < SH / 2; y++) {
+            for (unsigned x = 0; x < SW / 2; x++) {
+                seed = seed * 1664525 + 1013904223;
+                *pic++ = y < SH / 4 ? colour[x / 3 % 4][k] : seed >> 24;
+            }
+        }
+    }
+}
+
+static void test_driver(const void *data)
+{
+    const Driver *c = data;
+    const Part *p = c->part;
+    g_autofree char *path = g_strdup_printf("%s/msca-XXXXXX", g_get_tmp_dir());
+    static const char head[] = "YUV4MPEG2 W48 H32 F30:1 Ip A1:1 C420jpeg "
+                               "XCOLORRANGE=FULL\nFRAME\n";
+    uint8_t y4m[sizeof(head) - 1 + SW * SH * 3 / 2];
+    g_autofree uint8_t *got = g_malloc(c->w * c->h * 3 / 2);
+    QTestState *qts;
+    int fd = g_mkstemp(path);
+
+    g_assert_cmpint(fd, >=, 0);
+    memcpy(y4m, head, sizeof(head) - 1);
+    draw(y4m + sizeof(head) - 1);
+    g_assert_cmpint(qemu_write_full(fd, y4m, sizeof(y4m)), ==, sizeof(y4m));
+    close(fd);
+
+    qts = qtest_initf("-machine %s -device image-sensor,model=%s,bus=i2c0,"
+                      "fps=30,motion=off,scene=%s %s", p->machine, p->model,
+                      path, p->extra ? p->extra : "");
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CIMCDR, 0);
+    qtest_writel(qts, ISP + p->fsize, SW << 16 | SH);
+    qtest_writel(qts, ISP + p->ch_en, 3);
+    for (unsigned i = 0; i < ARRAY_SIZE(c->r) && c->r[i].reg; i++) {
+        qtest_writel(qts, ISP + c->r[i].reg, c->r[i].val);
+    }
+    for (unsigned i = 0; p == &t32 && i < ARRAY_SIZE(t32_curve); i++) {
+        qtest_writel(qts, ISP + p->lin[1][0] + i * 4, t32_curve[i]);
+        qtest_writel(qts, ISP + p->lin[1][1] + i * 4, t32_curve[i]);
+    }
+    push(qts, p, 0, SW, SH, BUF0, BUF0 + SW * SH);
+    push(qts, p, 1, c->w, c->h, BUF1, BUF1 + c->w * c->h);
+    qtest_writel(qts, ISP + p->vic_start, 1);
+    qtest_clock_step(qts, 1000000000ull / 30 * 2 + p->first_ms * 1000000ull);
+
+    qtest_memread(qts, BUF1, got, c->w * c->h * 3 / 2);
+    g_assert_cmphex(crc32_le(got, c->w * c->h), ==, c->crc_y);
+    g_assert_cmphex(crc32_le(got + c->w * c->h, c->w * c->h / 2), ==,
+                    c->crc_uv);
+    qtest_quit(qts);
+    unlink(path);
+}
 
 static void test_case(const void *data)
 {
@@ -612,6 +807,12 @@ int main(int argc, char **argv)
                             c->lv);
 
         qtest_add_data_func(name, c, test_case);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(drivers); i++) {
+        g_autofree char *name = g_strdup_printf("/ingenic-isp-msca/driver/%s",
+                                                drivers[i].name);
+
+        qtest_add_data_func(name, &drivers[i], test_driver);
     }
     return g_test_run();
 }

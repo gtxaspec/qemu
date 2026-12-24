@@ -690,8 +690,8 @@ static const PinScene pin_scenes[] = {
       1280, 720 },
     { "ingenic-t31", 453, 301, ",object=on,noise=on", 0, 0x00f300ff,
       85, 86, 87, 88, 4,
-      { "41edc4c4364a7652 dcb85daf05c13c02 76141816118e0bfc ea5f923890b7282a",
-        "ed1a4aeaaa93d8da 7bec767d303f47e7 40851e68489405d2 afcf794ad38489a5" },
+      { "41edc4c4364a7652 dcb85daf05c13c02 76141816118e0bfc e3bb67ae0dd96ba9",
+        "ed1a4aeaaa93d8da 7bec767d303f47e7 40851e68489405d2 1ad68cb8686031e5" },
       322, 190 },
     /* a T23's */
     { "ingenic-t23", 453, 301, ",motion=off,noise=on", 0, 0x00c000ff,
@@ -1196,10 +1196,10 @@ static void test_t21(void)
  * step the sizes' ratio in Q9, vertical pass first, rounded to 8 bits, then
  * the horizontal one; edge samples repeat. The weights are a table by phase
  * (Q9, rows every 1/64 of a pixel from 0 to 1/2, the rest their mirror), and
- * four samples alike are that sample; over a step of 1024 a box of four,
- * whatever the phase. The expected picture is made here from the frame
- * channel 0 gives back, so it follows what the noise reducer made of the
- * pattern. The chroma is not checked (the model's filter for it is assumed).
+ * four samples alike are that sample; over a step of 1024 the driver has the
+ * channel take a box of four, whatever the phase. The expected picture is
+ * made here from the frame channel 0 gives back, so it follows what the noise
+ * reducer made of the pattern. The chroma is ingenic-isp-msca-test's.
  */
 static const int msca_q9[33][4] = {
     { 0, 512, 0, 0 }, { -4, 511, 4, 0 }, { -8, 510, 8, -1 },
@@ -1265,6 +1265,13 @@ static void test_msca(const void *data)
     size_t sta_len;
     QTestState *qts = pin_open(&sc, false, &sta, &sta_len);
 
+    if (w > sw * 2 || h > sh * 2) {
+        for (unsigned i = 0; i < 4; i++) {
+            qtest_writel(qts, ISP + 0x9ac0 + i * 4, 0x40080);
+        }
+        qtest_writel(qts, ISP + 0x9804,
+                     qtest_readl(qts, ISP + 0x9804) | BIT(9) | BIT(12));
+    }
     for (unsigned f = 0; f < sc.frames; f++) {
         pin_channels(qts, &sc);
         qtest_clock_step(qts, FRAME_NS);

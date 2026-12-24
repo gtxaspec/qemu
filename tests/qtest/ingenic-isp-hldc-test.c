@@ -229,6 +229,10 @@ static QTestState *start(const Part *p, uint32_t w, uint32_t h)
     qtest_writel(qts, ISP + p->ch + p->uv_stride, w);
     qtest_writel(qts, ISP + p->ch_en, p->ch_en_val);
     qtest_writel(qts, ISP + p->bypass, p->bypass_bit);
+    if (!strcmp(p->machine, "ingenic-t40")) {
+        /* the chroma as it is, not the scaler's mean of 2x2 */
+        qtest_writel(qts, ISP + p->ch - 0x100 + 0x2c, BIT(8));
+    }
     return qts;
 }
 

@@ -1581,10 +1581,30 @@ static const IngenicIspLoads ingenic_t32_isp_loads = {
     .in_pm = 997,
 };
 
-/* The MSCA's fixed filters, see isp_poly_cols() */
-#define ISP_POLY_T31    1
-#define ISP_POLY_T40    2
-#define ISP_POLY_T21    3
+/* An MSCA whose polyphase filter is fixed, see isp_poly_cols() */
+typedef struct IngenicIspPoly {
+    hwaddr weights;                 /* a channel's four weights an axis, */
+                                    /* from its registers: vertical, then */
+                                    /* +8 horizontal; 0: it has none */
+    hwaddr mode;                    /* whose bit channel + mode_v (mode_h) */
+    unsigned mode_v, mode_h;        /* has the vertical (horizontal) pass */
+                                    /* take them at every phase */
+    bool step_less;                 /* the step is (in * 512 - 1) / out */
+    hwaddr pick;                    /* the chroma is scaled at the luma's */
+                                    /* size, see IspUp; bit channel + 8: */
+                                    /* a pixel of it, not the mean of 2x2 */
+} IngenicIspPoly;
+
+static const IngenicIspPoly ingenic_t21_isp_poly = { };
+
+static const IngenicIspPoly ingenic_t31_isp_poly = {
+    .weights = 0xc0, .mode = 0x9804, .mode_v = 8, .mode_h = 11,
+};
+
+static const IngenicIspPoly ingenic_t40_isp_poly = {
+    .weights = 0xc0, .mode = 0x16028, .mode_v = 0, .mode_h = 4,
+    .step_less = true, .pick = 0x1602c,
+};
 
 /*
  * A multi-scaler whose polyphase coefficients the guest writes: per channel
@@ -1796,9 +1816,7 @@ struct IngenicIspLayout {
     bool ivdc_no_scale;             /* a scaled channel 0 sends no IVDC frame */
     bool done_unread;               /* a frame goes on, done entries */
                                     /* unread; a full FIFO loses one */
-    unsigned msca_poly;             /* the MSCA filters a channel of */
-                                    /* another size, ISP_POLY_*: see */
-                                    /* isp_scale() */
+    const IngenicIspPoly *poly;     /* its MSCA's fixed filter */
     const IngenicIspCoef *coef;     /* its coefficients the guest writes */
     bool clr_bit0;                  /* a FIFO clear needs bit 0 */
     bool clr_edge;                  /* and acts as bit 0 rises */
@@ -1936,7 +1954,7 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
     .reset = ingenic_t31_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t31_isp_reset),
     .desc = "Ingenic T31 ISP and VIC",
-    .msca_poly = ISP_POLY_T31,
+    .poly = &ingenic_t31_isp_poly,
     .pipes = 1,
     .pipe = {
         { .int_en = 0x0b0, .int_sta = 0x0b4, .int_clr = 0x0b8,
@@ -2017,7 +2035,7 @@ static const IngenicIspLayout ingenic_t21_isp_layout = {
     .reset = ingenic_t21_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t21_isp_reset),
     .desc = "Ingenic T21 ISP and VIC",
-    .msca_poly = ISP_POLY_T21,
+    .poly = &ingenic_t21_isp_poly,
     .mdns = &ingenic_t21_isp_mdns,
     .pipes = 1,
     .pipe = {
@@ -2369,7 +2387,7 @@ static const IngenicIspStep ingenic_t40_isp_steps[] = {
 
 static const IngenicIspLayout ingenic_t40_isp_layout = {
     .desc = "Ingenic T40 ISP and VICs",
-    .msca_poly = ISP_POLY_T40,
+    .poly = &ingenic_t40_isp_poly,
     .pipes = 2,
     .pipe = {
         { .int_en = 0x40020, .int_sta = 0x40028, .int_clr = 0x40024,
@@ -4241,8 +4259,7 @@ static void isp_copy(IngenicIspState *s, uint8_t *dst, const uint8_t *src,
 }
 
 /*
- * An NV12 frame fw x fh, packed, down to planes w x h: through the T31's MSCA
- * filter, else by nearest pixels
+ * An NV12 frame fw x fh, packed, down to planes w x h by nearest pixels
  */
 typedef struct IspScale {
     const uint8_t *pic;
@@ -4279,29 +4296,16 @@ static void isp_scale_band(void *arg, unsigned i, unsigned n)
  * polyphase filter, measured on a T21N (ov2735b, 1920x1080) and a T31X
  * (2560x1440) as channel 0 unscaled beside channel 1 scaled, one axis at
  * a time, over ratios from 1:1 to 1.9:1 so that every phase of 1/512 came
- * up thousands of times (a T40XP's captures agree). Each axis has a step
- * of (in << 9) / out and a position of x * step, whose integer part is
- * the first tap's neighbour: the taps are the samples at ip - 1 .. ip +
- * 2, edge samples repeated, the origin is pixel 0, not its centre. At a
- * step over 1024 (more than 2:1) the T31's weights are a plain box of
- * four whatever the phase; below it they come from the table of 257
- * phases, Q9, in the first half turn (the second half is the first one
- * reversed: phase 512 - p is the table's row p, taps in reverse). The
- * rows are the Catmull-Rom weights rounded down to Q9 (and up one in
+ * up thousands of times (a T40XP's captures agree). The weights come from
+ * a table of 257 phases, Q9, in the first half turn (the second half is the
+ * first one reversed: phase 512 - p is the table's row p, taps in reverse).
+ * The rows are the Catmull-Rom weights rounded down to Q9 (and up one in
  * about one tap of thirteen, by no rule found), so a row adds up to 509
  * to 512; they are the integer rows that reproduce every pixel of every
  * capture whose four taps differ; where the four are the same the channel
  * carries that pixel, whatever the row's sum (the flat flag of a column).
  * The first three rows are one pixel: the board could not tell them from
- * it. The vertical pass goes first and is rounded to 8 bits, then the
- * horizontal one; an axis at 1:1 passes untouched. The T31's chroma
- * pairs, at half the size, over a step of 1024 are the sample at ip below
- * phase 1/2 and the mean of it and the next from there (exact at 4:1, 85%
- * at 8:3). Below it they are an approximation fitted to a T31X: the
- * sample at ip up to phase 1/2, then the two samples mixed by twice the
- * phase less one, rounded. It is exact where every phase is 0 or 1/2 (3:2
- * and 2:1); elsewhere the part has a term that changes from column to
- * column, not found, so the model is close but not the part's rule.
+ * it.
  */
 static const int16_t msca_half[257][4] = {
     { 0, 512, 0, 0 }, { 0, 512, 0, 0 }, { 0, 512, 0, 0 },
@@ -4427,14 +4431,18 @@ typedef struct IspCoefCol {
                                     /* weights in wb, or -1: none */
     unsigned nt;                    /* its own number of taps, or 0 */
     bool pairs;                     /* k0 is a luma column, two to a pair */
-    bool flat;                      /* four taps alike are that pixel */
+    bool tent;                      /* three taps, 1 2 1 */
+    bool flat;                      /* all its taps alike are that pixel */
+    bool narrow;                    /* a sum in 16 bits: see */
+                                    /* isp_coef_col_narrow() */
+    int16_t n1, n2, bias, e[4];
     int16_t w[COEF_MAXT];
     int16_t wb[COEF_MAXT];
 } IspCoefCol;
 
 #define COEF_TILE   16              /* rows and columns turned at once */
-
-#define COEF_TILE   16              /* rows and columns turned at once */
+#define COEF_RUN    32              /* rows of a tile, two such blocks: a */
+                                    /* vector's worth for AVX2 */
 
 typedef struct IspCoef {
     const uint8_t *src;
@@ -4480,7 +4488,9 @@ static void isp_coef_col_copy(IspCoefCol *c, unsigned taps, unsigned shift)
     c->lv = -1;
     c->nt = 0;
     c->pairs = false;
+    c->tent = false;
     c->flat = false;
+    c->narrow = false;
     for (unsigned t = 0; t < taps; t++) {
         if (c->w[t]) {
             if (!m) {
@@ -4502,21 +4512,131 @@ static void isp_coef_col_copy(IspCoefCol *c, unsigned taps, unsigned shift)
     }
 }
 
-/* The same of four rows, where the four bytes alike are that byte */
+/* A weighted sum of @nt rows, where bytes all alike are that byte */
 static inline QEMU_ALWAYS_INLINE
-void isp_coef_row_flat4(uint8_t *restrict o, const uint8_t *const *rows,
-                        const int16_t *w, size_t len, unsigned shift)
+void isp_coef_row_flat(uint8_t *restrict o, const uint8_t *const *rows,
+                       const int16_t *w, size_t len, unsigned shift,
+                       const unsigned nt)
 {
-    const uint8_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[2], *r3 = rows[3];
-    const int bias = 1 << (shift - 1);
+    const uint8_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[nt > 2 ? 2 : 0];
+    const uint8_t *r3 = rows[nt > 3 ? 3 : 0];
+    const int w0 = w[0], w1 = w[1], w2 = nt > 2 ? w[2] : 0;
+    const int w3 = nt > 3 ? w[3] : 0, bias = 1 << (shift - 1);
 
     for (size_t x = 0; x < len; x++) {
-        int acc = bias + r0[x] * w[0] + r1[x] * w[1] + r2[x] * w[2] +
-                  r3[x] * w[3];
-        uint8_t v = isp_poly_clamp(acc >> shift);
-        bool same = r0[x] == r1[x] && r1[x] == r2[x] && r2[x] == r3[x];
+        int acc = bias + r0[x] * w0 + r1[x] * w1;
+        bool same = r0[x] == r1[x];
+        uint8_t v;
 
+        if (nt > 2) {
+            acc += r2[x] * w2;
+            same &= r1[x] == r2[x];
+        }
+        if (nt > 3) {
+            acc += r3[x] * w3;
+            same &= r2[x] == r3[x];
+        }
+        v = isp_poly_clamp(acc >> shift);
         o[x] = same ? r1[x] : v;
+    }
+}
+
+/*
+ * A column of 2 to 4 taps in Q9 (its Q12 weights are multiples of 8) made
+ * ready for sums in 16 bits: a middle tap's weight is 64 times n and a rest
+ * e of 32 at most, an outer one's under 40 all rest, so that on pixels less
+ * 128 the rests add up to under 18432 and floor((64 n + e) / 512) is
+ * floor((n + floor(e / 64)) / 8) to the bit
+ */
+static void isp_coef_col_narrow(IspCoefCol *c, unsigned nt)
+{
+    unsigned m1 = nt > 2, m2 = nt == 3 ? 1 : m1 + 1;
+    int sum = 0, w[4] = { };
+
+    for (unsigned t = 0; t < nt; t++) {
+        w[t] = c->w[t] / 8;
+        sum += w[t];
+        if (t != m1 && t != m2 && (w[t] < -40 || w[t] > 40)) {
+            return;
+        }
+    }
+    if (w[m1] < 0 || w[m1] > 1024 || w[m2] < 0 || w[m2] > 1024) {
+        return;
+    }
+    c->n1 = (w[m1] + 32) >> 6;
+    c->n2 = m1 == m2 ? 0 : (w[m2] + 32) >> 6;
+    c->bias = 2 * sum;
+    for (unsigned t = 0; t < 4; t++) {
+        c->e[t] = w[t];
+    }
+    c->e[m1] -= c->n1 * 64;
+    if (m1 != m2) {
+        c->e[m2] -= c->n2 * 64;
+    }
+    c->narrow = true;
+}
+
+static inline QEMU_ALWAYS_INLINE
+void isp_coef_row_narrow(uint8_t *restrict o, const uint8_t *const *rows,
+                         const IspCoefCol *c, size_t len, const unsigned nt)
+{
+    const uint8_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[nt > 2 ? 2 : 0];
+    const uint8_t *r3 = rows[nt > 3 ? 3 : 0];
+    const int16_t n1 = c->n1, n2 = c->n2, bias = c->bias;
+    const int16_t e0 = c->e[0], e1 = c->e[1], e2 = c->e[2], e3 = c->e[3];
+
+    for (size_t x = 0; x < len; x++) {
+        int16_t p0 = r0[x] - 128, p1 = r1[x] - 128;
+        int16_t p2 = nt > 2 ? r2[x] - 128 : 0, p3 = nt > 3 ? r3[x] - 128 : 0;
+        int16_t lo = p0 * e0 + p1 * e1 + 256, hi = bias, v;
+        int16_t diff = p0 ^ p1;
+
+        if (nt > 2) {
+            lo += p2 * e2;
+            hi += p1 * n1;
+            diff |= p1 ^ p2;
+        } else {
+            hi += p0 * n1 + p1 * n2;
+        }
+        if (nt > 3) {
+            lo += p3 * e3;
+            hi += p2 * n2;
+            diff |= p2 ^ p3;
+        }
+        v = (int16_t)(hi + (lo >> 6)) >> 3;
+        v = v < 0 ? 0 : v > 255 ? 255 : v;
+        o[x] = diff ? v : p1 + 128;
+    }
+}
+
+/* (a + b) / 2, rounded up and down, as compilers turn into byte averages */
+static inline QEMU_ALWAYS_INLINE uint8_t isp_avg_up(uint8_t a, uint8_t b)
+{
+    return (a + b + 1) >> 1;
+}
+
+static inline QEMU_ALWAYS_INLINE uint8_t isp_avg_down(uint8_t a, uint8_t b)
+{
+    return ~isp_avg_up(~a, ~b);
+}
+
+/* (a + b + c + d + 2) / 4: the mean of two means is one more at times */
+static inline QEMU_ALWAYS_INLINE
+uint8_t isp_avg4(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+    uint8_t p = isp_avg_up(a, b), q = isp_avg_up(c, d);
+
+    return isp_avg_up(p, q) - (((a ^ b) | (c ^ d)) & (p ^ q) & 1);
+}
+
+/* (above + 2 x the row + below + 2) / 4 */
+static inline QEMU_ALWAYS_INLINE
+void isp_coef_tent(uint8_t *restrict o, const uint8_t *const *rows, size_t len)
+{
+    const uint8_t *r0 = rows[0], *r1 = rows[1], *r2 = rows[2];
+
+    for (size_t x = 0; x < len; x++) {
+        o[x] = isp_avg_up(isp_avg_down(r0[x], r2[x]), r1[x]);
     }
 }
 
@@ -4549,6 +4669,9 @@ void isp_coef_rows(uint8_t *o, const uint8_t *const *rows, const int16_t *w,
                    size_t len, unsigned shift, unsigned nt)
 {
     switch (nt) {
+    case 2:
+        isp_coef_row(o, rows, w, len, shift, 2);
+        break;
     case 3:
         isp_coef_row(o, rows, w, len, shift, 3);
         break;
@@ -4580,6 +4703,18 @@ void isp_coef_mean(uint8_t *restrict o, const uint8_t *const *rows,
 
     for (unsigned j = 0; j < m; j++) {
         r[j] = rows[j];
+    }
+    if (m == 2) {
+        for (size_t x = 0; x < len; x++) {
+            o[x] = isp_avg_up(r[0][x], r[1][x]);
+        }
+        return;
+    }
+    if (m == 4) {
+        for (size_t x = 0; x < len; x++) {
+            o[x] = isp_avg4(r[0][x], r[1][x], r[2][x], r[3][x]);
+        }
+        return;
     }
     for (size_t x = 0; x < len; x++) {
         unsigned acc = m >> 1;
@@ -4622,6 +4757,57 @@ static void isp_coef_blend_row(uint8_t *o, const IspCoefCol *col,
     }
 }
 
+/* A pass's row from its taps' rows */
+static inline QEMU_ALWAYS_INLINE
+void isp_coef_taps(uint8_t *o, const IspCoefCol *col,
+                   const uint8_t *const *rows, size_t len, unsigned nt,
+                   unsigned shift)
+{
+    if (col->lv >= 0) {
+        isp_coef_blend_row(o, col, rows, len, nt, shift);
+        return;
+    }
+    if (col->copy >= 0) {
+        memcpy(o, rows[col->copy], len);
+        return;
+    }
+    if (col->box) {
+        if (col->box == 2) {
+            isp_coef_mean(o, rows + col->boxt, len, 2);
+        } else if (col->box == 4) {
+            isp_coef_mean(o, rows + col->boxt, len, 4);
+        } else {
+            isp_coef_mean(o, rows + col->boxt, len, 8);
+        }
+        return;
+    }
+    if (col->tent) {
+        isp_coef_tent(o, rows, len);
+        return;
+    }
+    if (col->narrow) {
+        if (nt == 2) {
+            isp_coef_row_narrow(o, rows, col, len, 2);
+        } else if (nt == 3) {
+            isp_coef_row_narrow(o, rows, col, len, 3);
+        } else {
+            isp_coef_row_narrow(o, rows, col, len, 4);
+        }
+        return;
+    }
+    if (col->flat) {
+        if (nt == 2) {
+            isp_coef_row_flat(o, rows, col->w, len, shift, 2);
+        } else if (nt == 3) {
+            isp_coef_row_flat(o, rows, col->w, len, shift, 3);
+        } else {
+            isp_coef_row_flat(o, rows, col->w, len, shift, 4);
+        }
+        return;
+    }
+    isp_coef_rows(o, rows, col->w, len, shift, nt);
+}
+
 /* Row @y of a pass over the rows of @src, @n of them @stride apart */
 static inline QEMU_ALWAYS_INLINE
 void isp_coef_pass_row(uint8_t *o, const IspCoefCol *col, const uint8_t *src,
@@ -4630,43 +4816,18 @@ void isp_coef_pass_row(uint8_t *o, const IspCoefCol *col, const uint8_t *src,
 {
     const uint8_t *rows[COEF_MAXT] = { };
 
-    if (col->lv >= 0) {
-        nt = col->nt ?: nt;
-        for (unsigned t = 0; t < nt; t++) {
-            int k = (col->k0 + (int)t) >> col->pairs;
-
-            rows[t] = src + (size_t)isp_coef_clamp(k, n) * stride;
-        }
-        isp_coef_blend_row(o, col, rows, len, nt, shift);
-        return;
-    }
     if (col->copy >= 0) {
         memcpy(o, src + (size_t)isp_coef_clamp(col->k0 + col->copy, n) *
                stride, len);
         return;
     }
-    if (col->box) {
-        for (unsigned j = 0; j < col->box; j++) {
-            rows[j] = src + (size_t)isp_coef_clamp(col->k0 + col->boxt + j,
-                                                   n) * stride;
-        }
-        if (col->box == 2) {
-            isp_coef_mean(o, rows, len, 2);
-        } else if (col->box == 4) {
-            isp_coef_mean(o, rows, len, 4);
-        } else {
-            isp_coef_mean(o, rows, len, 8);
-        }
-        return;
-    }
+    nt = col->nt ?: nt;
     for (unsigned t = 0; t < nt; t++) {
-        rows[t] = src + (size_t)isp_coef_clamp(col->k0 + t, n) * stride;
+        int k = (col->k0 + (int)t) >> col->pairs;
+
+        rows[t] = src + (size_t)isp_coef_clamp(k, n) * stride;
     }
-    if (col->flat && nt == 4) {
-        isp_coef_row_flat4(o, rows, col->w, len, shift);
-        return;
-    }
-    isp_coef_rows(o, rows, col->w, len, shift, nt);
+    isp_coef_taps(o, col, rows, len, nt, shift);
 }
 
 /* 16 x 16 bytes turned: the perfect shuffle of rows i and i + 8, four times */
@@ -4708,34 +4869,45 @@ static inline void isp_coef_turn(const uint8_t *src, size_t ss, uint8_t *dst,
 }
 #endif
 
-/* A row of a pass over the rows of a tile: 16 bytes a row */
+/* A block's columns, 16 bytes @run apart, @len of them, to @ny rows at @dst */
 static inline QEMU_ALWAYS_INLINE
-void isp_coef_pass_row16(uint8_t *o, const IspCoefCol *col, const uint8_t *src,
-                         size_t stride, int n, unsigned nt, unsigned shift)
+void isp_coef_turn_back(const uint8_t *ot, unsigned run, uint8_t *dst,
+                        size_t stride, size_t len, unsigned ny)
 {
-    isp_coef_pass_row(o, col, src, stride, n, COEF_TILE, nt, shift);
+    uint8_t tmp[COEF_TILE * COEF_TILE];
+
+    for (size_t b = 0; b < len; b += COEF_TILE) {
+        size_t nx = MIN(COEF_TILE, len - b);
+
+        if (ny == COEF_TILE && nx == COEF_TILE) {
+            isp_coef_turn(ot + b * run, run, dst + b, stride);
+            continue;
+        }
+        isp_coef_turn(ot + b * run, run, tmp, COEF_TILE);
+        for (unsigned y = 0; y < ny; y++) {
+            memcpy(dst + y * stride + b, tmp + y * COEF_TILE, nx);
+        }
+    }
 }
 
 /*
- * A band of tiles of 16 rows, each worked through alone: the vertical pass
+ * A band of tiles of 32 rows, each worked through alone: the vertical pass
  * on its rows, turned onto byte columns, the horizontal pass over those
- * (16 rows long) and the result turned back onto the destination
+ * (32 rows long) and the result turned back onto the destination
  */
 static inline QEMU_ALWAYS_INLINE
 void isp_coef_tiles(const IspCoef *c, unsigned i, unsigned n)
 {
     size_t len = (size_t)c->sw * c->nc, lp = ROUND_UP(len, COEF_TILE);
     size_t olen = (size_t)c->dw * c->nc, op = ROUND_UP(olen, COEF_TILE);
-    unsigned tiles = DIV_ROUND_UP(c->dh, COEF_TILE);
+    unsigned tiles = DIV_ROUND_UP(c->dh, COEF_RUN);
     g_autofree uint8_t *mem = c->direct ? NULL :
-                              g_malloc((lp + lp + op) * COEF_TILE);
+                              g_malloc(lp * COEF_TILE + (lp + op) * COEF_RUN);
     uint8_t *buf = mem, *tt = mem + lp * COEF_TILE;
-    uint8_t *ot = tt + lp * COEF_TILE;
-    uint8_t tmp[COEF_TILE * COEF_TILE];
+    uint8_t *ot = tt + lp * COEF_RUN;
 
     for (unsigned t = tiles * i / n; t < tiles * (i + 1) / n; t++) {
-        unsigned y0 = t * COEF_TILE, y1 = MIN(y0 + COEF_TILE, c->dh);
-        unsigned ny = y1 - y0;
+        unsigned y0 = t * COEF_RUN, y1 = MIN(y0 + COEF_RUN, c->dh);
 
         if (c->direct) {
             for (unsigned y = y0; y < y1; y++) {
@@ -4745,41 +4917,34 @@ void isp_coef_tiles(const IspCoef *c, unsigned i, unsigned n)
             }
             continue;
         }
-        for (unsigned y = y0; y < y1; y++) {
-            isp_coef_pass_row(buf + (size_t)(y - y0) * lp, &c->vc[y], c->src,
-                              c->src_stride, c->sh, len, c->nt_v, c->shift);
-        }
-        if (ny < COEF_TILE) {
-            memset(buf + (size_t)ny * lp, 0, (COEF_TILE - ny) * lp);
-        }
-        for (size_t b = 0; b < lp; b += COEF_TILE) {
-            isp_coef_turn(buf + b, lp, tt + b * COEF_TILE, COEF_TILE);
+        for (unsigned r = 0; r < COEF_RUN; r += COEF_TILE) {
+            for (unsigned y = 0; y < COEF_TILE; y++) {
+                if (y0 + r + y >= y1) {
+                    memset(buf + y * lp, 0, (COEF_TILE - y) * lp);
+                    break;
+                }
+                isp_coef_pass_row(buf + y * lp, &c->vc[y0 + r + y], c->src,
+                                  c->src_stride, c->sh, len, c->nt_v,
+                                  c->shift);
+            }
+            for (size_t b = 0; b < lp; b += COEF_TILE) {
+                isp_coef_turn(buf + b, lp, tt + b * COEF_RUN + r, COEF_RUN);
+            }
         }
         for (uint32_t x = 0; x < c->dw; x++) {
             for (unsigned k = 0; k < c->nc; k++) {
-                isp_coef_pass_row16(ot + (x * c->nc + k) * COEF_TILE,
-                                    &c->hc[x], tt + k * COEF_TILE,
-                                    c->nc * COEF_TILE, c->sw, c->nt_h,
-                                    c->shift);
+                isp_coef_pass_row(ot + (x * c->nc + k) * COEF_RUN, &c->hc[x],
+                                  tt + k * COEF_RUN, c->nc * COEF_RUN, c->sw,
+                                  COEF_RUN, c->nt_h, c->shift);
             }
         }
         if (olen < op) {
-            memset(ot + olen * COEF_TILE, 0, (op - olen) * COEF_TILE);
+            memset(ot + olen * COEF_RUN, 0, (op - olen) * COEF_RUN);
         }
-        for (size_t b = 0; b < op; b += COEF_TILE) {
-            size_t nx = MIN(COEF_TILE, olen - b);
-
-            if (ny == COEF_TILE && nx == COEF_TILE) {
-                isp_coef_turn(ot + b * COEF_TILE, COEF_TILE,
-                              c->dst + (size_t)y0 * c->dst_stride + b,
-                              c->dst_stride);
-                continue;
-            }
-            isp_coef_turn(ot + b * COEF_TILE, COEF_TILE, tmp, COEF_TILE);
-            for (unsigned y = 0; y < ny; y++) {
-                memcpy(c->dst + (size_t)(y0 + y) * c->dst_stride + b,
-                       tmp + y * COEF_TILE, nx);
-            }
+        for (unsigned y = y0; y < y1; y += COEF_TILE) {
+            isp_coef_turn_back(ot + (y - y0), COEF_RUN,
+                               c->dst + (size_t)y * c->dst_stride,
+                               c->dst_stride, olen, MIN(COEF_TILE, y1 - y));
         }
     }
 }
@@ -4796,10 +4961,170 @@ static bool isp_coef_identity(const IspCoefCol *cols, uint32_t n)
     return true;
 }
 
+/*
+ * A T40's chroma plane, scaled at the luma's size: its rows are enlarged by
+ * two (an odd one is the mean of its neighbours, rounded up, the last its
+ * own), go through the vertical pass, then its columns likewise and through
+ * the horizontal one, and a pair is one pixel of that or the mean of 2x2
+ */
+typedef struct IspUp {
+    const uint8_t *src;
+    uint8_t *dst;
+    uint32_t pw, ph;                /* the source's pairs and rows */
+    uint32_t w, h;                  /* the output's */
+    uint32_t src_stride, dst_stride;
+    const IspCoefCol *vc, *hc;      /* the passes, at twice the output */
+    bool pick;                      /* a pixel, not the mean */
+    bool unit;                      /* both passes change nothing */
+} IspUp;
+
+/* The mean of 2x2 of the enlarged plane, no scaling: a row of pairs */
+static inline QEMU_ALWAYS_INLINE
+void isp_up_unit_row(uint8_t *restrict o, const uint8_t *restrict r0,
+                     const uint8_t *restrict r1, uint8_t *restrict m,
+                     size_t len)
+{
+    for (size_t x = 0; x < len; x++) {
+        m[x] = isp_avg_up(r0[x], r1[x]);
+    }
+    m[len] = m[len - 2];
+    m[len + 1] = m[len - 1];
+    for (size_t x = 0; x < len - 2; x++) {
+        o[x] = isp_avg4(r0[x], isp_avg_up(r0[x], r0[x + 2]), m[x],
+                        isp_avg_up(m[x], m[x + 2]));
+    }
+    for (size_t x = len - 2; x < len; x++) {
+        o[x] = isp_avg4(r0[x], r0[x], m[x], m[x]);
+    }
+}
+
+/* A row of the enlarged rows: the plane's, or one of the four @made last */
+static inline QEMU_ALWAYS_INLINE
+const uint8_t *isp_up_row(const IspUp *c, int k, uint8_t *made, int *which,
+                          size_t lp)
+{
+    const uint8_t *r0, *two[2];
+    unsigned slot;
+
+    k = isp_coef_clamp(k, c->ph * 2);
+    r0 = c->src + (size_t)(k >> 1) * c->src_stride;
+    if (!(k & 1) || k >> 1 == c->ph - 1) {
+        return r0;
+    }
+    slot = (k >> 1) & 3;
+    made += slot * lp;
+    if (which[slot] != k) {
+        which[slot] = k;
+        two[0] = r0;
+        two[1] = r0 + c->src_stride;
+        isp_coef_mean(made, two, c->pw * 2, 2);
+    }
+    return made;
+}
+
+static inline QEMU_ALWAYS_INLINE
+void isp_up_tiles(const IspUp *c, unsigned i, unsigned n, const unsigned np)
+{
+    const unsigned run = np * COEF_TILE;
+    const size_t len = c->pw * 2, lp = ROUND_UP(len, COEF_TILE);
+    const size_t olen = c->w * 2, op = ROUND_UP(olen, COEF_TILE);
+    unsigned tiles = DIV_ROUND_UP(c->h, COEF_TILE);
+    /*
+     * Four rows made, a tile of rows, that turned (a byte column's run is 16
+     * rows, or the 16 even and the 16 odd ones), its odd columns, the output
+     */
+    g_autofree uint8_t *mem = g_malloc((4 + COEF_TILE + 2 * run) * lp +
+                                       op * COEF_TILE);
+    uint8_t *made = mem, *buf = made + 4 * lp;
+    uint8_t *even = buf + COEF_TILE * lp, *odd = even + run * lp;
+    uint8_t *ot = odd + run * lp;
+    int which[4] = { -1, -1, -1, -1 };
+
+    for (unsigned t = tiles * i / n; t < tiles * (i + 1) / n; t++) {
+        unsigned y0 = t * COEF_TILE, ny = MIN(COEF_TILE, c->h - y0);
+
+        if (c->unit) {
+            for (unsigned y = y0; y < y0 + ny; y++) {
+                const uint8_t *r0 = c->src + (size_t)y * c->src_stride;
+
+                isp_up_unit_row(c->dst + (size_t)y * c->dst_stride, r0,
+                                y == c->ph - 1 ? r0 : r0 + c->src_stride,
+                                buf, len);
+            }
+            continue;
+        }
+        for (unsigned p = 0; p < np; p++) {
+            for (unsigned y = 0; y < ny; y++) {
+                const IspCoefCol *col = &c->vc[(y0 + y) * 2 + p];
+                const uint8_t *rows[4] = { };
+
+                for (unsigned j = 0; j < 4; j++) {
+                    /* a copy takes one tap only */
+                    if (col->copy < 0 || j == (unsigned)col->copy) {
+                        rows[j] = isp_up_row(c, col->k0 + (int)j, made,
+                                             which, lp);
+                    }
+                }
+                isp_coef_taps(buf + y * lp, col, rows, len, 4, 12);
+            }
+            if (ny < COEF_TILE) {
+                memset(buf + ny * lp, 0, (COEF_TILE - ny) * lp);
+            }
+            for (size_t b = 0; b < lp; b += COEF_TILE) {
+                isp_coef_turn(buf + b, lp, even + b * run + p * COEF_TILE, run);
+            }
+        }
+        for (size_t b = 0; b < (len - 2) * run; b++) {
+            odd[b] = isp_avg_up(even[b], even[b + 2 * run]);
+        }
+        memcpy(odd + (len - 2) * run, even + (len - 2) * run, 2 * run);
+
+        for (uint32_t x = 0; x < c->w; x++) {
+            const uint8_t *src[2][4];
+            uint8_t v[2][2 * COEF_TILE];
+
+            for (unsigned q = 0; q < np; q++) {
+                for (unsigned j = 0; j < 4; j++) {
+                    int r = isp_coef_clamp(c->hc[x * 2 + q].k0 + (int)j,
+                                           c->pw * 2);
+
+                    src[q][j] = (r & 1 ? odd : even) + (size_t)(r & ~1) * run;
+                }
+            }
+            for (unsigned k = 0; k < 2; k++) {
+                uint8_t *o = ot + (x * 2 + k) * COEF_TILE;
+
+                for (unsigned q = 0; q < np; q++) {
+                    const uint8_t *rows[4] = {
+                        src[q][0] + k * run, src[q][1] + k * run,
+                        src[q][2] + k * run, src[q][3] + k * run,
+                    };
+
+                    isp_coef_taps(np == 1 ? o : v[q], &c->hc[x * 2 + q], rows,
+                                  run, 4, 12);
+                }
+                if (np == 2) {
+                    for (unsigned j = 0; j < COEF_TILE; j++) {
+                        o[j] = isp_avg4(v[0][j], v[1][j], v[0][COEF_TILE + j],
+                                        v[1][COEF_TILE + j]);
+                    }
+                }
+            }
+        }
+        if (olen < op) {
+            memset(ot + olen * COEF_TILE, 0, (op - olen) * COEF_TILE);
+        }
+        isp_coef_turn_back(ot, COEF_TILE,
+                           c->dst + (size_t)y0 * c->dst_stride,
+                           c->dst_stride, olen, ny);
+    }
+}
+
 /* A job: the luma plane's and the chroma plane's, worked in the same bands */
 typedef struct IspCoefJob {
     IspCoef p[2];
     unsigned np;
+    const IspUp *up;                /* a T40's chroma instead */
 } IspCoefJob;
 
 COEF_BAND
@@ -4809,6 +5134,11 @@ static void isp_coef_band(void *arg, unsigned i, unsigned n)
 
     for (unsigned k = 0; k < j->np; k++) {
         isp_coef_tiles(&j->p[k], i, n);
+    }
+    if (j->up && j->up->pick) {
+        isp_up_tiles(j->up, i, n, 1);
+    } else if (j->up) {
+        isp_up_tiles(j->up, i, n, 2);
     }
 }
 
@@ -4832,110 +5162,233 @@ static void isp_coef_run_job(IngenicIspState *s, const IspCoefJob *j)
     for (unsigned k = 0; k < j->np; k++) {
         px = MAX(px, (size_t)j->p[k].sw * j->p[k].dh);
     }
+    if (j->up) {
+        px = MAX(px, (size_t)j->up->pw * j->up->h * 4);
+    }
     /* waking the bands costs more than a band under a million pixels saves */
     isp_par(s, CLAMP(px >> 20, 1, isp_nbands(s)), isp_coef_band, (void *)j);
 }
 
 /*
- * The columns of one axis: every case of the filter as four Q12 weights (a
- * box of four is 1024 each, the chroma mean 2048 twice, a pixel 4096, the
- * table's Q9 rows times 8), so a pass has no branches but the flat flag.
- * The T31's steps are floor(in * 512 / out) with the box and the chroma
- * cases above. The T40's, as its step register holds them, are
- * (in * 512 - 1) / out; the taps and the table of phases are the T31's at
- * every ratio, with no box at the larger ones, and the chroma planes are
- * filtered as luma at half the size. A T40 channel scaled in both axes has
- * a box of four taps (@box) in the vertical one. The T21's steps are the
- * T31's, its taps and table too at every ratio, with no box over 2:1, and
- * its chroma pairs are the sample at the integer part at every ratio.
- * Luma against channel 0 unscaled, exact pixels with the table of
- * msca_half and the flat flag: a T21N (1920x1080) 100.0% in six captures of
- * both axes and 25 of one axis, a T31X (2560x1440) 100.0% in the two-axis
- * and vertical ones, a T40XP 100.0% of the one-axis captures and 99.3 to
- * 99.8% of the two-axis ones; the nine captures of mscaler measured 86 to 91%
- * before. The T40's U and V, 81 to 90% (from 52 to 78%).
+ * The columns of one axis of a channel, as Q12 weights (the table's rows
+ * times 8). Its step is a register's (T31 +0x4 of a channel: horizontal in
+ * the high half, in * 512 / out rounded down, on the T40 (in * 512 - 1) /
+ * out), else worked out from the sizes. Output x stands at x * step from
+ * pixel 0, not its centre: the integer part is the second tap's pixel, edge
+ * samples repeated. The table gives the weights by phase but at phase 0,
+ * which takes four the guest programs (512 for the pixel itself, 128 each
+ * for a box; a T31's and a T40's scaler level writes others), and with the
+ * axis's mode bit set every phase takes those: the drivers set them, to a
+ * box, on a T31 where an axis goes down by more than 2:1. The vertical pass
+ * is first and rounded to 8 bits, then the horizontal one.
+ *
+ * A chroma pair is filtered as the luma at twice its column. On a T21 and a
+ * T31 luma column c has pair c / 2 (its four taps are two or three pairs, the
+ * weights of a repeated one added up); a T40 enlarges the plane first, see
+ * IspUp. A luma axis at 1:1 passes untouched whatever the weights; the
+ * chroma's does not, so a T31's channel 0 at 1:1, given the box, has its
+ * chroma smoothed by 1 2 1 each way, and a T40's has the mean of 2x2 of the
+ * enlarged plane.
+ *
+ * Every byte of Y, U and V equal, whole frames: a T31X (gc4653, 2560x1440)
+ * with channel 0 passing the input as it is, at 1920x1080, 1696x1000,
+ * 1600x1600, 1280x720, 1280x1440, 960x540, 640x360, 400x304 and 3200x720, by
+ * the table and by four weights with either bit; a T40XP (gc4653, 2560x1440)
+ * at 1920x1080, 1280x720, 640x360, 400x304, 2560x720, 640x1440 and 1:1, the
+ * same ways; a T21N (1920x1080, no weights) at 28 sizes from 1920x1072 to
+ * 480x272. A T31X's channel 0 at 1:1: older captures, its first rows only.
+ * Weights never written (0) are taken for the pixel.
  */
-
-static void isp_poly_cols(unsigned kind, uint32_t n_in, uint32_t n_out,
-                          unsigned nc, bool box, IspCoefCol *cols)
+static void isp_poly_weights(IngenicIspState *s, unsigned p, int n,
+                             unsigned axis, int16_t *w, bool *all)
 {
-    uint32_t step = MAX(((uint64_t)n_in << 9) / n_out, 1);
+    const IngenicIspLayout *l = isp_layout(s);
+    const IngenicIspPoly *q = l->poly;
+    hwaddr reg = l->pipe[p].ch + n * 0x100 + q->weights + axis * 8;
+    uint32_t lo, hi;
 
-    if (kind == ISP_POLY_T40) {
-        step = n_in == n_out ? 512 : (((uint64_t)n_in << 9) - 1) / n_out;
+    w[0] = w[2] = w[3] = 0;
+    w[1] = 4096;
+    *all = false;
+    if (n < 0 || !q->weights) {
+        return;
+    }
+    lo = R(reg);
+    hi = R(reg + 4);
+    if (!lo && !hi) {
+        return;
+    }
+    w[0] = extract32(lo, 11, 11) * 8;
+    w[1] = extract32(lo, 0, 11) * 8;
+    w[2] = extract32(hi, 11, 11) * 8;
+    w[3] = extract32(hi, 0, 11) * 8;
+    *all = R(q->mode + l->pipe[p].ch - l->pipe[0].ch) &
+           BIT(n + (axis ? q->mode_h : q->mode_v));
+}
+
+enum {
+    POLY_LUMA,
+    POLY_PAIRS,                     /* chroma pairs, each two luma columns */
+    POLY_FULL,                      /* chroma at the luma's size */
+};
+
+static void isp_poly_cols(IngenicIspState *s, unsigned p, int n, unsigned axis,
+                          uint32_t n_in, uint32_t n_out, unsigned what,
+                          IspCoefCol *cols)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t step = n < 0 ? 0 : R(l->pipe[p].ch + n * 0x100 + 4);
+    bool pairs = what == POLY_PAIRS;
+    unsigned c = pairs ? 2 : 1;
+    int16_t prog[4];
+    bool all;
+
+    step = axis ? step >> 16 : step & 0xffff;
+    if (!step) {
+        step = n_in == n_out ? 512 :
+               (((uint64_t)n_in << 9) - l->poly->step_less) / n_out;
     }
     t31_msca_tab_init();
-    for (uint32_t x = 0; x < n_out; x++) {
-        uint64_t pos = (uint64_t)x * step;
-        unsigned ph = pos & 511;
-        IspCoefCol *c = &cols[x];
-
-        memset(c->w, 0, sizeof(c->w));
-        c->k0 = (pos >> 9) - 1;
-        if (kind == ISP_POLY_T40) {
-            if (box) {
-                c->w[0] = c->w[1] = c->w[2] = c->w[3] = 1024;
-            } else {
-                memcpy(c->w, t31_msca_tab[ph], 4 * sizeof(int16_t));
-            }
-        } else if (kind == ISP_POLY_T21) {
-            if (nc == 2) {
-                c->w[1] = 4096;
-            } else {
-                memcpy(c->w, t31_msca_tab[ph], 4 * sizeof(int16_t));
-            }
-        } else if (step > 1024 && nc == 2) {
-            c->w[1] = ph < 256 ? 4096 : 2048;
-            c->w[2] = ph < 256 ? 0 : 2048;
-        } else if (step > 1024) {
-            c->w[0] = c->w[1] = c->w[2] = c->w[3] = 1024;
-        } else if (step == 512) {
-            c->w[1] = 4096;
-        } else if (nc == 2) {
-            /* an approximation (msca_half): ip to 1/2, then the next */
-            int f = MIN(MAX(2 * (int)ph - 512, 0), 512) * 8;
-
-            c->w[1] = 4096 - f;
-            c->w[2] = f;
-        } else {
-            memcpy(c->w, t31_msca_tab[ph], 4 * sizeof(int16_t));
-        }
-        isp_coef_col_copy(c, 4, 12);
-        c->flat = c->copy < 0 && !c->box;
+    isp_poly_weights(s, p, n, axis, prog, &all);
+    if (step == 512 && what == POLY_LUMA) {
+        prog[0] = prog[2] = prog[3] = 0;
+        prog[1] = 4096;
     }
+    for (uint32_t x = 0; x < n_out / c; x++) {
+        uint64_t pos = (uint64_t)x * c * step;
+        unsigned ph = pos & 511, nt = 4;
+        const int16_t *w = all || !ph ? prog : t31_msca_tab[ph];
+        IspCoefCol *o = &cols[x];
+
+        o->k0 = (int)(pos >> 9) - 1;
+        if (!pairs) {
+            memcpy(o->w, w, 4 * sizeof(*w));
+        } else if (o->k0 & 1) {
+            nt = 3;
+            o->w[0] = w[0];
+            o->w[1] = w[1] + w[2];
+            o->w[2] = w[3];
+        } else {
+            nt = 2;
+            o->w[0] = w[0] + w[1];
+            o->w[1] = w[2] + w[3];
+        }
+        if (pairs) {
+            o->k0 >>= 1;
+        }
+        isp_coef_col_copy(o, nt, 12);
+        o->nt = nt;
+        o->tent = nt == 3 && o->w[0] == 1024 && o->w[1] == 2048 &&
+                  o->w[2] == 1024;
+        o->flat = o->copy < 0 && !o->box && !o->tent;
+        if (o->flat) {
+            isp_coef_col_narrow(o, nt);
+        }
+    }
+}
+
+/* What a channel's chroma pass needs besides its planes */
+typedef struct IspPolyUv {
+    IspCoefCol *cols;
+    IspUp up;
+} IspPolyUv;
+
+static void isp_poly_uv_free(IspPolyUv *c)
+{
+    g_free(c->cols);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(IspPolyUv, isp_poly_uv_free)
+
+/* The chroma @src of a frame fw x fh as channel @n has it at w x h, in @j */
+static void isp_poly_uv(IngenicIspState *s, unsigned p, int n,
+                        const uint8_t *src, uint32_t fw, uint32_t fh,
+                        uint32_t w, uint32_t h, uint8_t *uv, IspPolyUv *c,
+                        IspCoefJob *j)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    IspCoefCol *vc = c->cols = g_new(IspCoefCol, h + w), *hc = vc + h;
+    uint32_t pick;
+
+    if (!l->poly->pick || n < 0) {
+        isp_poly_cols(s, p, n, 0, fh, h, POLY_PAIRS, vc);
+        isp_poly_cols(s, p, n, 1, fw, w, POLY_PAIRS, hc);
+        isp_coef_init(&j->p[j->np++], src, fw / 2, fh / 2, fw, uv, w / 2,
+                      h / 2, w, 2, vc, hc, 4, 4, 12);
+        return;
+    }
+    pick = R(l->poly->pick + l->pipe[p].ch - l->pipe[0].ch) & BIT(n + 8);
+    isp_poly_cols(s, p, n, 0, fh, h, POLY_FULL, vc);
+    isp_poly_cols(s, p, n, 1, fw, w, POLY_FULL, hc);
+    c->up = (IspUp){ src, uv, fw / 2, fh / 2, w / 2, h / 2, fw, w, vc, hc,
+                     pick, !pick && w == fw && h == fh &&
+                     isp_coef_identity(vc, h) && isp_coef_identity(hc, w) };
+    j->up = &c->up;
 }
 
 /* The frame @pic fw x fh as planes w x h, w apart, through the fixed filter */
-static void isp_poly_scale(IngenicIspState *s, unsigned kind,
+static void isp_poly_scale(IngenicIspState *s, unsigned p, int n,
                            const uint8_t *pic, uint32_t fw, uint32_t fh,
                            uint32_t w, uint32_t h, uint8_t *luma, uint8_t *uv)
 {
-    bool both = w != fw && h != fh;
-    g_autofree IspCoefCol *cols = g_new(IspCoefCol, h + w + h / 2 + w / 2);
-    IspCoefCol *vc = cols, *hc = vc + h, *vcc = hc + w, *hcc = vcc + h / 2;
-    IspCoefJob j = { .np = 2 };
+    g_autofree IspCoefCol *vc = g_new(IspCoefCol, h + w);
+    g_auto(IspPolyUv) c = { };
+    IspCoefJob j = { .np = 1 };
 
-    isp_poly_cols(kind, fh, h, 1, both, vc);
-    isp_poly_cols(kind, fw, w, 1, false, hc);
-    isp_poly_cols(kind, fh / 2, h / 2, 2, both, vcc);
-    isp_poly_cols(kind, fw / 2, w / 2, 2, false, hcc);
-    isp_coef_init(&j.p[0], pic, fw, fh, fw, luma, w, h, w, 1, vc, hc, 4, 4, 12);
-    isp_coef_init(&j.p[1], pic + (size_t)fw * fh, fw / 2, fh / 2, fw, uv,
-                  w / 2, h / 2, w, 2, vcc, hcc, 4, 4, 12);
+    isp_poly_cols(s, p, n, 0, fh, h, POLY_LUMA, vc);
+    isp_poly_cols(s, p, n, 1, fw, w, POLY_LUMA, vc + h);
+    isp_coef_init(&j.p[0], pic, fw, fh, fw, luma, w, h, w, 1, vc, vc + h, 4, 4,
+                  12);
+    isp_poly_uv(s, p, n, pic + (size_t)fw * fh, fw, fh, w, h, uv, &c, &j);
     isp_coef_run_job(s, &j);
 }
 
-static void isp_scale(IngenicIspState *s, const uint8_t *pic, uint32_t fw,
-                      uint32_t fh, uint32_t w, uint32_t h, uint8_t *luma,
-                      uint8_t *uv)
+/* Whether channel @n at the frame's size changes its chroma */
+static bool isp_poly_smooths(IngenicIspState *s, unsigned p, int n)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    int16_t w[4];
+    bool all;
+
+    if (!l->poly || n < 0) {
+        return false;
+    }
+    if (l->poly->pick && !(R(l->poly->pick + l->pipe[p].ch - l->pipe[0].ch) &
+                           BIT(n + 8))) {
+        return true;
+    }
+    for (unsigned axis = 0; axis < 2; axis++) {
+        isp_poly_weights(s, p, n, axis, w, &all);
+        if (l->poly->pick ? w[1] != 4096 : w[1] + w[2] != 4096) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The chroma @src of a frame w x h as channel @n at that size has it */
+static void isp_poly_smooth(IngenicIspState *s, unsigned p, int n,
+                            const uint8_t *src, uint32_t w, uint32_t h,
+                            uint8_t *uv)
+{
+    g_auto(IspPolyUv) c = { };
+    IspCoefJob j = { };
+
+    isp_poly_uv(s, p, n, src, w, h, w, h, uv, &c, &j);
+    isp_coef_run_job(s, &j);
+}
+
+/* The frame @pic to the size of pipeline @p's channel @n, -1: to no one's */
+static void isp_scale(IngenicIspState *s, unsigned p, int n, const uint8_t *pic,
+                      uint32_t fw, uint32_t fh, uint32_t w, uint32_t h,
+                      uint8_t *luma, uint8_t *uv)
 {
     g_autofree uint32_t *cx = NULL;
     g_autofree uint32_t *cu = NULL;
     IspScale c = { pic, fw, fh, w, h, luma, uv, NULL, NULL };
 
-    if (isp_layout(s)->msca_poly && w >= 2 && h >= 2) {
-        isp_poly_scale(s, isp_layout(s)->msca_poly, pic, fw, fh, w, h, luma,
-                       uv);
+    if (isp_layout(s)->poly && w >= 2 && h >= 2) {
+        isp_poly_scale(s, p, n, pic, fw, fh, w, h, luma, uv);
         return;
     }
     cx = g_new(uint32_t, w);
@@ -5546,7 +5999,7 @@ static const uint8_t *isp_ldc_frame(IngenicIspState *s,
 }
 
 static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
-                           unsigned pipe, uint32_t frame, uint32_t w,
+                           unsigned pipe, int ch, uint32_t frame, uint32_t w,
                            uint32_t h, uint8_t *luma, uint8_t *uv)
 {
     g_autofree uint8_t *pic = NULL;
@@ -5561,7 +6014,7 @@ static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
         nr = ingenic_t30_ncu_lfb_frame(s->ncu, sensor, frame, &fw, &fh);
     }
     if (nr) {
-        isp_scale(s, nr, fw, fh, w, h, luma, uv);
+        isp_scale(s, pipe, ch, nr, fw, fh, w, h, luma, uv);
         return;
     }
     if (isp_ldc_on(s, pipe, &fw, &fh)) {
@@ -5570,7 +6023,7 @@ static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
             memcpy(luma, nr, (size_t)w * h);
             memcpy(uv, nr + (size_t)w * h, (size_t)w * h / 2);
         } else {
-            isp_scale(s, nr, fw, fh, w, h, luma, uv);
+            isp_scale(s, pipe, ch, nr, fw, fh, w, h, luma, uv);
         }
         return;
     }
@@ -5587,7 +6040,7 @@ static void isp_scene_draw(IngenicIspState *s, ImageSensorState *sensor,
     pic = g_malloc((size_t)fw * fh * 3 / 2);
     image_sensor_render(sensor, frame, fw, fh, pic);
     isp_hldc_remap(s, pipe, pic, pic + (size_t)fw * fh, fw, fh);
-    isp_scale(s, pic, fw, fh, w, h, luma, uv);
+    isp_scale(s, pipe, ch, pic, fw, fh, w, h, luma, uv);
 }
 
 /*
@@ -5694,7 +6147,7 @@ static const uint8_t *isp_pic_ref(IngenicIspState *s, ImageSensorState *sensor,
 
     if (!e && isp_pic_plain(s)) {
         e = isp_pic_slot(s, sensor, frame, w, h);
-        isp_scene_draw(s, sensor, 0, frame, w, h, e->buf,
+        isp_scene_draw(s, sensor, 0, -1, frame, w, h, e->buf,
                        e->buf + (size_t)w * h);
         isp_wb_gains(s, sensor, 0, w, h, e->buf, e->buf + (size_t)w * h);
         e->valid = true;
@@ -5714,7 +6167,8 @@ static void isp_pic_draw(IngenicIspState *s, ImageSensorState *sensor,
     if (isp_pic_get(s, sensor, frame, w, h, nv12)) {
         return;
     }
-    isp_scene_draw(s, sensor, 0, frame, w, h, nv12, nv12 + (size_t)w * h);
+    isp_scene_draw(s, sensor, 0, -1, frame, w, h, nv12,
+                   nv12 + (size_t)w * h);
     isp_wb_gains(s, sensor, 0, w, h, nv12, nv12 + (size_t)w * h);
     if (lend && isp_pic_plain(s)) {
         /* @nv12 outlives the frame's passes and they do not change it */
@@ -6888,7 +7342,7 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
         if (isp_pic_plain(s)) {
             isp_pic_draw(s, sensor, frame, w, h, buf, true);
         } else {
-            isp_scene_draw(s, sensor, 0, frame, w, h, buf, buf + n);
+            isp_scene_draw(s, sensor, 0, -1, frame, w, h, buf, buf + n);
             isp_wb_gains(s, sensor, 0, w, h, buf, buf + n);
         }
         cur = buf;
@@ -7063,28 +7517,46 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     s->mdns_input = sensor->input;
 }
 
-static void isp_scene(IngenicIspState *s, unsigned pipe,
+/* The scene for channel @ch, or -1: the frame as the ISP makes it */
+static void isp_scene(IngenicIspState *s, unsigned pipe, int ch,
                       ImageSensorState *sensor, uint32_t frame, uint32_t w,
                       uint32_t h, uint8_t *luma, uint8_t *uv)
 {
+    bool smooth = isp_poly_smooths(s, pipe, ch);
+
     if (s->mdns_out && s->mdns_input == sensor->input &&
         s->mdns_frame == frame) {
         size_t n = (size_t)w * h;
 
-        if (w == s->mdns_w && h == s->mdns_h) {
-            isp_copy(s, luma, s->mdns_out, n);
-            isp_copy(s, uv, s->mdns_out + n, n / 2);
+        if (w != s->mdns_w || h != s->mdns_h) {
+            isp_scale(s, pipe, ch, s->mdns_out, s->mdns_w, s->mdns_h, w, h,
+                      luma, uv);
+            return;
+        }
+        isp_copy(s, luma, s->mdns_out, n);
+        if (smooth) {
+            isp_poly_smooth(s, pipe, ch, s->mdns_out + n, w, h, uv);
         } else {
-            isp_scale(s, s->mdns_out, s->mdns_w, s->mdns_h, w, h, luma, uv);
+            isp_copy(s, uv, s->mdns_out + n, n / 2);
         }
         return;
     }
     if (!pipe && uv == luma + (size_t)w * h && isp_pic_plain(s)) {
         isp_pic_draw(s, sensor, frame, w, h, luma, false);
-        return;
+    } else {
+        isp_scene_draw(s, sensor, pipe, ch, frame, w, h, luma, uv);
+        isp_wb_gains(s, sensor, pipe, w, h, luma, uv);
     }
-    isp_scene_draw(s, sensor, pipe, frame, w, h, luma, uv);
-    isp_wb_gains(s, sensor, pipe, w, h, luma, uv);
+    if (smooth) {
+        uint32_t fw, fh;
+
+        isp_frame_size(s, &fw, &fh);
+        if (w == fw && h == fh) {
+            g_autofree uint8_t *raw = g_memdup2(uv, (size_t)w * h / 2);
+
+            isp_poly_smooth(s, pipe, ch, raw, w, h, uv);
+        }
+    }
 }
 
 void ingenic_isp_ivdc_coding(IngenicIspState *s, bool on)
@@ -7112,7 +7584,7 @@ static void isp_render(IngenicIspState *s, unsigned input, uint32_t seq,
     if (!cx && !cy && sw == w && cw == w && ch_h == sh && sh <= h) {
         uint8_t *uv = nv12 + (size_t)w * h;
 
-        isp_scene(s, 0, sensor, seq, w, sh, nv12, uv);
+        isp_scene(s, 0, 0, sensor, seq, w, sh, nv12, uv);
         isp_overlay(s, 0, nv12, w, h, 0, 0, w, sh);
         for (uint32_t y = sh; y < h; y++) {
             memcpy(nv12 + (size_t)y * w, nv12 + (size_t)(sh - 1) * w, w);
@@ -7123,7 +7595,7 @@ static void isp_render(IngenicIspState *s, unsigned input, uint32_t seq,
         return;
     }
     pic = g_malloc((size_t)sw * sh * 3 / 2);
-    isp_scene(s, 0, sensor, seq, sw, sh, pic, pic + (size_t)sw * sh);
+    isp_scene(s, 0, 0, sensor, seq, sw, sh, pic, pic + (size_t)sw * sh);
     isp_overlay(s, 0, pic, sw, sh, cx, cy, cw, ch_h);
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *src = pic + (size_t)(cy + MIN(y, ch_h - 1)) * sw + cx;
@@ -7485,18 +7957,19 @@ static void isp_chan_scene(IngenicIspState *s, unsigned p, unsigned n,
         }
         if (pl) {
             pic = g_malloc((size_t)fw * fh * 3 / 2);
-            isp_scene(s, p, sensor, frame, fw, fh, pic, pic + (size_t)fw * fh);
+            isp_scene(s, p, -1, sensor, frame, fw, fh, pic,
+                      pic + (size_t)fw * fh);
             isp_coef_run(s, pl, pic, fw, fh, x0, y0, cw, ch_h, w, h, luma, uv);
             return;
         }
     }
     if (!win) {
-        isp_scene(s, p, sensor, frame, w, h, luma, uv);
+        isp_scene(s, p, n, sensor, frame, w, h, luma, uv);
         return;
     }
     isp_frame_size(s, &fw, &fh);
     pic = g_malloc((size_t)fw * fh * 3 / 2);
-    isp_scene(s, p, sensor, frame, fw, fh, pic, pic + (size_t)fw * fh);
+    isp_scene(s, p, -1, sensor, frame, fw, fh, pic, pic + (size_t)fw * fh);
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *src = pic + (size_t)(y0 + y * ch_h / h) * fw + x0;
 
