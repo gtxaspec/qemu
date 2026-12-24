@@ -7634,6 +7634,7 @@ typedef struct IspYdns {
     uint8_t *down;                  /* the means down the columns */
     uint8_t *tmp;                   /* a band's rows */
     size_t tmp_len;
+    bool on_y, on_uv;               /* has a weight for these */
 } IspYdns;
 
 /*
@@ -7900,7 +7901,7 @@ static void isp_ydns_uv_band(void *arg, unsigned i, unsigned n)
 }
 
 /* Whether the YDNS is on and has a weight for any of @p's blocks */
-static bool isp_ydns_setup(IngenicIspState *s, IspYdns *p, bool *y, bool *uv)
+static bool isp_ydns_setup(IngenicIspState *s, IspYdns *p)
 {
     hwaddr base = isp_layout(s)->ydns;
     uint32_t on;
@@ -7923,27 +7924,21 @@ static bool isp_ydns_setup(IngenicIspState *s, IspYdns *p, bool *y, bool *uv)
             seen |= BIT(MIN(p->age[b], 7));
         }
     }
-    *y = *uv = false;
+    p->on_y = p->on_uv = false;
     for (unsigned a = 0; a < 8; a++) {
-        *y |= (on & BIT(0)) && (seen & BIT(a)) && p->wt[a];
-        *uv |= (on & BIT(4)) && (seen & BIT(a)) && p->wt_uv[a];
+        p->on_y |= (on & BIT(0)) && (seen & BIT(a)) && p->wt[a];
+        p->on_uv |= (on & BIT(4)) && (seen & BIT(a)) && p->wt_uv[a];
     }
-    return *y || *uv;
+    return p->on_y || p->on_uv;
 }
 
-/*
- * The YDNS over @p's planes into its others; false where it changes nothing,
- * the others then not written
- */
-static bool isp_ydns(IngenicIspState *s, IspYdns *p)
+/* The YDNS over @p's planes into its others, as isp_ydns_setup() left it */
+static void isp_ydns_run(IngenicIspState *s, IspYdns *p)
 {
     size_t n = (size_t)p->w * p->h;
     unsigned bands = n < MDNS_BAND_PIXELS ? 1 : isp_nbands(s);
-    bool y, uv;
+    bool y = p->on_y, uv = p->on_uv;
 
-    if (!isp_ydns_setup(s, p, &y, &uv)) {
-        return false;
-    }
     p->tmp_len = (size_t)p->w * 9 + 64;
     p->tmp = isp_mdns_work(s, 18, p->tmp_len * bands);
     p->share = uv ? isp_mdns_work(s, 19, n / 2) : NULL;
@@ -7962,7 +7957,44 @@ static bool isp_ydns(IngenicIspState *s, IspYdns *p)
     } else {
         isp_copy(s, p->ouv, p->uv, n / 2);
     }
+}
+
+/* The same at once; false where it changes nothing, the others not written */
+static bool isp_ydns(IngenicIspState *s, IspYdns *p)
+{
+    if (!isp_ydns_setup(s, p)) {
+        return false;
+    }
+    isp_ydns_run(s, p);
     return true;
+}
+
+static void isp_ydns_drop(IngenicIspState *s)
+{
+    if (s->ydns_due) {
+        g_free((void *)s->ydns_due->age);
+        g_clear_pointer(&s->ydns_due, g_free);
+    }
+}
+
+/*
+ * The YDNS of the frame in s->mdns_out, if still to be done: nothing in the
+ * guest sees it on a frame no channel takes, and on a busy host most are so
+ */
+static void isp_ydns_take(IngenicIspState *s)
+{
+    IspYdns *p = s->ydns_due;
+    size_t n;
+
+    if (!p) {
+        return;
+    }
+    n = (size_t)p->w * p->h;
+    p->oy = isp_mdns_work(s, 21, n * 3 / 2);
+    p->ouv = p->oy + n;
+    isp_ydns_run(s, p);
+    s->mdns_out = p->oy;
+    isp_ydns_drop(s);
 }
 
 /* This frame through the MDNS, kept for the channels to scale from */
@@ -8010,6 +8042,7 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     int prev_input = s->mdns_input;
 
     s->mdns_input = -1;
+    isp_ydns_drop(s);
     if (!m) {
         return;
     }
@@ -8204,16 +8237,15 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     s->mdns_pic_rec = filt;
     s->mdns_out = through ? cur : s->mdns_pic;
     if (isp_layout(s)->ydns) {
-        /* its own copy: the reducer's stays its reference */
-        uint8_t *out = isp_mdns_work(s, 21, n * 3 / 2);
+        /* into a copy, the reducer's stays its reference: isp_ydns_take() */
         IspYdns p = {
             .w = w, .h = h, .y = s->mdns_out, .uv = s->mdns_out + n,
-            .oy = out, .ouv = out + n, .age = age, .bw = bw, .bh = bh,
-            .bsz = bsz, .gx = gx, .gy = gy,
+            .age = age, .bw = bw, .bh = bh, .bsz = bsz, .gx = gx, .gy = gy,
         };
 
-        if (isp_ydns(s, &p)) {
-            s->mdns_out = out;
+        if (isp_ydns_setup(s, &p)) {
+            s->ydns_due = g_memdup2(&p, sizeof(p));
+            age = NULL;
         }
     }
     s->mdns_w = w;
@@ -8233,6 +8265,7 @@ static void isp_scene(IngenicIspState *s, unsigned pipe, int ch,
         s->mdns_frame == frame) {
         size_t n = (size_t)w * h;
 
+        isp_ydns_take(s);
         if (w != s->mdns_w || h != s->mdns_h) {
             isp_scale(s, pipe, ch, s->mdns_out, s->mdns_w, s->mdns_h, w, h,
                       luma, uv);
@@ -9047,6 +9080,8 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
             isp_tap_chan(s, p, n, sensor, nv12, w, h, cx, cy, cw, ch_h);
             ingenic_frame_tap_done(&s->tap);
         }
+        /* here, and not as the encoder renders it, with the BQL held */
+        isp_ydns_take(s);
         s->ivdc_input = sensor->input;
         s->ivdc_sent[extract32(y, 25, 2)] = sensor->input;
         s->ivdc_frame_no[extract32(y, 25, 2)] = frame;
@@ -15540,6 +15575,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     g_clear_pointer(&s->mdns_pic, g_free);
     s->mdns_pic_len = 0;
     s->mdns_out = NULL;
+    isp_ydns_drop(s);
     for (unsigned k = 0; k < ARRAY_SIZE(s->pic); k++) {
         g_clear_pointer(&s->pic[k].own, g_free);
         s->pic[k].buf = NULL;

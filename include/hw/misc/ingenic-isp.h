@@ -310,6 +310,7 @@ struct IngenicIspState {
     const uint8_t *mdns_out;            /* what the channels take: that, or */
                                         /* a coded reference's frame */
     uint32_t mdns_w, mdns_h, mdns_frame;
+    struct IspYdns *ydns_due;           /* to run once a channel takes it */
     void *mdns_work[25];                /* its scratch, kept; 7 and 8 */
     size_t mdns_work_len[25];           /* the luma of the frames before */
     uint64_t mdns_post_key;             /* its last filtered frame's */
