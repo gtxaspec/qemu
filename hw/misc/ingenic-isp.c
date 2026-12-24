@@ -929,6 +929,8 @@ static const IngenicIspResetVal ingenic_t23_isp_reset[] = {
     { 0x002c8, 0x00400040 }, { 0x002cc, 0x00000100 },
     { 0x002d4, 0x0000000c }, { 0x002d8, 0x00ffffff },
     { 0x002e0, 0x00000100 }, { 0x002e4, 0x00400040 },
+    { 0x0d174, 0x80008080 }, { 0x0d274, 0x80008080 },
+    { 0x0d374, 0x80008080 },
 };
 
 /*
@@ -955,6 +957,8 @@ static const IngenicIspResetVal ingenic_t32_raw_reset[] = {
 static const IngenicIspResetVal ingenic_t32_isp_reset[] = {
     { 0x0d000, 0x24041703 }, { 0x0d004, 0x24041928 },
     { 0x0d044, 0x00000780 }, { 0x0d04c, 0x00000780 },
+    { 0xf0174, 0x80008080 }, { 0xf0274, 0x80008080 },
+    { 0xf0374, 0x80008080 },
 };
 
 /* The words of those two windows a write changes: the rest read as they did */
@@ -1596,9 +1600,11 @@ typedef struct IngenicIspCoef {
                                     /* data at +4 */
     hwaddr mode;                    /* bit channel + 4 * axis: fixed */
                                     /* weights, the table's first taps */
-    hwaddr level;                   /* per channel, 8 apart: a byte per */
-                                    /* axis, 128: the table in full, */
-                                    /* less: blended towards a box */
+    hwaddr level;                   /* per channel, the low byte: 128: the */
+                                    /* table in full, less: blended */
+                                    /* towards a box */
+    hwaddr level_step;              /* the channels', else 8 */
+    bool level_unit;                /* works on a channel at 1:1 too */
 } IngenicIspCoef;
 
 #define COEF_RAM_PHASES     33
@@ -1612,13 +1618,15 @@ static const IngenicIspCoef ingenic_t41_isp_coef = {
 
 static const IngenicIspCoef ingenic_t32_isp_coef = {
     .taps = 6, .ncoef = 25,
-    .lin = { { 0xf0870, 0xf0820 }, { 0xf0910, 0xf08c0 },
-             { 0xf09b0, 0xf0960 } },
+    .lin = { { 0xf0820, 0xf0870 }, { 0xf08c0, 0xf0910 },
+             { 0xf0960, 0xf09b0 } },
+    .mode = 0xf004c, .level = 0xf0174, .level_step = 0x100, .level_unit = true,
 };
 
 static const IngenicIspCoef ingenic_t23_isp_coef = {
     .taps = 4, .ncoef = 17,
     .lin = { { 0xd800, 0xd830 }, { 0xd860, 0xd890 }, { 0xd8c0, 0xd8f0 } },
+    .mode = 0xd04c, .level = 0xd174, .level_step = 0x100, .level_unit = true,
 };
 
 struct IngenicIspLayout {
@@ -4417,6 +4425,8 @@ typedef struct IspCoefCol {
                                     /* this one, or 0 */
     int lv;                         /* the level to blend with the box */
                                     /* weights in wb, or -1: none */
+    unsigned nt;                    /* its own number of taps, or 0 */
+    bool pairs;                     /* k0 is a luma column, two to a pair */
     bool flat;                      /* four taps alike are that pixel */
     int16_t w[COEF_MAXT];
     int16_t wb[COEF_MAXT];
@@ -4468,6 +4478,8 @@ static void isp_coef_col_copy(IspCoefCol *c, unsigned taps, unsigned shift)
     c->copy = -1;
     c->box = 0;
     c->lv = -1;
+    c->nt = 0;
+    c->pairs = false;
     c->flat = false;
     for (unsigned t = 0; t < taps; t++) {
         if (c->w[t]) {
@@ -4597,8 +4609,16 @@ static void isp_coef_blend_row(uint8_t *o, const IspCoefCol *col,
             acc += rows[t][x] * col->w[t];
             accb += rows[t][x] * col->wb[t];
         }
+        accb >>= shift;
+        if (nt == 6) {
+            /* a T32's box: two halves, each to a quarter */
+            int a = rows[0][x] * 5 + rows[1][x] * 5 + rows[2][x] * 6;
+            int b = rows[3][x] * 6 + rows[4][x] * 5 + rows[5][x] * 5;
+
+            accb = (((a + 2) >> 2) + ((b + 2) >> 2) + 4) >> 3;
+        }
         o[x] = isp_poly_clamp((col->lv * (acc >> shift) +
-                               (128 - col->lv) * (accb >> shift) + 64) >> 7);
+                               (128 - col->lv) * accb + 64) >> 7);
     }
 }
 
@@ -4611,8 +4631,11 @@ void isp_coef_pass_row(uint8_t *o, const IspCoefCol *col, const uint8_t *src,
     const uint8_t *rows[COEF_MAXT] = { };
 
     if (col->lv >= 0) {
+        nt = col->nt ?: nt;
         for (unsigned t = 0; t < nt; t++) {
-            rows[t] = src + (size_t)isp_coef_clamp(col->k0 + t, n) * stride;
+            int k = (col->k0 + (int)t) >> col->pairs;
+
+            rows[t] = src + (size_t)isp_coef_clamp(k, n) * stride;
         }
         isp_coef_blend_row(o, col, rows, len, nt, shift);
         return;
@@ -7234,9 +7257,13 @@ static bool isp_chan_win(IngenicIspState *s, unsigned n, uint32_t *x,
  * frame at levels 0, 16, 32, 48, 64, 80, 96, 112 and 127, channel 0 at
  * 2:1). Edge samples are repeated.
  * The T23's rules are the T41's, bit exact on a T23N (sc2336, 1920x1080,
- * luma only) at 2:3, 3:4, 4:5 and 5:6; its ratio registers round down. The
- * T32's registers and taps come from its driver with the T41's rules
- * assumed: nothing was measured on it.
+ * luma and chroma) from 1840x1000 to 400x304; its ratio registers round
+ * down. So are the T32's, bit exact on a T32LQ (sc4336p, 2560x1440) from
+ * 1920x1080 to 400x304. On both the level is in each channel's registers and
+ * it and the fixed bits work at 1:1 too: bit exact on the T23N at levels 0,
+ * 64 and 96, on the T32LQ at 0, 16, 64, 80 and 100, with either fixed bit.
+ * The box of the T32's six taps weighs them 5 5 6 6 5 5 in two halves (see
+ * isp_coef_blend_row()).
  */
 static int isp_coef_sext(uint32_t v)
 {
@@ -7258,6 +7285,28 @@ static bool isp_coef_table(IngenicIspState *s, unsigned n, unsigned axis,
     return any;
 }
 
+/* Whether an axis takes the table's first taps at every phase */
+static bool isp_coef_fixed(IngenicIspState *s, unsigned n, unsigned axis)
+{
+    const IngenicIspCoef *cf = isp_layout(s)->coef;
+
+    return R(cf->mode) & BIT(n + 4 * axis);
+}
+
+/*
+ * A channel's level, of both axes. The next byte is another for a few pixels
+ * at strong edges, on a T32LQ past a threshold in bits 24:16; the drivers
+ * write the two alike and the model leaves it out. A word of 0 is a T23's or
+ * T32's from a snapshot without it: the drivers keep the reset's bit 31.
+ */
+static uint32_t isp_coef_level(IngenicIspState *s, unsigned n)
+{
+    const IngenicIspCoef *cf = isp_layout(s)->coef;
+    uint32_t v = R(cf->level + (cf->level_step ?: 8) * n);
+
+    return cf->level_unit && !v ? 128 : MIN(v & 0xff, 128);
+}
+
 /* One axis's columns, false if the guest has not given channel @n its table */
 static bool isp_coef_cols(IngenicIspState *s, unsigned n, unsigned axis,
                           uint32_t nout, uint64_t step, IspCoefCol *cols)
@@ -7265,10 +7314,10 @@ static bool isp_coef_cols(IngenicIspState *s, unsigned n, unsigned axis,
     const IngenicIspCoef *cf = isp_layout(s)->coef;
     int16_t tab[33] = {};
     const int16_t *ram = s->msca_ram + axis * COEF_RAM_PHASES * 8;
-    bool use_ram = !cf->lin[n][0], fixed = false;
+    bool use_ram = !cf->lin[n][0], fixed;
     unsigned taps = cf->taps, stride = use_ram ? 64 : 8, sh = use_ram ? 8 : 11;
     int j0 = 1 - (int)taps / 2;
-    uint32_t level = 128;
+    uint32_t level;
 
     if (use_ram) {
         if (!cf->ram || s->msca_ram_n[axis] < COEF_RAM_WORDS) {
@@ -7277,12 +7326,8 @@ static bool isp_coef_cols(IngenicIspState *s, unsigned n, unsigned axis,
     } else if (!isp_coef_table(s, n, axis, tab)) {
         return false;
     }
-    if (cf->mode) {
-        fixed = R(cf->mode) & BIT(n + 4 * axis);
-    }
-    if (cf->level) {
-        level = MIN((R(cf->level + 8 * n) >> (8 * axis)) & 0xff, 128);
-    }
+    fixed = isp_coef_fixed(s, n, axis);
+    level = isp_coef_level(s, n);
     for (uint32_t x = 0; x < nout; x++) {
         uint64_t pos = (uint64_t)x * step;
         unsigned ph = ((pos & 0x3fff) + 16 + (1 << (sh - 1))) >> sh;
@@ -7331,6 +7376,12 @@ static void isp_coef_chroma_cols(const IspCoefCol *luma, uint32_t nluma,
         }
         isp_coef_col_copy(c, taps / 2 + 1, 11);
         c->lv = l->lv;
+        if (c->lv >= 0 && taps == 6) {
+            c->k0 = l->k0;
+            c->pairs = true;
+            c->nt = taps;
+            memcpy(c->w, l->w, sizeof(c->w));
+        }
     }
 }
 
@@ -7371,7 +7422,9 @@ static IspCoefPlan *isp_coef_plan(IngenicIspState *s, unsigned n,
     }
     sx = sx ?: (((uint64_t)cw << 14) + (l->ratio_floor ? 0 : w / 2)) / w;
     sy = sy ?: (((uint64_t)chh << 14) + (l->ratio_floor ? 0 : h / 2)) / h;
-    if (sx == 0x4000 && sy == 0x4000) {
+    if (sx == 0x4000 && sy == 0x4000 && !(l->coef->level_unit &&
+        (isp_coef_level(s, n) < 128 || isp_coef_fixed(s, n, 0) ||
+         isp_coef_fixed(s, n, 1)))) {
         return NULL;
     }
     pl = g_new0(IspCoefPlan, 1);

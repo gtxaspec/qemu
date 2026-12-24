@@ -45,7 +45,7 @@ typedef struct Part {
     uint32_t step_v, step_h, step_ch;   /* 0: not given, sizes */
     unsigned taps, ncoef;
     uint32_t lin[MAXN][2];      /* 0: the T41's RAM ports at ram */
-    uint32_t ram, mode, level;
+    uint32_t ram, mode, level, level_step;
     uint32_t first_ms;
 } Part;
 
@@ -57,7 +57,8 @@ static const Part t41 = {
     .step_v = 0xf071c, .step_h = 0xf0728, .step_ch = 4,
     .taps = 8, .ncoef = 33,
     .lin = { { 0xf0740, 0xf0790 }, { 0, 0 }, { 0xf0840, 0xf0890 } },
-    .ram = 0xf1100, .mode = 0xf0028, .level = 0xf0708, .first_ms = 135,
+    .ram = 0xf1100, .mode = 0xf0028, .level = 0xf0708, .level_step = 8,
+    .first_ms = 135,
 };
 
 static const Part t40 = {
@@ -92,8 +93,9 @@ static const Part t32 = {
     .vic_start = 0x80010,
     .step_v = 0xf0110, .step_h = 0xf0114, .step_ch = 0x100,
     .taps = 6, .ncoef = 25,
-    .lin = { { 0xf0870, 0xf0820 }, { 0xf0910, 0xf08c0 },
-             { 0xf09b0, 0xf0960 } },
+    .lin = { { 0xf0820, 0xf0870 }, { 0xf08c0, 0xf0910 },
+             { 0xf0960, 0xf09b0 } },
+    .mode = 0xf004c, .level = 0xf0174, .level_step = 0x100,
 };
 
 static const Part t23 = {
@@ -104,6 +106,7 @@ static const Part t23 = {
     .step_v = 0xd110, .step_h = 0xd114, .step_ch = 0x100,
     .taps = 4, .ncoef = 17,
     .lin = { { 0xd800, 0xd830 }, { 0xd860, 0xd890 }, { 0xd8c0, 0xd8f0 } },
+    .mode = 0xd04c, .level = 0xd174, .level_step = 0x100,
 };
 
 /*
@@ -206,6 +209,21 @@ static uint8_t clamp8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
+/* The box of a level: a T32's six taps in two halves, each to a quarter */
+static int box(const Part *p, const int *v)
+{
+    int acc = 1024;
+
+    if (p->taps == 6) {
+        return (((5 * v[0] + 5 * v[1] + 6 * v[2] + 2) >> 2) +
+                ((6 * v[3] + 5 * v[4] + 5 * v[5] + 2) >> 2) + 4) >> 3;
+    }
+    for (unsigned t = 0; t < p->taps; t++) {
+        acc += v[t] * (2048 / (int)p->taps);
+    }
+    return acc >> 11;
+}
+
 /*
  * A plane of @nc interleaved components, @sw x @sh with a stride of @stride,
  * to @dw x @dh: vertical pass, rounded to 8 bits, then horizontal. @half
@@ -227,18 +245,17 @@ static void scale(const Part *p, unsigned ch, const uint8_t *src, unsigned sw,
         const Col *c = &vc[half ? 2 * y : y];
 
         for (unsigned x = 0; x < sw * nc; x++) {
-            int acc = 0, box = 0;
+            int acc = 0, v[8];
 
             for (unsigned t = 0; t < p->taps; t++) {
                 int r = half ? (c->k0 + (int)t) >> 1 : c->k0 + (int)t;
-                int v = src[CLAMP(r, 0, (int)sh - 1) * stride + x];
 
-                acc += v * c->w[t];
-                box += v * (2048 / (int)p->taps);
+                v[t] = src[CLAMP(r, 0, (int)sh - 1) * stride + x];
+                acc += v[t] * c->w[t];
             }
             acc = (acc + 1024) >> 11;
             if (blend) {
-                acc = (lv * acc + (128 - lv) * ((box + 1024) >> 11) + 64) >> 7;
+                acc = (lv * acc + (128 - lv) * box(p, v) + 64) >> 7;
             }
             tmp[y * sw * nc + x] = clamp8(acc);
         }
@@ -248,21 +265,18 @@ static void scale(const Part *p, unsigned ch, const uint8_t *src, unsigned sw,
             const Col *c = &hc[half ? 2 * x : x];
 
             for (unsigned k = 0; k < nc; k++) {
-                int acc = 0, box = 0;
+                int acc = 0, v[8];
 
                 for (unsigned t = 0; t < p->taps; t++) {
                     int r = half ? (c->k0 + (int)t) >> 1 : c->k0 + (int)t;
-                    int v;
 
                     r = CLAMP(r, 0, (int)sw - 1);
-                    v = tmp[y * sw * nc + r * nc + k];
-                    acc += v * c->w[t];
-                    box += v * (2048 / (int)p->taps);
+                    v[t] = tmp[y * sw * nc + r * nc + k];
+                    acc += v[t] * c->w[t];
                 }
                 acc = (acc + 1024) >> 11;
                 if (blend) {
-                    acc = (lv * acc + (128 - lv) * ((box + 1024) >> 11) +
-                           64) >> 7;
+                    acc = (lv * acc + (128 - lv) * box(p, v) + 64) >> 7;
                 }
                 dst[y * dstride + x * nc + k] = clamp8(acc);
             }
@@ -514,7 +528,8 @@ static void test_scale(const Part *p, unsigned ch, unsigned ow, unsigned oh,
         qtest_writel(qts, ISP + p->mode, 0x11 << ch);
     }
     if (flags & LEVEL) {
-        qtest_writel(qts, ISP + p->level + ch * 8, lv * 0x101);
+        qtest_writel(qts, ISP + p->level + ch * p->level_step,
+                     0x80000000 | lv * 0x101);
     }
     if (p->step_v) {
         qtest_writel(qts, ISP + p->step_v + ch * p->step_ch, sy);
@@ -573,6 +588,10 @@ static const Case cases[] = {
     { &t21, 1, 40, 22 }, { &t21, 1, 32, 16 },
     { &t31, 1, 96, 48 }, { &t31, 1, 106, 54 }, { &t31, 1, 128, 32 },
     { &t31, 1, 64, 32 }, { &t31, 1, 40, 22 },
+    { &t23, 1, 96, 48, LEVEL, 64 }, { &t23, 1, 66, 38, FIXED },
+    { &t23, 1, FW, FH, LEVEL, 96 }, { &t32, 1, 128, 48 },
+    { &t32, 1, 96, 48, LEVEL, 0 }, { &t32, 2, 66, 38, LEVEL, 100 },
+    { &t32, 1, 66, 38, FIXED }, { &t32, 1, FW, FH, LEVEL, 32 },
 };
 
 static void test_case(const void *data)
