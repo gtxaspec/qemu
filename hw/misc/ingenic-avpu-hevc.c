@@ -3392,7 +3392,9 @@ static int64_t hevc_rd_decide(HevcSplit *s, int x0, int y0, int log2,
     HevcCand *cd = &s->n[k].cd;
     bool inside = x0 + n <= e->w && y0 + n <= e->h;
     int64_t j_leaf = INT64_MAX, j_split = 0;
-    uint8_t save[3][32 * 32];
+    int st = e->w;
+    uint8_t *out = s->a->out[0] + (size_t)y0 * st + x0;
+    uint8_t save[32 * 32];
 
     if (inside) {
         int qp = hevc_cu_qp(e, x0, y0, log2);
@@ -3401,14 +3403,6 @@ static int64_t hevc_rd_decide(HevcSplit *s, int x0, int y0, int log2,
         j_leaf = ((int64_t)hevc_ssd_luma(e, x0, y0, n, s->a->out[0]) << 8) +
                  ((int64_t)rd_lambda[MIN(MAX(qp, 0), 51)] * rd_bits(cd) *
                   (e->pic->el200_i ? HEVC_EL200_I_LAMBDA : 100) / 100 >> 4);
-        for (int i = 0; i < 1 && log2 > LOG2_MIN_CB; i++) {
-            int sub = i ? 2 : 1, m = n / sub, st = e->w / sub;
-
-            for (int y = 0; y < m; y++) {
-                memcpy(save[i] + y * m, s->a->out[i] +
-                       (y0 / sub + y) * st + x0 / sub, m);
-            }
-        }
     }
     if (log2 == LOG2_MIN_CB) {
         if (inside && cd->nxn) {
@@ -3420,6 +3414,9 @@ static int64_t hevc_rd_decide(HevcSplit *s, int x0, int y0, int log2,
         /* nothing coded: a block as flat as this is whole */
         *sp = 0;
         return j_leaf;
+    }
+    for (int y = 0; inside && y < n; y++) {
+        memcpy(save + y * n, out + y * st, n);
     }
     for (int i = 0; i < 4; i++) {
         int x = x0 + (i & 1) * n / 2, y = y0 + (i >> 1) * n / 2;
@@ -3441,15 +3438,8 @@ static int64_t hevc_rd_decide(HevcSplit *s, int x0, int y0, int log2,
         }
     }
     *sp = !inside || j_split < j_leaf;
-    if (!*sp) {
-        for (int i = 0; i < 1; i++) {
-            int sub = i ? 2 : 1, m = n / sub, st = e->w / sub;
-
-            for (int y = 0; y < m; y++) {
-                memcpy(s->a->out[i] + (y0 / sub + y) * st + x0 / sub,
-                       save[i] + y * m, m);
-            }
-        }
+    for (int y = 0; !*sp && y < n; y++) {
+        memcpy(out + y * st, save + y * n, n);
     }
     return *sp ? j_split : j_leaf;
 }
