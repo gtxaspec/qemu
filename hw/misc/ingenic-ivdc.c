@@ -66,6 +66,13 @@
  * The ISP also holds its next frame while the Helix codes one
  * (ingenic_isp_ivdc_coding()).
  *
+ * With the T32's HERA in silicon-time the lines keep the sensor's time: a
+ * frame's come after the vertical blank, not with the last one's other
+ * channels, at the sensor's line rate and whether an encoder has taken it or
+ * not, up to what the ring holds. The blank is when the other channels'
+ * encoder thread gets its job in: on a T32LQ (1440 of 1500 lines) channel
+ * 1's done came 1.25 to 1.36 ms before the next frame's start.
+ *
  * Writing 0x0 with bit 0 or 1 set resets the block, done at once. 0x40
  * enables the status bits, writing ones to 0x54 clears them. The
  * encoders' drivers write sensor << 8 | 1 to 0x70 or 0x88 before a job
@@ -127,6 +134,7 @@
 #include "migration/vmstate.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/ingenic-ivdc.h"
+#include "hw/sensor/image-sensor.h"
 #include "trace.h"
 
 #define IVDC_CTRL           0x000
@@ -166,6 +174,7 @@
 #define IVDC_VPU_LAG        15
 #define IVDC_PERIOD_NS      (NANOSECONDS_PER_SECOND / 25)
 #define IVDC_HOLD_NS        (50 * SCALE_MS)
+#define IVDC_WAIT_NS        (200 * SCALE_MS)    /* a job for its frame */
 
 enum { FRAME_NONE, FRAME_LIVE, FRAME_DROPPED, FRAME_DONE };
 
@@ -254,6 +263,12 @@ static void ivdc_note_used(IngenicIvdcState *s, uint32_t y, uint32_t uv)
 
     R(IVDC_MAX_LINE) = MAX(extract32(v, 16, 15), uv) << 16 |
                        MAX(extract32(v, 0, 15), y);
+}
+
+/* VPU0 is a HERA whose jobs end with the ISP's lines, not with the host's */
+static bool ivdc_paced(IngenicIvdcState *s)
+{
+    return s->hera && s->hera->silicon_time;
 }
 
 static bool ivdc_taken(IngenicIvdcState *s)
@@ -446,8 +461,17 @@ static void ivdc_take(IngenicIvdcState *s, unsigned v, int64_t now)
     uint32_t y, uv;
 
     if (s->held) {
-        /* the lines the RAM held went before; the rest go from now */
-        s->start = now - (int64_t)ivdc_isp_lines(s, now) * s->line_ns;
+        /*
+         * The lines the RAM held went before; the rest go from now. Before
+         * an encoder that keeps the ISP's pace the ring's did too.
+         */
+        uint32_t went = ivdc_paced(s) ?
+                        MIN(ivdc_sent_lines(s, now), ivdc_overflow_line(s)) :
+                        ivdc_isp_lines(s, now);
+
+        if (!ivdc_paced(s) || went < ivdc_sent_lines(s, now)) {
+            s->start = now - (int64_t)went * s->line_ns;
+        }
         s->held = false;
     }
     trace_ingenic_ivdc_take(v, s->sensor, ivdc_isp_lines(s, now));
@@ -457,6 +481,10 @@ static void ivdc_take(IngenicIvdcState *s, unsigned v, int64_t now)
         ivdc_note_used(s, y, uv);
     }
     s->taken[v] = now;
+    if (!v && ivdc_paced(s)) {
+        ingenic_hera_ivdc_frame(s->hera, ivdc_line_time(s, s->lines),
+                                s->line_ns);
+    }
     s->pending &= ~INT_DDR_UV_OVF;
     s->pending |= INT_VPU_HALF(v) | INT_VPU_END(v) | INT_FRM_DONE;
 }
@@ -477,21 +505,48 @@ static void ivdc_vpu_start(IngenicIvdcState *s, unsigned v, uint32_t sensor)
         ivdc_name_taken(s, v, sensor);
         s->queued[v] = 1;
         s->want[v] = sensor;
+        if (!v && ivdc_paced(s)) {
+            ingenic_hera_ivdc_frame(s->hera, now + IVDC_WAIT_NS, 0);
+        }
     } else if (s->queued[v] < INGENIC_IVDC_SENSORS) {
         s->queued[v]++;
     }
 }
 
-static void ivdc_frame_in(void *opaque, int n, int level)
+/*
+ * Sensor @n's lines, the time of one in a frame of @s->period, and, where the
+ * encoder keeps the ISP's pace, the vertical blank between two frames
+ */
+static uint32_t ivdc_frame_lines(IngenicIvdcState *s, int n, int64_t *line_ns,
+                                 int64_t *blank)
 {
-    IngenicIvdcState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t period = now - s->began;
-    bool several = s->sensor != n;
+    ImageSensorState *sensor = ivdc_paced(s) ? image_sensor_find(n) : NULL;
+    uint32_t rate = 0, lines;
+    int64_t frame;
 
-    if (!level) {
-        return;
+    s->sensor = n;
+    lines = MAX(extract32(ivdc_sensor_reg(s, IVDC_ISP_SIZE, 0x00), 16, 12), 1);
+    if (sensor) {
+        rate = image_sensor_line_rate(sensor, IMAGE_SENSOR_PART_T32);
     }
+    if (!rate) {
+        *line_ns = MAX(s->period * 3 / 4 / lines, 1);
+        *blank = 0;
+        return lines;
+    }
+    /* the sensor's own times: the model's frames come late on a busy host */
+    frame = image_sensor_frame_ns(sensor, IMAGE_SENSOR_PART_T32);
+    *line_ns = MAX(MIN(NANOSECONDS_PER_SECOND / rate, frame / lines), 1);
+    *blank = MIN(frame - lines * *line_ns, frame / 8);
+    return lines;
+}
+
+static void ivdc_frame_start(IngenicIvdcState *s, int n, int64_t now)
+{
+    bool several = s->sensor != n;
+    int64_t blank;
+
+    s->coming = false;
     ivdc_run(s, now);
     if (s->state == FRAME_LIVE) {
         if (ivdc_taken(s)) {
@@ -503,21 +558,15 @@ static void ivdc_frame_in(void *opaque, int n, int level)
     if (s->state == FRAME_DONE) {
         s->frames++;
     }
-    if (s->state == FRAME_NONE || period < SCALE_MS ||
-        period > NANOSECONDS_PER_SECOND) {
-        period = IVDC_PERIOD_NS;
-    }
-    s->sensor = n;
-    s->start = s->began = now;
-    s->lines = MAX(extract32(ivdc_sensor_reg(s, IVDC_ISP_SIZE, 0x00), 16, 12),
-                   1);
-    trace_ingenic_ivdc_frame(n, s->lines, period / 1000);
-    s->line_ns = MAX(period * 3 / 4 / s->lines, 1);
+    s->lines = ivdc_frame_lines(s, n, &s->line_ns, &blank);
+    s->start = now;
+    trace_ingenic_ivdc_frame(n, s->lines, s->period / 1000);
     s->state = FRAME_LIVE;
     s->held = s->hold_lines;
     /* with one sensor an untaken frame must not delay the next */
-    s->held_until = now + (s->match && !several ? period * 7 / 8 :
-                           MAX(period, IVDC_HOLD_NS));
+    s->held_until = s->match && !several ?
+                    s->began + s->period * 7 / 8 :
+                    now + MAX(s->period, IVDC_HOLD_NS);
     s->taken[0] = s->taken[1] = -1;
     s->pending = INT_ISP_HALF | INT_DDR_UV_OVF;
     R(IVDC_SENSOR) = n;
@@ -529,6 +578,49 @@ static void ivdc_frame_in(void *opaque, int n, int level)
         }
     }
     ivdc_run(s, now);
+}
+
+static void ivdc_start_timer(void *opaque)
+{
+    IngenicIvdcState *s = opaque;
+
+    if (s->coming) {
+        ivdc_frame_start(s, s->coming_sensor,
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+static void ivdc_frame_in(void *opaque, int n, int level)
+{
+    IngenicIvdcState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t line_ns, blank;
+    uint32_t last = s->sensor;
+
+    if (!level) {
+        return;
+    }
+    if (s->coming) {
+        timer_del(s->start_timer);
+        ivdc_frame_start(s, s->coming_sensor, now);
+        last = s->sensor;
+    }
+    s->period = now - s->began;
+    if (s->state == FRAME_NONE || s->period < SCALE_MS ||
+        s->period > NANOSECONDS_PER_SECOND) {
+        s->period = IVDC_PERIOD_NS;
+    }
+    s->began = now;
+    if (s->state != FRAME_NONE && last == n) {
+        ivdc_frame_lines(s, n, &line_ns, &blank);
+        if (blank > 0) {
+            s->coming = true;
+            s->coming_sensor = n;
+            timer_mod(s->start_timer, now + blank);
+            return;
+        }
+    }
+    ivdc_frame_start(s, n, now);
 }
 
 static uint64_t ingenic_ivdc_read(void *opaque, hwaddr addr, unsigned size)
@@ -597,6 +689,8 @@ static uint64_t ingenic_ivdc_read(void *opaque, hwaddr addr, unsigned size)
 static void ivdc_reset(IngenicIvdcState *s)
 {
     timer_del(s->timer);
+    timer_del(s->start_timer);
+    s->coming = false;
     s->pair_next = 0;
     s->state = FRAME_NONE;
     s->held = false;
@@ -722,11 +816,12 @@ static void ingenic_ivdc_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), s->taken_by, "taken",
                              2 * INGENIC_IVDC_SENSORS);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ivdc_timer, s);
+    s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ivdc_start_timer, s);
 }
 
 static const VMStateDescription vmstate_ingenic_ivdc = {
     .name = TYPE_INGENIC_IVDC,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicIvdcState, INGENIC_IVDC_IOSIZE / 4),
@@ -751,6 +846,10 @@ static const VMStateDescription vmstate_ingenic_ivdc = {
         VMSTATE_UINT32_V(line_ev_lines, IngenicIvdcState, 3),
         VMSTATE_UINT32_ARRAY_V(want, IngenicIvdcState, 2, 4),
         VMSTATE_BOOL_V(gated, IngenicIvdcState, 5),
+        VMSTATE_INT64_V(period, IngenicIvdcState, 6),
+        VMSTATE_BOOL_V(coming, IngenicIvdcState, 6),
+        VMSTATE_UINT32_V(coming_sensor, IngenicIvdcState, 6),
+        VMSTATE_TIMER_PTR_V(start_timer, IngenicIvdcState, 6),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -760,6 +859,8 @@ static const Property ingenic_ivdc_props[] = {
     DEFINE_PROP_BOOL("line-event", IngenicIvdcState, line_event, false),
     DEFINE_PROP_BOOL("sensor-match", IngenicIvdcState, match, false),
     DEFINE_PROP_BOOL("sid-fifo", IngenicIvdcState, sid_fifo, false),
+    DEFINE_PROP_LINK("hera", IngenicIvdcState, hera, TYPE_INGENIC_HERA,
+                     IngenicHeraState *),
 };
 
 static void ingenic_ivdc_class_init(ObjectClass *oc, const void *data)

@@ -57,6 +57,11 @@
  * 0x28; 0x30 clears them. Writing 0x0 with bit 31 resets it, which the 2.2
  * driver polls 0x0 back to 0 for.
  *
+ * With "silicon-time" (the T32's) a job ends no sooner than the part's: see
+ * HERA_MB_NS and ingenic_hera_ivdc_frame(). HERA codes one job at a time and
+ * the driver queues the rest, so a main over IVDC keeps the other channels'
+ * waiting until the frame is in.
+ *
  * Not modelled: motion search (inter blocks do not move), the QP
  * generator (one QP per picture), the CABAC start states the list loads,
  * and the statistics libimp's rate control reads back, which stay 0: a
@@ -113,6 +118,15 @@
  * 20 KB) with its coding blocks to 32x32, 16x16 and 8x8
  */
 #define HERA_ROUND_SLOPE    2
+
+/*
+ * silicon-time: a T32LQ's H.264 jobs at a VPU clock of 396 MHz, by its
+ * driver's start and end: 2560x1440 24.3 ms, 640x360 1.62, 320x180 0.49.
+ * H.265 was not timed.
+ */
+#define HERA_JOB_NS         (100 * SCALE_US)
+#define HERA_MB_NS          1690
+#define HERA_IVDC_LAG       55
 
 #define CL_VLD              BIT(31)
 #define CL_TERM             BIT(30)
@@ -210,6 +224,9 @@ struct IngenicHeraJob {
     bool ok;
     uint32_t sent, half;        /* the stream out so far, the next half */
     bool kept;                  /* no reconstruction address: refs */
+    bool ivdc;                  /* its source comes over IVDC */
+    int64_t due;                /* silicon-time: when the core is done */
+    bool held;                  /* coded, waits for that */
     uint32_t key;               /* refs' key, the channel's ring */
     uint8_t *cap;               /* the source, captured: see "capture" */
 };
@@ -586,6 +603,7 @@ static void hera_send(IngenicHeraState *s)
     uint32_t size = R(EMC_BSFULL_SIZE) * KiB, len = j->data->len;
     bool sections = R(EMC_BSFULL_EN) && size;
 
+    j->held = false;
     if (!sections) {
         address_space_write(&address_space_memory, R(EMC_BS0),
                             MEMTXATTRS_UNSPECIFIED, j->data->data + j->sent,
@@ -800,7 +818,40 @@ static void hera_done(void *opaque, int ret)
         ingenic_enc_capture(&s->capture, "hera", "bin", j->data->data,
                             j->data->len, j->cap, j->w, j->h, info);
     }
+    if (s->silicon_time) {
+        /* the host is done; the core, and the jobs behind it, not yet */
+        j->due = MAX(j->due, j->ivdc ? s->ivdc_end : 0);
+        if (j->due > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
+            j->held = true;
+            timer_mod(s->hold, j->due);
+            return;
+        }
+    }
     hera_send(s);
+}
+
+/*
+ * A job over IVDC reads the lines as the ISP sends them. A T32LQ's of 1440
+ * lines ended 1.2 to 1.4 ms, 55 of them, after the last line whether it
+ * started 1 or 9 ms into the frame; one 11 ms late took the core's own time.
+ */
+void ingenic_hera_ivdc_frame(IngenicHeraState *s, int64_t end,
+                             int64_t line_ns)
+{
+    s->ivdc_end = end + HERA_IVDC_LAG * line_ns;
+    if (s->job && s->job->held && s->job->ivdc) {
+        s->job->due = MAX(s->job->due, s->ivdc_end);
+        timer_mod(s->hold, s->job->due);
+    }
+}
+
+static void hera_hold_expire(void *opaque)
+{
+    IngenicHeraState *s = opaque;
+
+    if (s->job && s->job->held) {
+        hera_send(s);
+    }
 }
 
 /* The H.264 settings of the list, or false for a picture the core cannot */
@@ -866,6 +917,8 @@ static void hera_encode(IngenicHeraState *s)
     uint32_t stride;
 
     j->s = s;
+    j->ivdc = R(EFE_RAWY) & IVDC_ADDR;
+    j->due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     j->h264 = R(EFE_EXTRA_CFG0) & EFE_H264;
     j->data = g_byte_array_new();
     j->pic.hevc = !j->h264;
@@ -878,6 +931,10 @@ static void hera_encode(IngenicHeraState *s)
     ok = j->h264 ? hera_h264(s, j) : hera_h265(s, j);
     j->pic.width = j->w;
     j->pic.height = j->h;
+    if (j->h264) {
+        j->due += HERA_JOB_NS + (int64_t)(j->w / 16) * (j->h / 16) *
+                  HERA_MB_NS;
+    }
     s->job = j;
     if (!ok || !j->w || !j->h || j->w % 8 || j->h % 8 ||
         j->w > FRAME_MAX || j->h > FRAME_MAX) {
@@ -1016,11 +1073,15 @@ static void hera_reset(IngenicHeraState *s)
 {
     if (s->job) {
         s->job->s = NULL;           /* its completion just frees it */
-        if (s->job->sent) {         /* already done: it waits for a half */
+        if (s->job->held) {
+            timer_del(s->hold);
+        }
+        if (s->job->sent || s->job->held) { /* done: it waits for a half */
             hera_job_free(s->job);
         }
         s->job = NULL;
     }
+    s->ivdc_end = 0;
     memset(s->regs, 0, INGENIC_HERA_IOSIZE);
 }
 
@@ -1114,13 +1175,14 @@ static void ingenic_hera_finalize(Object *obj)
     for (int i = 0; i < INGENIC_HERA_CODERS; i++) {
         ingenic_avpu_h264_free(s->coders[i]);
     }
+    timer_free(s->hold);
     g_free(s->regs);
     g_hash_table_destroy(s->refs);
 }
 
 static bool hera_encoding(IngenicHeraState *s)
 {
-    return s->job && !s->job->sent;
+    return s->job && !s->job->sent && !s->job->held;
 }
 
 /* A stop lets the encode in flight finish, into RAM not yet saved */
@@ -1130,6 +1192,7 @@ static void hera_vm_change(void *opaque, bool running, RunState state)
 
     if (!running) {
         AIO_WAIT_WHILE(NULL, hera_encoding(s));
+        hera_hold_expire(s);
     }
 }
 
@@ -1141,11 +1204,13 @@ static void ingenic_hera_realize(DeviceState *dev, Error **errp)
         !ingenic_avpu_motion_parse("h265-motion", s->h265_motion, errp)) {
         return;
     }
+    s->hold = timer_new_ns(QEMU_CLOCK_VIRTUAL, hera_hold_expire, s);
     qdev_add_vm_change_state_handler(dev, hera_vm_change, NULL, dev);
 }
 
 static int ingenic_hera_pre_save(void *opaque)
 {
+    hera_hold_expire(opaque);
     if (hera_encoding(opaque)) {
         error_report("ingenic-hera: an encode is still in flight");
         return -EBUSY;
@@ -1280,6 +1345,7 @@ static const Property ingenic_hera_props[] = {
     DEFINE_PROP_UINT32("h264-threads", IngenicHeraState, h264_threads, 1),
     DEFINE_PROP_UINT32("bsfull-overshoot", IngenicHeraState,
                        bsfull_overshoot, 33),
+    DEFINE_PROP_BOOL("silicon-time", IngenicHeraState, silicon_time, false),
     DEFINE_PROP_LINK("isp", IngenicHeraState, isp, TYPE_INGENIC_ISP,
                      IngenicIspState *),
 };

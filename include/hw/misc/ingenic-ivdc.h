@@ -8,6 +8,7 @@
 #define HW_MISC_INGENIC_IVDC_H
 
 #include "hw/core/sysbus.h"
+#include "hw/misc/ingenic-hera.h"
 #include "qom/object.h"
 
 #define TYPE_INGENIC_IVDC "ingenic-ivdc"
@@ -26,11 +27,16 @@ struct IngenicIvdcState {
     qemu_irq waiting;           /* a frame's lines wait for an encoder */
     qemu_irq taken_by[2 * INGENIC_IVDC_SENSORS];   /* VPU v took sensor n's */
     QEMUTimer *timer;
+    IngenicHeraState *hera;     /* told each frame VPU0 takes */
 
     uint32_t regs[INGENIC_IVDC_IOSIZE / 4];
     /* the frame the ISP is sending */
     int64_t start, line_ns;     /* its line clock, from the first line */
     int64_t began;              /* when it started, for the period */
+    int64_t period;             /* the time from the frame before it */
+    bool coming;                /* the next starts after the blank: */
+    uint32_t coming_sensor;     /* its sensor */
+    QEMUTimer *start_timer;
     uint32_t lines, sensor;
     uint32_t state;
     uint32_t pending;           /* its events still to raise */

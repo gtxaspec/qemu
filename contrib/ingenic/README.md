@@ -717,6 +717,20 @@ runs and it holds the 30, slower than real time. Under qtest and `-icount`
 the main loop's timer keeps the job's time, and under `-icount` the CPUs
 wait as the clock does.
 
+`silicon-time=on` on `ingenic-hera` (off by default, the T32 only) gives a
+T32's jobs at least the part's time: H.264 from memory 1.69 us a macroblock,
+and a main over IVDC until 55 lines after its frame's last, as measured on a
+T32LQ. HERA codes one job at a time, so another channel's fits only into the
+vertical blank or waits a whole main frame, and its buffer then misses the
+next frame but one: a sub stream with two buffers loses every third frame if
+the guest's threads are too slow for the blank (1.3 ms). A T32LQ lost them
+under 7.4 (main 30, sub 20.0; 30.0 with libimp's `FS(n)-tick` threads at FIFO
+priority 2) and none under the vendor's 4.4. The option doesn't show which
+guest would: the model draws the main as its job starts, 4 to 5 ms of the
+guest's CPU, and most runs lose the frames under either kernel. Without the
+option neither does. A job the host codes slower takes longer: the guest's
+clock doesn't wait for it.
+
 An H.264 P picture is by default what the model began as: each
 macroblock skipped, coded with no motion, or intra. `h264-motion=search`
 on `ingenic-avpu` and `ingenic-hera` (`off` is the default) has it search

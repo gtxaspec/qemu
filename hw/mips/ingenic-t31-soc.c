@@ -2980,6 +2980,12 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
             hera = SYS_BUS_DEVICE(&s->hera);
             object_property_set_link(OBJECT(hera), "isp", OBJECT(&s->isp),
                                      &error_abort);
+            if (s->hera.silicon_time && !(fam & FAM_T32)) {
+                error_setg(errp, "silicon-time: no job time is measured for "
+                           "this part's HERA");
+                return;
+            }
+            s->isp.ivdc_paced = s->hera.silicon_time;
             sysbus_realize(hera, &error_fatal);
             sysbus_mmio_map(hera, 0, 0x13200000);
             sysbus_connect_irq(hera, 0,
@@ -3018,6 +3024,10 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
             qdev_prop_set_bit(DEVICE(ivdc), "line-event", t23);
             qdev_prop_set_bit(DEVICE(ivdc), "sensor-match", !t23);
             qdev_prop_set_bit(DEVICE(ivdc), "sid-fifo", !t23);
+            if (!t23) {
+                object_property_set_link(OBJECT(ivdc), "hera",
+                                         OBJECT(&s->hera), &error_abort);
+            }
             sysbus_realize(ivdc, &error_fatal);
             sysbus_mmio_map(ivdc, 0, t23 ? 0x13200000 : 0x13100000);
             sysbus_connect_irq(ivdc, 0, qdev_get_gpio_in(DEVICE(&s->intc),

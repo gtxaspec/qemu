@@ -8200,6 +8200,17 @@ static void isp_tap_chan(IngenicIspState *s, unsigned p, unsigned n,
 }
 
 /*
+ * The T32's other channels too take only a buffer queued as the frame begins
+ * (one queued 5 ms into a frame was left for the next on a T32LQ). A TCG
+ * guest is late more often than the part's: only with HERA in silicon-time,
+ * beside a main over IVDC.
+ */
+static bool isp_ivdc_begun(IngenicIspState *s)
+{
+    return s->ivdc_paced && s->ch0_ivdc;
+}
+
+/*
  * A channel of pipeline @p, its push FIFO empty, is given a buffer: whether
  * the next frame has begun without one. A T40XP's frame takes only a buffer
  * queued by then: one queued 2 to 24 ms after the last frame's end went to the
@@ -8214,16 +8225,27 @@ static bool isp_push_late(IngenicIspState *s, unsigned p)
     const IngenicIspLayout *l = isp_layout(s);
     int64_t begins = s->shadow_idle_until;
 
-    if (!l->push_begun || !(s->vic_running & BIT(p))) {
+    if (!(l->push_begun || isp_ivdc_begun(s)) || !(s->vic_running & BIT(p))) {
         return false;
     }
-    if (l->chans_at_start) {
+    if (l->chans_at_start || isp_ivdc_begun(s)) {
         if (s->msca_latched[p]) {
             return true;
         }
         begins = s->msca_busy_at[p];
     }
     return begins && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= begins;
+}
+
+/* The T32's next IVDC frame, once the last one's channels are out */
+static void isp_ivdc_start(IngenicIspState *s)
+{
+    for (unsigned n = 0; n < INGENIC_ISP_SENSORS; n++) {
+        if (s->ivdc_next & BIT(n)) {
+            s->ivdc_next &= ~BIT(n);
+            qemu_irq_pulse(s->ivdc_frame[n]);
+        }
+    }
 }
 
 /* Channel @n of pipeline @p takes a frame: false if it drops it */
@@ -8255,7 +8277,8 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
      * an entry must stay until read (inferred, no T32 Pro to measure).
      */
     unread = ch->done_n && !l->late_done && !l->done_unread;
-    late = ch->done_n && (s->push_late[p] & BIT(n));
+    late = (ch->done_n || (n && isp_ivdc_begun(s))) &&
+           (s->push_late[p] & BIT(n));
     if (!ch->y_n || !ch->uv_n || unread || late ||
         (l->push_latch && !p && !n && s->msca_latched[0] &&
          !s->ch0_latched)) {
@@ -8323,7 +8346,11 @@ static bool isp_chan_frame(IngenicIspState *s, ImageSensorState *sensor,
         s->ivdc_input = sensor->input;
         s->ivdc_sent[extract32(y, 25, 2)] = sensor->input;
         s->ivdc_frame_no[extract32(y, 25, 2)] = frame;
-        qemu_irq_pulse(s->ivdc_frame[extract32(y, 25, 2)]);
+        if (s->ivdc_paced) {
+            s->ivdc_next |= BIT(extract32(y, 25, 2));
+        } else {
+            qemu_irq_pulse(s->ivdc_frame[extract32(y, 25, 2)]);
+        }
         if (l->ivdc_no_done) {
             isp_raise(s, l->pipe[p].done_sta ?: l->pipe[p].int_sta, BIT(n));
             return true;
@@ -12385,6 +12412,7 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr)
     }
     trace_ingenic_isp_raw_rdma(addr, s->vic[0].frame, s->raw_in_bpp);
     isp_core_frame(s, sensor, s->vic[0].frame, 0, 0, false);
+    isp_ivdc_start(s);
     if (l->raw32) {
         isp_raw32_rdma_out(s, addr, s->raw_in_stride);
     }
@@ -12468,6 +12496,7 @@ static void isp_core_turn(IngenicIspState *s)
     trace_ingenic_isp_turn(in, s->in_frame[in]);
     isp_core_frame(s, image_sensor_find(in), s->in_frame[in], 0, 0, true);
     isp_update(s);
+    isp_ivdc_start(s);
 }
 
 static void isp_core_kick(void *opaque)
@@ -12641,6 +12670,7 @@ static void isp_frame_run(IngenicIspVic *v)
         trace_ingenic_isp_switch(s->vic_switch);
     }
     isp_update(s);
+    isp_ivdc_start(s);
     /*
      * The next frame comes a period on, or at once after one that took the
      * host longer, but always late enough for the guest's CPUs: what this
@@ -14467,6 +14497,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->ivdc_held = 0;
     s->ivdc_unserved = 0;
     s->ch0_ivdc = false;
+    s->ivdc_next = 0;
     s->chans_set = 0;
     s->ready_at = 0;
     s->ready_by = 0;

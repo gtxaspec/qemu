@@ -43,6 +43,16 @@ struct IngenicHeraState {
     char *h264_motion;          /* "off" or "search" */
     char *h265_motion;          /* "off" or "search" */
     uint32_t h264_threads;      /* host threads for the vector search */
+    bool silicon_time;          /* a job takes the part's time, or more */
+    int64_t ivdc_end;           /* when it is through the last IVDC frame */
+    QEMUTimer *hold;            /* ends a job the host coded sooner */
 };
+
+/*
+ * The IVDC tells which frame VPU0 took: its last line leaves the ISP at
+ * @end (guest time), lines of @line_ns
+ */
+void ingenic_hera_ivdc_frame(IngenicHeraState *s, int64_t end,
+                             int64_t line_ns);
 
 #endif /* HW_MISC_INGENIC_HERA_H */
