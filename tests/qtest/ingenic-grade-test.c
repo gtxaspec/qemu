@@ -63,7 +63,7 @@ static const GradeCase cases[] = {
     { "t33l", &t33, 0x99dd0000, 0x1db0e1cd, 0x145099cd },
     { "t33dl", &t33, 0x11dd0000, 0x1db0e1cd, 0x145099cd },
     { "t33zl", &t33, 0x55dd0000, 0x1290a1cd, 0x113099cd },
-    { "t33zn", &t33, 0x77dd0000, 0x1290a1cd, 0x0af099cd },
+    { "t33zn", &t33, 0x77ff0000, 0x1290a1cd, 0x0af099cd },
     { "t33vl", &t33, 0xccdd0000, 0x1290a1cd, 0x113099cd },
     { "t33vn", &t33, 0xdddd0000, 0x1290a1cd, 0x0af099cd },
     { "t33a", &t33, 0x44dd0000, 0x1db0e1cd, 0x04b051cd },

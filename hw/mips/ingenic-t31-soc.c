@@ -945,6 +945,7 @@ typedef struct {
     uint8_t period;         /* the array repeats every this many words */
     bool blank;             /* no fuse is blown */
     bool tail;              /* 0x200 + 4 * words up to 0x2ff reads word 4 */
+    bool zkey_twice;        /* the zkey also fills word 4 byte 2 (0x212) */
     uint32_t word[16];      /* the fuses no property or variant sets */
 } IngenicT31Efuse;
 
@@ -1031,6 +1032,23 @@ static const IngenicT31Efuse ingenic_t33_efuse = {
     .word = { [3] = 0x00802100, [4] = 0x00002000, [7] = 0x00dd0000 },
 };
 
+/*
+ * A T33ZN, from the one dump of it: words 3, 4 and 7 as 0x00932100,
+ * 0x0e00 under the ID's check byte twice (bytes 0x213 and 0x212 alike) and
+ * 0x77ff0000, the rest 0, the 32 words twice over the window, word 13
+ * included, secure boot off. Word 3 is bootcfg 0x93 on the T33L's bootrom
+ * (ROM UART off, quad SFC read, poll-count reader) over seccfg 0x2100.
+ * Which of words 3, 4 and 7 belong to the part and which to the one
+ * camera's production is unknown (two dumps in all). The vendor's libimp
+ * and SPLs read byte 0x213 alone, so the other Z and V parts and the DL
+ * keep the T33L's words with that byte and no copy in 0x212.
+ */
+static const IngenicT31Efuse ingenic_t33zn_efuse = {
+    .ctrl_mask = 0x0fe00000, .addr_bits = 7,
+    .mirror = 0x200, .words = 64, .period = 32, .zkey_twice = true,
+    .word = { [3] = 0x00932100, [4] = 0x00000e00, [7] = 0x00ff0000 },
+};
+
 static const IngenicT31Efuse ingenic_t32_efuse = {
     .ctrl_mask = 0x0fe00000, .addr_bits = 7,
     .mirror = 0x200, .words = 64,
@@ -1054,6 +1072,10 @@ static const IngenicT31Efuse *ingenic_t31_efuse(IngenicT31State *s)
     case 0x0031:        /* T31 */
         return &ingenic_t31_efuse_part;
     case 0x0033:        /* T33 */
+        if (s->variant &&
+            !strcmp(((const T31Variant *)s->variant)->name, "t33zn")) {
+            return &ingenic_t33zn_efuse;
+        }
         return &ingenic_t33_efuse;
     default:
         return &ingenic_t32_efuse;
@@ -1095,8 +1117,12 @@ static uint32_t ingenic_t31_efuse_fuse(IngenicT31State *s, hwaddr offset)
         if (s->efuse_security) {
             return s->efuse_security;
         }
-        return s->efuse_zkey ? deposit32(e->word[4], 24, 8, s->efuse_zkey) :
-               e->word[4];
+        if (s->efuse_zkey) {
+            uint32_t w = deposit32(e->word[4], 24, 8, s->efuse_zkey);
+
+            return e->zkey_twice ? deposit32(w, 16, 8, s->efuse_zkey) : w;
+        }
+        return e->word[4];
     case 0x214:
         /* word 5: the T23N's differs from the rest of the family's */
         if (e == &ingenic_t23_efuse &&
@@ -1111,7 +1137,8 @@ static uint32_t ingenic_t31_efuse_fuse(IngenicT31State *s, hwaddr offset)
     case 0x21F:
         return 0x00000000;
     case EFUSE_SUBSOCTYPE1: /* 0x238 */
-        if (s->efuse_subsoctype1 || e == &ingenic_t33_efuse) {
+        if (s->efuse_subsoctype1 || e == &ingenic_t33_efuse ||
+            e == &ingenic_t33zn_efuse) {
             return s->efuse_subsoctype1;
         }
         return 0x99991111;
@@ -1668,9 +1695,8 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
                 s->efuse_zkey = 0x80 | ingenic_efuse_key6(s->efuse_chipid);
             }
         }
-        /* The T33's Z parts' SPL also passes a non-zero word 13 */
-        if (!s->efuse_word13 && (!strcmp(v->name, "t33zl") ||
-                                 !strcmp(v->name, "t33zn"))) {
+        /* A T33ZL's SPL also passes a non-zero word 13 (a T33ZN reads 0) */
+        if (!s->efuse_word13 && !strcmp(v->name, "t33zl")) {
             s->efuse_word13 = 1;
         }
     }
