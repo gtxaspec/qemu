@@ -193,7 +193,9 @@
  *   busy 0x8, interrupt status 0xc, mask 0x10 (1 masks) and clear 0x14,
  *   channels at 0x100 + N * 0x100 as the T21's, with the Y push FIFO's
  *   state at +0x70 (bit 0 empty, bit 1 full, 4:2 the count). It takes a
- *   frame when its "frame" input pulses.
+ *   frame when its "frame" input pulses, or, with 0xa0 bit 2 clear, one from
+ *   memory each time 0x0 bit 0 is written, which no driver does: how a T30X
+ *   gave its scaler's rule away.
  *
  * - An ISP with a lens correction (the T21's, T23's, T31's, T40's and T41's)
  *   corrects distortion along each row before its MSCA
@@ -1627,6 +1629,8 @@ typedef struct IngenicIspPoly {
     hwaddr pick;                    /* the chroma is scaled at the luma's */
                                     /* size, see IspUp; bit channel + 8: */
                                     /* a pixel of it, not the mean of 2x2 */
+    hwaddr table;                   /* the phases' weights are the guest's, */
+                                    /* written here (isp_poly_tab_write()) */
 } IngenicIspPoly;
 
 static const IngenicIspPoly ingenic_t21_isp_poly = { };
@@ -1639,6 +1643,8 @@ static const IngenicIspPoly ingenic_t40_isp_poly = {
     .weights = 0xc0, .mode = 0x16028, .mode_v = 0, .mode_h = 4,
     .step_less = true, .pick = 0x1602c,
 };
+
+static const IngenicIspPoly ingenic_t30_isp_poly = { .table = 0x080 };
 
 /*
  * A multi-scaler whose polyphase coefficients the guest writes: per channel
@@ -1815,6 +1821,9 @@ struct IngenicIspLayout {
                                     /* err_overflow's */
     uint32_t unscaled_bit;          /* channel enable bit: channel 0 */
                                     /* unscaled */
+    hwaddr mem_in;                  /* T30: what feeds the MSCA, bit 2: the */
+                                    /* line buffer, else memory, see */
+                                    /* isp_mem_frame() */
     hwaddr drop;                    /* a channel's frame drop: bit i of */
                                     /* the mask at +4 lets frame i of a */
                                     /* window (length - 1 here) out */
@@ -2161,6 +2170,8 @@ static const IngenicIspLayout ingenic_t30_mscaler_layout = {
     .int_mask = true,
     .ch_busy = 0x008,
     .chan = &ingenic_t30_mscaler_chan_regs,
+    .poly = &ingenic_t30_isp_poly,
+    .mem_in = 0x0a0,
     .drop = 0x30,
     .drop_mark = 1,
 };
@@ -4434,6 +4445,22 @@ static void isp_dma_plane(IngenicIspState *s, hwaddr addr, const uint8_t *src,
 
     src += y * src_w + x;
     stride = stride <= w && src_w == w ? w : MAX(stride, w);
+    if (isp_layout(s)->mem_in && ((addr | stride | w) & 7)) {
+        /*
+         * A T30X writes whole 8-byte groups, from the one a line begins in,
+         * whatever its address, to one filled up with zeros
+         */
+        uint32_t n = ROUND_UP(w, 8);
+        g_autofree uint8_t *line = g_malloc0(n);
+
+        for (uint32_t i = 0; i < h; i++) {
+            memcpy(line, src + i * src_w, w);
+            address_space_write(&address_space_memory,
+                                (addr + i * stride) & ~(hwaddr)7,
+                                MEMTXATTRS_UNSPECIFIED, line, n);
+        }
+        return;
+    }
     len = got = h ? (hwaddr)(h - 1) * stride + w : 0;
     if (len >= MDNS_BAND_PIXELS) {
         map = address_space_map(&address_space_memory, addr, &got, true,
@@ -5423,6 +5450,15 @@ static void isp_coef_run_job(IngenicIspState *s, const IspCoefJob *j)
  * same ways; a T21N (1920x1080, no weights) at 28 sizes from 1920x1072 to
  * 480x272. A T31X's channel 0 at 1:1: older captures, its first rows only.
  * Weights never written (0) are taken for the pixel.
+ *
+ * The T30's phases take the 256 rows its guest writes instead: row p - 1 for
+ * phases 1 to 256, and row 511 - p with its taps reversed for those above, as
+ * the T31's table is built; phase 0 is the pixel, and so a channel at 1:1 or
+ * 2:1 is a plain copy. The drivers write 128 four times into every row, a
+ * box. Measured on a T30X with the MSCA fed from memory: every byte of Y, U
+ * and V equal at 1920x1080, 1280x720, 640x360 and 400x304 from 2048x1536, at
+ * 176x122 from 256x160 and 320x180 from 200x100, with the drivers' rows, with
+ * Catmull-Rom's and with random ones, signed or adding up to anything.
  */
 static void isp_poly_weights(IngenicIspState *s, unsigned p, int n,
                              unsigned axis, int16_t *w, bool *all)
@@ -5449,6 +5485,28 @@ static void isp_poly_weights(IngenicIspState *s, unsigned p, int n,
     w[3] = extract32(hi, 0, 11) * 8;
     *all = R(q->mode + l->pipe[p].ch - l->pipe[0].ch) &
            BIT(n + (axis ? q->mode_h : q->mode_v));
+}
+
+/* The weights of phase @ph, 1 to 511, by the guest's table */
+static void isp_poly_row(IngenicIspState *s, unsigned ph, int16_t w[4])
+{
+    const int16_t *row = s->poly_tab + (ph <= 256 ? ph - 1 : 511 - ph) * 4;
+
+    for (unsigned j = 0; j < 4; j++) {
+        w[j] = row[ph <= 256 ? j : 3 - j] * 8;
+    }
+}
+
+/*
+ * A word of the table: its row in bits 29:22, bit 30 for the first two taps,
+ * and two signed weights in 1/512ths, the first in bits 21:11
+ */
+static void isp_poly_tab_write(IngenicIspState *s, uint32_t v)
+{
+    int16_t *w = s->poly_tab + extract32(v, 22, 8) * 4 + (v & BIT(30) ? 0 : 2);
+
+    w[0] = sextract32(v, 11, 11);
+    w[1] = sextract32(v, 0, 11);
 }
 
 enum {
@@ -5484,7 +5542,12 @@ static void isp_poly_cols(IngenicIspState *s, unsigned p, int n, unsigned axis,
         unsigned ph = pos & 511, nt = 4;
         const int16_t *w = all || !ph ? prog : t31_msca_tab[ph];
         IspCoefCol *o = &cols[x];
+        int16_t row[4];
 
+        if (ph && l->poly->table) {
+            isp_poly_row(s, ph, row);
+            w = row;
+        }
         o->k0 = (int)(pos >> 9) - 1;
         if (!pairs) {
             memcpy(o->w, w, 4 * sizeof(*w));
@@ -8168,6 +8231,10 @@ static void isp_chan_scene(IngenicIspState *s, unsigned p, unsigned n,
     uint32_t x0, y0, cw, ch_h, fw, fh;
     bool win = !p && isp_chan_win(s, n, &x0, &y0, &cw, &ch_h);
 
+    if (s->mem_pic) {
+        isp_scale(s, p, n, s->mem_pic, s->mem_w, s->mem_h, w, h, luma, uv);
+        return;
+    }
     if (!p && n < 3 && isp_layout(s)->coef && w >= 2 && h >= 2) {
         g_autoptr(IspCoefPlan) pl = NULL;
 
@@ -8415,7 +8482,7 @@ static void isp_tap_chan(IngenicIspState *s, unsigned p, unsigned n,
 {
     g_autofree char *name = NULL;
 
-    if (!ingenic_frame_tap_on(&s->tap)) {
+    if (!ingenic_frame_tap_on(&s->tap) || s->mem_pic) {
         return;
     }
     name = g_strdup_printf("isp-%u-%u", p, n);
@@ -13301,6 +13368,43 @@ static void isp_frame_in_now(void *opaque, int n, int level)
     isp_update(s);
 }
 
+/*
+ * The T30's MSCA takes the NV12 frame of the size at 0xa4 (width << 16 |
+ * height) from memory, Y at 0xa8 and UV at 0xb0, lines 0xac and 0xb4 apart,
+ * through the channels enabled. A T30X took 13.7 ms for 2048x1536; here it is
+ * done at once.
+ */
+static void isp_mem_frame(IngenicIspState *s)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t size = R(l->mem_in + 4);
+    uint32_t w = extract32(size, 16, 12) & ~1, h = extract32(size, 0, 12) & ~1;
+    g_autofree uint8_t *pic = NULL;
+
+    if (!w || !h || s->gated) {
+        return;
+    }
+    pic = g_malloc((size_t)w * h * 3 / 2);
+    for (uint32_t y = 0; y < h * 3 / 2; y++) {
+        hwaddr at = y < h ? R(l->mem_in + 8) + (hwaddr)y * R(l->mem_in + 0xc) :
+                    R(l->mem_in + 0x10) + (hwaddr)(y - h) * R(l->mem_in + 0x14);
+
+        address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED,
+                           pic + (size_t)y * w, w);
+    }
+    s->mem_pic = pic;
+    s->mem_w = w;
+    s->mem_h = h;
+    s->vic[0].frame++;
+    for (unsigned c = 0; c < INGENIC_ISP_CHANS; c++) {
+        if ((R(l->pipe[0].ch_en) & BIT(c)) && isp_drop_take(s, 0, c)) {
+            isp_chan_frame(s, image_sensor_find(0), s->vic[0].frame, 0, c);
+        }
+    }
+    s->mem_pic = NULL;
+    isp_update(s);
+}
+
 /* Where channel 0 is in the frame it puts out */
 static uint32_t isp_ch0_out(IngenicIspState *s)
 {
@@ -14136,6 +14240,17 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         isp_raw_write(s, off - l->raw_dma, v)) {
         return;
     }
+    if (l->poly && l->poly->table && off == l->poly->table) {
+        isp_poly_tab_write(s, v);
+        return;
+    }
+    if (l->mem_in && !off) {
+        /* bit 0 starts a frame from memory, bit 1 resets; both read 0 */
+        if ((v & BIT(0)) && !(R(l->mem_in) & BIT(2))) {
+            isp_mem_frame(s);
+        }
+        return;
+    }
     if (l->raw32 && off >= l->raw32 && off < l->raw32 + 0x2000 &&
         isp_raw32_write(s, off - l->raw32, v)) {
         return;
@@ -14689,6 +14804,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->msca_ram, 0, sizeof(s->msca_ram));
     memset(s->msca_ram_n, 0, sizeof(s->msca_ram_n));
+    memset(s->poly_tab, 0, sizeof(s->poly_tab));
     g_clear_pointer(&s->mdns_pic, g_free);
     s->mdns_pic_len = 0;
     s->mdns_out = NULL;
@@ -15044,6 +15160,24 @@ static const VMStateDescription vmstate_ingenic_isp_coef_sub = {
     .fields = (const VMStateField[]) {
         VMSTATE_INT16_ARRAY(msca_ram, IngenicIspState, 2 * 33 * 8),
         VMSTATE_UINT16_ARRAY(msca_ram_n, IngenicIspState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ingenic_isp_poly_needed(void *opaque)
+{
+    const IngenicIspPoly *q = isp_layout(opaque)->poly;
+
+    return q && q->table;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_poly_sub = {
+    .name = TYPE_INGENIC_ISP "/poly",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ingenic_isp_poly_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT16_ARRAY(poly_tab, IngenicIspState, 256 * 4),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -15595,6 +15729,10 @@ static int ingenic_isp_pre_load(void *opaque)
     s->chans_set = MAKE_64BIT_MASK(0, INGENIC_ISP_CHANS);
     s->ready_at = 0;
     s->ready_by = 0;
+    /* nor of a T30's scaler table, which its driver had written: a box */
+    for (unsigned i = 0; i < ARRAY_SIZE(s->poly_tab); i++) {
+        s->poly_tab[i] = 128;
+    }
     return 0;
 }
 
@@ -15704,6 +15842,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_t41_stats_sub,
         &vmstate_ingenic_isp_mdns_sub,
         &vmstate_ingenic_isp_coef_sub,
+        &vmstate_ingenic_isp_poly_sub,
         &vmstate_ingenic_isp_push_late_sub,
         NULL
     }

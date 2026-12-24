@@ -15,7 +15,8 @@
  * The "driver" cases put a made picture through channel 1 with the settings
  * and curves each part's driver writes, against the CRC of what the filters
  * give; those match whole frames of a T21N, T23N, T31X, T32LQ and T40XP byte
- * for byte.
+ * for byte. The T30's MSCA takes noise from memory, by a table of phases the
+ * guest writes, and what comes out has the checksum a T30X's had.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -25,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "libqtest.h"
 #include "qemu/bitops.h"
+#include "qemu/bswap.h"
 
 #define ISP             0x13300000
 #define CPM_CLKGR0      0x10000020
@@ -789,6 +791,146 @@ static void test_driver(const void *data)
     unlink(path);
 }
 
+/*
+ * A T30X's MSCA fed from memory: noise by @seed through channel 1, with every
+ * row of the table 128 four times, as the drivers write it, or a hash of the
+ * place and @salt: 0 to 255, or @neg, -200 to 311. The checksum of what it
+ * wrote (Adler-32, into memory full of 0xa5) is the board's.
+ */
+#define MSCA            0x130b0000
+#define CPM_CLKGR1      0x10000028
+
+typedef struct Mem {
+    const char *name;
+    unsigned fw, fh, seed, w, h, salt;
+    bool neg;
+    uint32_t sum;
+} Mem;
+
+static const Mem mem[] = {
+    { "drivers/64x48", 96, 64, 1, 64, 48, 0, false, 0x31a2d673 },
+    { "random/176x122", 256, 160, 4, 176, 122, 1, false, 0x5f7feafb },
+    { "random/320x180", 200, 100, 5, 320, 180, 1, false, 0x7e78d98c },
+    { "random2/176x122", 256, 160, 4, 176, 122, 2, false, 0x11ee3eb1 },
+    { "random2/320x180", 200, 100, 5, 320, 180, 2, false, 0x4260d694 },
+    { "signed/176x122", 256, 160, 4, 176, 122, 1, true, 0x560b35d0 },
+    { "signed/320x180", 200, 100, 5, 320, 180, 1, true, 0x5a9bebd4 },
+    { "signed2/176x122", 256, 160, 4, 176, 122, 2, true, 0x41d98194 },
+    { "signed2/320x180", 200, 100, 5, 320, 180, 2, true, 0x687ec44d },
+    { "random/100x46", 128, 64, 3, 100, 46, 1, false, 0xe350e18b },
+    { "signed/500x20", 512, 64, 6, 500, 20, 1, true, 0x4d8b93b2 },
+};
+
+static int mem_weight(const Mem *c, unsigned row, unsigned tap)
+{
+    uint32_t v = (row * 4 + tap + 1) * 2654435761u + c->salt * 40503u;
+
+    v ^= v >> 13;
+    v *= 1274126177u;
+    return !c->salt ? 128 : c->neg ? (int)extract32(v, 16, 9) - 200 :
+           (int)extract32(v, 16, 8);
+}
+
+static void mem_table(QTestState *qts, const Mem *c)
+{
+    for (unsigned i = 0; i < 256; i++) {
+        for (unsigned k = 0; k < 2; k++) {
+            uint32_t a = mem_weight(c, i, k * 2);
+            uint32_t b = mem_weight(c, i, k * 2 + 1);
+
+            qtest_writel(qts, MSCA + 0x80, (k ? 0 : BIT(30)) | i << 22 |
+                         (a & 0x7ff) << 11 | (b & 0x7ff));
+        }
+    }
+}
+
+static void mem_run(QTestState *qts, const Mem *c)
+{
+    size_t n_in = c->fw * c->fh * 3 / 2, n_out = c->w * c->h * 3 / 2;
+    g_autofree uint8_t *in = g_malloc(n_in);
+    g_autofree uint8_t *out = g_malloc(n_out);
+    uint32_t v = c->seed * 7919 + 1, a = 1, b = 0;
+
+    for (size_t i = 0; i < n_in; i += 4) {
+        v ^= v << 13;
+        v ^= v >> 17;
+        v ^= v << 5;
+        stl_le_p(in + i, v);
+    }
+    qtest_memwrite(qts, BUF0, in, n_in);
+    qtest_memset(qts, BUF1, 0xa5, n_out);
+    qtest_writel(qts, MSCA + 0x14, 0x1ff);
+    qtest_writel(qts, MSCA + 0xa0, 0);
+    qtest_writel(qts, MSCA + 0xa4, c->fw << 16 | c->fh);
+    qtest_writel(qts, MSCA + 0xa8, BUF0);
+    qtest_writel(qts, MSCA + 0xac, c->fw);
+    qtest_writel(qts, MSCA + 0xb0, BUF0 + c->fw * c->fh);
+    qtest_writel(qts, MSCA + 0xb4, c->fw);
+    qtest_writel(qts, MSCA + 0x200, c->w << 16 | c->h);
+    qtest_writel(qts, MSCA + 0x204, c->fw * 512 / c->w << 16 |
+                 c->fh * 512 / c->h);
+    qtest_writel(qts, MSCA + 0x22c, c->w << 16 | c->h);
+    qtest_writel(qts, MSCA + 0x234, 1);
+    qtest_writel(qts, MSCA + 0x280, c->w);
+    qtest_writel(qts, MSCA + 0x298, c->w);
+    qtest_writel(qts, MSCA + 0x284, BUF1 + c->w * c->h);
+    qtest_writel(qts, MSCA + 0x26c, BUF1);
+    qtest_writel(qts, MSCA + 0x04, BIT(1));
+    g_assert_cmphex(qtest_readl(qts, MSCA + 0x0c), ==, 0);
+    qtest_writel(qts, MSCA, 1);
+    qtest_clock_step(qts, 20000000);
+    g_assert_cmphex(qtest_readl(qts, MSCA + 0x0c), ==, BIT(1));
+    g_assert_cmphex(qtest_readl(qts, MSCA), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, MSCA + 0x274), ==, BUF1);
+    qtest_memread(qts, BUF1, out, n_out);
+    for (size_t i = 0; i < n_out; i++) {
+        a = (a + out[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    g_assert_cmphex(b << 16 | a, ==, c->sum);
+}
+
+static void test_mem(const void *data)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t30");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    mem_table(qts, data);
+    mem_run(qts, data);
+    qtest_quit(qts);
+}
+
+/* The table goes along in a snapshot */
+static void test_mem_migrate(void)
+{
+    const Mem *c = &mem[5];
+    g_autofree char *path = g_strdup_printf("%s/msca-XXXXXX", g_get_tmp_dir());
+    g_autofree char *uri = NULL;
+    QTestState *qts;
+    int fd = g_mkstemp(path);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    qts = qtest_init("-machine ingenic-t30");
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CPM_CLKGR1, 0);
+    mem_table(qts, c);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    qtest_qmp_eventwait(qts, "STOP");
+    qtest_quit(qts);
+    /* loaded once the test listens, or RESUME can be gone before it does */
+    qts = qtest_init("-machine ingenic-t30 -incoming defer");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(qts, "RESUME");
+    mem_run(qts, c);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 static void test_case(const void *data)
 {
     const Case *c = data;
@@ -814,5 +956,12 @@ int main(int argc, char **argv)
 
         qtest_add_data_func(name, &drivers[i], test_driver);
     }
+    for (unsigned i = 0; i < ARRAY_SIZE(mem); i++) {
+        g_autofree char *name = g_strdup_printf("/ingenic-isp-msca/t30/%s",
+                                                mem[i].name);
+
+        qtest_add_data_func(name, &mem[i], test_mem);
+    }
+    qtest_add_func("/ingenic-isp-msca/t30/migrate", test_mem_migrate);
     return g_test_run();
 }
