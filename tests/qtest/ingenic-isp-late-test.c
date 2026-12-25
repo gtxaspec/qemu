@@ -5,6 +5,9 @@
  * - T41: such frames go on releasing the BQL for their passes, one after
  *   the other, and do not turn to holding it, which starved a guest that
  *   had work to do;
+ * - T41: the idle request (0x200 bit 0) of a CPU that then takes the
+ *   statistics' buffers back, as tx-isp does at each stop, is not answered
+ *   at 0x204 while a frame that has yet to write them is in a pass;
  * - T20: a frame's work is done without the BQL. The CPU writes a word of
  *   the core that a frame does not write, which reads back at once whether
  *   the frame holds it or not, reads another device and reads the
@@ -23,7 +26,7 @@
 #include "qobject/qdict.h"
 
 #define PROG_LOAD       0x80010000
-#define PROG_EXC        (PROG_LOAD + 0x54)
+#define PROG_EXC        (PROG_LOAD + 0x08)
 #define MB_PA           0x00400000
 #define MB_CAUSE        0x00            /* an exception's, bit 0 set */
 #define MB_DONE         0x08            /* the rounds made */
@@ -33,11 +36,29 @@
 #define MB_OTHER        0x18            /* a register of another device */
 #define MB_STATUS       0x1c            /* one of the ISP's */
 #define MB_MISS         0x20            /* what read back wrong */
+#define MB_WAITS        0x24            /* reads of the idle word */
+#define MB_DELAY        0x28            /* reads before the request */
 
 #define CPM_CLKGR0      0x10000020
 #define GPIO            0x10010000
 #define ISP             0x13300000
 
+/* What each program begins with */
+static const uint32_t head[] = {
+    0x10000009,         /* 00: b 28 */
+    0x00000000,         /* 04: nop */
+    /* an exception */
+    0x3c1aa040,         /* 08: lui k0, 0xa040 */
+    0x401b7000,         /* 0c: mfc0 k1, c0_epc */
+    0xaf5b000c,         /* 10: sw k1, 12(k0) */
+    0x401b6800,         /* 14: mfc0 k1, c0_cause */
+    0x377b0001,         /* 18: ori k1, k1, 1 */
+    0xaf5b0000,         /* 1c: sw k1, 0(k0) */
+    0x1000ffff,         /* 20: b 20 */
+    0x00000000,         /* 24: nop */
+};
+
+/* Accesses to the ISP and another device, over and over */
 static const uint32_t program[] = {
     0x3c10a040,         /* 00: lui s0, 0xa040 */
     0x40806000,         /* 04: mtc0 zero, c0_status */
@@ -60,43 +81,77 @@ static const uint32_t program[] = {
     0xae120008,         /* 48: sw s2, 8(s0) */
     0x1000fff3,         /* 4c: b 1c */
     0x00000000,         /* 50: nop */
-    /* an exception */
-    0x3c1aa040,         /* 54: lui k0, 0xa040 */
-    0x401b7000,         /* 58: mfc0 k1, c0_epc */
-    0xaf5b000c,         /* 5c: sw k1, 12(k0) */
-    0x401b6800,         /* 60: mfc0 k1, c0_cause */
-    0x377b0001,         /* 64: ori k1, k1, 1 */
-    0xaf5b0000,         /* 68: sw k1, 0(k0) */
-    0x1000ffff,         /* 6c: b 6c */
+};
+
+/*
+ * Each time MB_GO changes: MB_DELAY reads of another device, the ISP asked to
+ * go idle and waited for, the four buffers' first words poisoned, and the
+ * reads that the wait took left in MB_WAITS
+ */
+static const uint32_t idle_program[] = {
+    0x3c10a040,         /* 00: lui s0, 0xa040 */
+    0x40806000,         /* 04: mtc0 zero, c0_status */
+    0x3c11b330,         /* 08: lui s1, 0xb330 */
+    0x3c13a100,         /* 0c: lui s3, 0xa100 */
+    0x3c14a5c3,         /* 10: lui s4, 0xa5c3 */
+    0x3c15b001,         /* 14: lui s5, 0xb001 */
+    0x00009025,         /* 18: or s2, zero, zero */
+    0x8e080014,         /* 1c: lw t0, 20(s0) */
+    0x1112fffe,         /* 20: beq t0, s2, 1c */
+    0x00004825,         /* 24: or t1, zero, zero */
+    0x01009025,         /* 28: or s2, t0, zero */
+    0x8e0b0028,         /* 2c: lw t3, 40(s0) */
+    0x8ea00000,         /* 30: lw zero, 0(s5) */
+    0x1560fffe,         /* 34: bnez t3, 30 */
+    0x256bffff,         /* 38: addiu t3, t3, -1 */
+    0x240a0001,         /* 3c: addiu t2, zero, 1 */
+    0xae2a0200,         /* 40: sw t2, 0x200(s1) */
+    0x8e280204,         /* 44: lw t0, 0x204(s1) */
+    0x31080001,         /* 48: andi t0, t0, 1 */
+    0x1100fffd,         /* 4c: beqz t0, 44 */
+    0x25290001,         /* 50: addiu t1, t1, 1 */
+    0xae740000,         /* 54: sw s4, 0(s3) */
+    0xae740800,         /* 58: sw s4, 0x800(s3) */
+    0xae741000,         /* 5c: sw s4, 0x1000(s3) */
+    0xae741800,         /* 60: sw s4, 0x1800(s3) */
+    0xae090024,         /* 64: sw t1, 36(s0) */
+    0xae120008,         /* 68: sw s2, 8(s0) */
+    0x1000ffeb,         /* 6c: b 1c */
     0x00000000,         /* 70: nop */
 };
+#define IDLE_BUFS       0x01000000
+#define IDLE_POISON     0xa5c30000
 
 /* The general exception vector: to PROG_EXC */
 static const uint32_t vector[] = {
     0x3c1a8001,         /* lui k0, 0x8001 */
-    0x375a0054,         /* ori k0, k0, 0x54 */
+    0x375a0008,         /* ori k0, k0, 8 */
     0x03400008,         /* jr k0 */
     0x00000000,         /* nop */
 };
 
-static QTestState *start(const char *args, uint32_t setting, uint32_t status)
+static QTestState *boot(const uint32_t *prog, unsigned words, const char *args)
 {
-    uint8_t img[64 + sizeof(program)] = { 0 };
+    unsigned len = sizeof(head) + words * 4;
+    g_autofree uint8_t *img = g_malloc0(64 + len);
     g_autofree char *path = NULL;
     int fd = g_file_open_tmp("ingenic-isp-late-XXXXXX", &path, NULL);
     QTestState *qts;
 
     stl_be_p(img, 0x27051956);
-    stl_be_p(img + 12, sizeof(program));
+    stl_be_p(img + 12, len);
     stl_be_p(img + 16, PROG_LOAD);
     stl_be_p(img + 20, PROG_LOAD);
     img[28] = 5;                        /* Linux */
     img[29] = 5;                        /* MIPS */
     img[30] = 2;                        /* kernel */
-    for (unsigned i = 0; i < ARRAY_SIZE(program); i++) {
-        stl_le_p(img + 64 + 4 * i, program[i]);
+    for (unsigned i = 0; i < ARRAY_SIZE(head); i++) {
+        stl_le_p(img + 64 + 4 * i, head[i]);
     }
-    g_assert(write(fd, img, sizeof(img)) == sizeof(img));
+    for (unsigned i = 0; i < words; i++) {
+        stl_le_p(img + 64 + sizeof(head) + 4 * i, prog[i]);
+    }
+    g_assert(write(fd, img, 64 + len) == 64 + len);
     close(fd);
     qts = qtest_initf("-accel tcg -kernel %s %s", path, args);
     unlink(path);
@@ -105,6 +160,13 @@ static QTestState *start(const char *args, uint32_t setting, uint32_t status)
         qtest_writel(qts, 0x180 + 4 * i, vector[i]);
     }
     qtest_writel(qts, CPM_CLKGR0, 0);
+    return qts;
+}
+
+static QTestState *start(const char *args, uint32_t setting, uint32_t status)
+{
+    QTestState *qts = boot(program, ARRAY_SIZE(program), args);
+
     qtest_writel(qts, MB_PA + MB_SETTING, setting ? setting | 0xa0000000 : 0);
     qtest_writel(qts, MB_PA + MB_OTHER, GPIO | 0xa0000000);
     qtest_writel(qts, MB_PA + MB_STATUS, status | 0xa0000000);
@@ -181,6 +243,61 @@ static void test_t41(void)
     }
     check(qts);
     g_assert_cmpuint(qtest_readl(qts, MB_PA + MB_DONE), >, n);
+    qtest_quit(qts);
+}
+
+/*
+ * 720p with the defog's statistics, each pass 15 ms. A frame's block begins
+ * with its number, so that a poisoned word tells whether it was written
+ */
+static void test_t41_idle(void)
+{
+    QTestState *qts = boot(idle_program, ARRAY_SIZE(idle_program),
+                           "-machine ingenic-t41 -m 128 "
+                           "-device image-sensor,model=gc4023,bus=i2c0 "
+                           "-global ingenic-isp.x-pass-delay-ms=15");
+    unsigned waited = 0;
+
+    qtest_writel(qts, ISP + 0x40, 1u << 20);
+    qtest_writel(qts, ISP + 0x1000, 1);
+    qtest_writel(qts, ISP + 0x80, 1280 << 16 | 720);
+    qtest_writel(qts, ISP + 0xc008, 72 << 16 | 70);
+    for (unsigned i = 0; i < 4; i++) {
+        qtest_writel(qts, ISP + 0xc290 + i * 4, IDLE_BUFS + i * 0x800);
+    }
+    qtest_writel(qts, ISP + 0xc28c, 3);
+    qtest_writel(qts, ISP + 0x80000, 1);
+    for (unsigned n = 1; n <= 12; n++) {
+        uint32_t last = qtest_readl(qts, ISP + 0xc2b0);
+        unsigned t;
+
+        for (t = 0; t < 1000 && qtest_readl(qts, ISP + 0xc2b0) == last; t++) {
+            g_usleep(10 * 1000);
+        }
+        g_assert_cmpuint(t, <, 1000);
+        /*
+         * A write from here lands between two frames: the CPU makes its
+         * request later, in most rounds in the next frame's passes
+         */
+        qtest_writel(qts, MB_PA + MB_DELAY, 1500 * n);
+        qtest_writel(qts, MB_PA + MB_GO, n);
+        for (t = 0; t < 1000 && qtest_readl(qts, MB_PA + MB_DONE) != n; t++) {
+            g_usleep(10 * 1000);
+        }
+        check(qts);
+        g_assert_cmpuint(t, <, 1000);
+        waited += qtest_readl(qts, MB_PA + MB_WAITS) > 1;
+        g_usleep(200 * 1000);
+        for (unsigned i = 0; i < 4; i++) {
+            g_assert_cmphex(qtest_readl(qts, IDLE_BUFS + i * 0x800), ==,
+                            IDLE_POISON);
+        }
+        /* and on again */
+        qtest_writel(qts, ISP + 0x24, 1u << 2);
+        qtest_writel(qts, ISP + 0x1000, 1);
+    }
+    /* some of the requests came with a frame in a pass */
+    g_assert_cmpuint(waited, >, 0);
     qtest_quit(qts);
 }
 
@@ -281,6 +398,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-isp-late/t41", test_t41);
+    qtest_add_func("ingenic-isp-late/t41-idle", test_t41_idle);
     qtest_add_func("ingenic-isp-late/t20", test_t20);
     return g_test_run();
 }

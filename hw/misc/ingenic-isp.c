@@ -218,9 +218,11 @@
  *   raises its own together, as a T32 does with several sensors.
  *
  * - The T32, T40 and T41 drivers request the ISP idle through 0x200 bit 0
- *   before they reconfigure, and spin until 0x204 bit 0 says so; frames
- *   take no time here, so the ISP is always idle (a T41NQ's and a T40XP's
- *   0x204 read 1 while they stream too).
+ *   before they reconfigure or give the buffers back, and spin until 0x204
+ *   bit 0 says so (a T41NQ's and a T40XP's reads 1 while they stream too).
+ *   It reads 0 here from a request made while a frame is in a pass to that
+ *   frame's end, as its statistics are still to be written: a T41's driver
+ *   frees their buffers next. So does the T23's 0x28, after its 0x24.
  *
  * - On a T41NQ the idle request (0x200 bit 0, which reads back 0) stops
  *   the ISP from the frame in flight on: the VIC goes on taking frames and
@@ -1750,7 +1752,7 @@ struct IngenicIspLayout {
     unsigned vic_resets;
     const IngenicIspMask *vic_masks;
     unsigned vic_nmasks;
-    hwaddr idle;                    /* bit 0 reads 1 */
+    hwaddr idle;                    /* bit 0: idle, as asked for before it */
     IngenicIspBusy busy[3];
     IngenicIspBusy set;             /* a register whose bits read set */
     hwaddr rcfg;                    /* the register lists' table, if any */
@@ -15215,6 +15217,21 @@ static bool isp_mdma_fifo_write(IngenicIspState *s, unsigned n, hwaddr reg,
     return false;
 }
 
+/* The request that the idle word answers, the word before it, is held */
+static bool isp_idle_waits(IngenicIspState *s)
+{
+    hwaddr req = isp_layout(s)->idle - 4;
+
+    for (unsigned i = 0; s->unlocked && i < s->held->len; i++) {
+        IngenicIspHeld *h = &g_array_index(s->held, IngenicIspHeld, i);
+
+        if (!h->line && h->off == req && h->val) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
 {
     const IngenicIspLayout *l = isp_layout(s);
@@ -15343,7 +15360,7 @@ static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
         return R(off) | l->set.bits;
     }
     if (l->idle && off == l->idle) {
-        return R(off) | 1;
+        return deposit32(R(off), 0, 1, !isp_idle_waits(s));
     }
     return R(off);
 }
