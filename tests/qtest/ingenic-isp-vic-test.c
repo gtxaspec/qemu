@@ -786,6 +786,7 @@ static void raw_frame(QTestState *qts, uint32_t addr, unsigned what);
 
 #define T32_WDMA        (ISP + 0x20000)
 #define T32_RDMA        (ISP + 0x21000)
+#define T32_RDMA_NS     100000          /* more than W x H take */
 #define T32_DMA_STA     (ISP + 0x300b8)
 #define T32_INT_STA     (ISP + 0x30028)
 
@@ -942,8 +943,8 @@ static void test_t32_raw_wdma(void)
     qtest_clock_step(qts, FRAME_NS);
     g_assert_cmpuint(t32_stamp_frame(qts, BUF, 2), ==, f + 1);
 
-    /* a point past 19 is not modelled: nothing written */
-    qtest_writel(qts, T32_WDMA + 0x54, 1 << 16 | 20);
+    /* a point behind the tone mapping, not modelled: nothing written */
+    qtest_writel(qts, T32_WDMA + 0x54, 1 << 16 | 24);
     qtest_memset(qts, BUF, 0xa5, 64);
     qtest_clock_step(qts, 2 * FRAME_NS);
     g_assert_cmphex(qtest_readl(qts, BUF), ==, 0xa5a5a5a5);
@@ -1017,6 +1018,8 @@ static void test_t32_raw_rdma(void)
 
     qtest_writel(qts, T32_RDMA + 0x64, 16);
     qtest_writel(qts, T32_RDMA + 0x4c, src);
+    g_assert_cmphex(qtest_readl(qts, T32_DMA_STA) & 0x20, ==, 0);
+    qtest_clock_step(qts, T32_RDMA_NS);
     g_assert_cmphex(qtest_readl(qts, T32_DMA_STA) & 0x20, ==, 0x20);
     g_assert_cmphex(qtest_readl(qts, T32_INT_STA) & 0x40000, ==, 0x40000);
     g_assert_cmphex(qtest_readl(qts, T32_RDMA + 0x5c), ==, src);
@@ -1038,6 +1041,13 @@ static void test_t32_raw_rdma(void)
     qtest_quit(qts);
 }
 
+/* A frame at @src through the RDMA */
+static void t32_frame(QTestState *qts, uint32_t src)
+{
+    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    qtest_clock_step(qts, T32_RDMA_NS);
+}
+
 /* The RDMA to module @fmt, mode 1, a write of @src a frame */
 static void t32_rdma(QTestState *qts, uint32_t fmt, uint32_t src)
 {
@@ -1045,7 +1055,7 @@ static void t32_rdma(QTestState *qts, uint32_t fmt, uint32_t src)
     qtest_writel(qts, T32_RDMA + 0x54, W * 2);
     qtest_writel(qts, T32_RDMA + 0x48, 1);
     if (src) {
-        qtest_writel(qts, T32_RDMA + 0x4c, src);
+        t32_frame(qts, src);
     }
 }
 
@@ -1078,7 +1088,7 @@ static void test_t32_raw_planes(void)
         qtest_writel(qts, T32_WDMA + 0x64, 1);
         t32_rdma(qts, 16, src);
         qtest_writel(qts, T32_WDMA + 0x64, 0);
-        qtest_writel(qts, T32_RDMA + 0x4c, src);
+        t32_frame(qts, src);
 
         for (unsigned y = 0; y < H; y += 7) {
             for (unsigned x = 0; x < W; x += 5) {
@@ -1153,7 +1163,7 @@ static void test_t32_raw_queues(void)
     for (unsigned n = 1; n <= 3; n++) {
         static const uint16_t want[] = { 0x4001, 0x3100, 0x2200 };
 
-        qtest_writel(qts, T32_RDMA + 0x4c, src);
+        t32_frame(qts, src);
         g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x88), ==, want[n - 1]);
         g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x8c), ==, want[n - 1]);
     }
@@ -1164,7 +1174,7 @@ static void test_t32_raw_queues(void)
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x80), ==, 0x2200);
     qtest_clock_step(qts, 3 * FRAME_NS);
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x80), ==, 0x2200);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x80), ==, 0x4001);
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x84), ==, 0x5700);
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x88), ==, 0x0410);
@@ -1178,7 +1188,7 @@ static void test_t32_raw_queues(void)
 
     /* with no address queued a frame does not count */
     qtest_writel(qts, T32_WDMA + 0x64, 1);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
     g_assert_cmphex(qtest_readl(qts, T32_WDMA + 0x88), ==, 0x1300);
     qtest_quit(qts);
 }
@@ -1229,7 +1239,7 @@ static void test_t32_raw_inject(void)
     qtest_memset(qts, dst, 0xa5, 2 * W * H);
     qtest_clock_step(qts, 2 * FRAME_NS);
     g_assert_cmphex(qtest_readw(qts, dst), ==, 0xa5a5);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
     for (unsigned x = 0; x < W; x += 7) {
         g_assert_cmphex(raw_at(qts, dst, x, 3), ==, grad(x));
     }
@@ -1266,11 +1276,11 @@ static void test_t32_raw_modules(void)
     qtest_writel(qts, T32_WDMA + 0x58, p0);
     qtest_writel(qts, T32_WDMA + 0x5c, p1);
     qtest_writel(qts, T32_WDMA + 0x64, 1);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
     g_assert_cmphex(qtest_readl(qts, p0), ==, 0x00c08040);
     g_assert_cmphex(qtest_readl(qts, p0 + 4 * (W * H - 1)), !=, 0xa5a5a5a5);
     qtest_writel(qts, T32_WDMA + 0x64, 0);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
 
     /* 35 to 52 but 36 and 42 to 48: Y, then Cb and Cr, or Cr and Cb */
     for (unsigned i = 0; i < ARRAY_SIZE(taps); i++) {
@@ -1284,7 +1294,7 @@ static void test_t32_raw_modules(void)
             qtest_writel(qts, T32_WDMA + 0x58, p0);
             qtest_writel(qts, T32_WDMA + 0x5c, p1);
             qtest_writel(qts, T32_WDMA + 0x64, 1);
-            qtest_writel(qts, T32_RDMA + 0x4c, src);
+            t32_frame(qts, src);
             g_assert_cmphex(qtest_readb(qts, p0), ==, y0);
             g_assert_cmphex(qtest_readb(qts, p0 + W * H - 1), !=, 0xa5);
             g_assert_cmphex(qtest_readb(qts, p1), ==, (flag ? cb : cr));
@@ -1292,16 +1302,16 @@ static void test_t32_raw_modules(void)
             g_assert_cmphex(qtest_readb(qts, p1 + W * H / 2 - 1), !=, 0xa5);
             g_assert_cmphex(qtest_readb(qts, p1 + W * H / 2), ==, 0xa5);
             qtest_writel(qts, T32_WDMA + 0x64, 0);
-            qtest_writel(qts, T32_RDMA + 0x4c, src);
+            t32_frame(qts, src);
         }
     }
 
     /* a module that puts out no frame here: nothing, the queue kept */
     qtest_memset(qts, p0, 0xa5, W * H);
-    qtest_writel(qts, T32_WDMA + 0x54, 1 << 16 | 20);
+    qtest_writel(qts, T32_WDMA + 0x54, 1 << 16 | 24);
     qtest_writel(qts, T32_WDMA + 0x58, p0);
     qtest_writel(qts, T32_WDMA + 0x64, 1);
-    qtest_writel(qts, T32_RDMA + 0x4c, src);
+    t32_frame(qts, src);
     g_assert_cmphex(qtest_readl(qts, p0), ==, 0xa5a5a5a5);
     qtest_quit(qts);
 }

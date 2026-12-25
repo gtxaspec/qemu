@@ -155,6 +155,7 @@ static void run(QTestState *qts)
 {
     qtest_writel(qts, RDMA + 0x4c, IN);
     qtest_writel(qts, RDMA + 0x50, IN + W * H);
+    qtest_clock_step(qts, 18900000);
 }
 
 static void check(QTestState *qts, uint32_t addr, const char *want,

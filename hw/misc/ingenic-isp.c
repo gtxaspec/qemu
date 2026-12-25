@@ -4200,6 +4200,10 @@ static bool isp_line_held(IngenicIspState *s,
 static void isp_run_due(IngenicIspState *s);
 static bool isp_vpu_stalls(IngenicIspState *s);
 
+/* What is due, by the bit: a VIC's frame, or one of these */
+#define ISP_DUE_CORE        INGENIC_ISP_VICS
+#define ISP_DUE_RAW         (INGENIC_ISP_VICS + 1)
+
 static void isp_frame_due(IngenicIspState *s, unsigned bit)
 {
     s->due |= BIT(bit);
@@ -7613,17 +7617,20 @@ static bool isp_mdns_weights(IngenicIspState *s, const IngenicIspMdns *m,
  * BCSH, only on what the RDMA puts in: on silicon it holds the colour
  * correction (a T32LQ with an SC4336P multiplies the chroma by 2.7 and takes
  * 0.48 of Cb and 0.43 of Cr off the Y), made for the pale colours that the
- * raw stages before it put out. The model has none of those (CCM, gamma) and
- * its scene is a finished picture, which it would oversaturate.
+ * raw stages before it put out (isp_t32_rgb()). The model's scene does not go
+ * through those: it is a finished picture, which it would oversaturate.
  *
  * YSP, the sharpening, only there as well: see isp_t32_ysp(). The scene is
  * drawn sharp, so it has nothing for the stage to bring back. The other
  * stages are not modelled and pass the picture on.
  */
 #define ISP_TOP_BYPASS      0x40
+#define T32_BYPASS_LCE      BIT(10)
 #define T32_BYPASS_YDNS     BIT(12)
 #define T32_BYPASS_BCSH     BIT(13)
+#define T32_BYPASS_CLM      BIT(14)
 #define T32_BYPASS_YSP      BIT(15)
+#define T32_BYPASS_CDNS     BIT(17)
 
 typedef struct IspYdns {
     uint32_t w, h;
@@ -12592,13 +12599,14 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr);
  *   37 mdns, 38 lce_s0, 39 ydns, 40 bcsh, 41 clm, 49 ysp, 50 lce_s1,
  *   51 cdns, 52 csccr, 53 msca, 54 ldc, 70 odvp. Those to 24 put out the
  *   Bayer frame (16 bits a sample), 25 to 34 RGB, 35 on NV12. The frames
- *   of 16 to 19 are the VIC's as it sends them; 25, and 35 to 52 without
- *   36 and 42 to 48, are modelled as the colours (BT.601) of the frame's
- *   top 8 bits, at the sensor's size, where a T32LQ's own stages move the
- *   levels (its black level, gains, lens shading, white balance, gamma,
- *   saturation: the same flat frame comes out a little different at each
- *   module and with the sensor's gains). The other modules put out frames
- *   here not at all.
+ *   of 16 to 19 are the VIC's as it sends them, without a T32's low four
+ *   bits; 20 to 22 what a T32's stages make of them (isp_t32_bayer()). Past
+ *   those only frames on a way that is known come out as silicon's: 24 with
+ *   the tone mapping passed by, 32 to 34 with the demosaic as well or for
+ *   an RGB frame of the RDMA's (isp_t32_rgb()), 35 to 52 without 36 and 42
+ *   to 48 the same way. Else 25 and 35 on have the colours (BT.601) of the
+ *   frame's top 8 bits, at the sensor's size, and 24 and 32 to 34 nothing,
+ *   nor have the other modules.
  *
  * - Bits 18:16 are the format and say which planes get what, from the
  *   module's output of w x h samples: 0 plane 0 the top byte of each
@@ -12636,18 +12644,24 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr);
  *   from it on they are the RDMA's, the VIC's no more, nor the core's,
  *   for as long as +0x1064 holds the module (+0x1048 back to 0 does not
  *   give them back). Modules 16 to 22, 24 and 25 take 16 bits a sample,
- *   the sensor's bits at the top; 32 to 35 (four bytes) and 37 on (NV12)
- *   are not modelled. Other values (1, 8, 12, 15, 26, 31, 36 were tried)
- *   take no input: the VIC's frames go on, a write to +0x104c is nothing.
- *   The WDMA puts out the RDMA's samples as they went in (a flat 0x8000
- *   comes out as 0x80 and 0x8000, a ramp exactly). The frame raises
- *   0x300b8 bit 5 and 0x30028 bit 18; on silicon 18.90 ms after the write
- *   (the WDMA's last line a little before, at 18.28 ms), at any module,
- *   stride and WDMA setting: not modelled.
+ *   the sensor's bits at the top. Other values (1, 8, 12, 15, 26, 31, 36
+ *   were tried) take no input: the VIC's frames go on, a write to +0x104c
+ *   is nothing. The frame raises 0x300b8 bit 5 and 0x30028 bit 18 18.90 ms
+ *   after the write (isp_raw32_in_ns()), at any module, stride and WDMA
+ *   setting; with frames 19.4 ms apart, and 63.7 ms from module 32 on,
+ *   where the core's channels scaled as well: not modelled.
  *
- * - NV12 goes in at 38 to 51 (39, 49 were run as well) with +0x1048 at 5:
- *   isp_raw32_nv12(). A WDMA at the module fed puts out nothing and, turned
- *   off so, stops until a power cycle; at 39 to 41 the Y came out of line
+ * - A write during a frame waits for its end. There is a ring of four
+ *   addresses and a count of three bits: of six writes at once the frames
+ *   were the fifth, the sixth, the third, the fourth, the fifth and the
+ *   sixth, of eight none. The address counts till its frame's end.
+ *
+ * - RGB goes in at 32 to 35 with +0x1048 at 0x602, four bytes a pixel
+ *   (0x00RRGGBB), NV12 at 38 to 52 with a 5, the address of its Cb and Cr
+ *   in +0x1050, whose write starts it, and their stride in +0x1058. A WDMA
+ *   at the module fed puts out nothing and, turned off so, stops until a
+ *   power cycle; so does one behind 37, which let no frame through with the
+ *   reducer passed by (not modelled). At 39 to 41 the Y came out of line
  *   with the input; from 49 on it is the stages' output. The last four or
  *   five lines came only with the next frame: here with their own.
  */
@@ -12681,37 +12695,60 @@ static uint32_t isp_raw32_status(uint32_t n)
     return ((4 - n) & 7) << 12 | (n & 7) << 8 | !(n & 7) | (n == 4) << 4;
 }
 
-/* What the WDMA's module puts out, as far as it is modelled */
-static unsigned isp_raw32_class(uint32_t tap)
-{
-    if (tap >= 16 && tap <= 19) {
-        return RAW32_BAYER;
-    }
-    if (tap == 25) {
-        return RAW32_RGB;
-    }
-    if (tap >= 35 && tap <= 52 && tap != 36 && !(tap >= 42 && tap <= 48)) {
-        return RAW32_YUV;
-    }
-    return RAW32_NONE;
-}
-
 /* The module the RDMA puts its frames in at, 0 if it takes none */
 static unsigned isp_raw32_inject(IngenicIspState *s)
 {
-    uint32_t fmt = R(isp_layout(s)->raw32 + RAW32_RDMA_FMT);
-
-    return (fmt >= 16 && fmt <= 22) || fmt == 24 || fmt == 25 ? fmt : 0;
-}
-
-/* Or an NV12 frame, which ends the sensor's at that module as well */
-static unsigned isp_raw32_inject_nv12(IngenicIspState *s)
-{
     hwaddr base = isp_layout(s)->raw32;
     uint32_t fmt = R(base + RAW32_RDMA_FMT);
+    uint32_t mode = R(base + RAW32_RDMA_MODE) & 0xf;
 
-    return fmt >= 38 && fmt <= 51 && !(fmt >= 42 && fmt <= 48) &&
-           (R(base + RAW32_RDMA_MODE) & 0xf) == 5 ? fmt : 0;
+    if ((fmt >= 16 && fmt <= 22) || fmt == 24 || fmt == 25) {
+        return fmt;
+    }
+    /* RGB and NV12 take the module over with their mode */
+    if (fmt >= 32 && fmt <= 35) {
+        return mode == 2 && isp_layout(s)->bcsh ? fmt : 0;
+    }
+    return fmt >= 38 && fmt <= 52 && !(fmt >= 42 && fmt <= 48) && mode == 5 ?
+           fmt : 0;
+}
+
+/* Whether a Bayer frame's way to RGB is known: a sample is a pixel's grey */
+static bool isp_t32_bayer_to_rgb(IngenicIspState *s)
+{
+    uint32_t pass = BIT(4) | BIT(5);    /* the tone mapping, the demosaic */
+
+    return isp_layout(s)->bcsh && (R(ISP_TOP_BYPASS) & pass) == pass;
+}
+
+/*
+ * What module @tap puts out, as far as it is modelled now (with no @s: what
+ * it takes in)
+ */
+static unsigned isp_raw32_class(IngenicIspState *s, uint32_t tap)
+{
+    if (tap >= 16 && tap <= 25 && tap != 23) {
+        if (!s) {
+            return RAW32_BAYER;
+        }
+        if (tap >= 20 && (!isp_layout(s)->bcsh ||
+                          (tap == 24 && !(R(ISP_TOP_BYPASS) & BIT(4)))) &&
+            tap != 25) {
+            return RAW32_NONE;
+        }
+        return tap == 25 ? RAW32_RGB : RAW32_BAYER;
+    }
+    if (tap >= 32 && tap <= 35) {
+        if (!s || tap == 35) {
+            return s ? RAW32_YUV : RAW32_RGB;
+        }
+        return isp_raw32_inject(s) >= 32 || isp_t32_bayer_to_rgb(s) ?
+               RAW32_RGB : RAW32_NONE;
+    }
+    if (tap >= 37 && tap <= 52 && !(tap >= 42 && tap <= 48)) {
+        return RAW32_YUV;
+    }
+    return RAW32_NONE;
 }
 
 /* @rows of @row bytes, @stride apart: less than a row, each over the last */
@@ -12764,166 +12801,6 @@ static uint8_t *isp_raw32_samples(const uint16_t *raw, size_t n, unsigned bytes)
         }
     }
     return p;
-}
-
-/* The raw WDMA: the @w x @h samples @raw (16 bits, as the VIC sends them) */
-static void isp_raw32_wdma_out(IngenicIspState *s, const uint16_t *raw,
-                               uint32_t w, uint32_t h, uint32_t frame)
-{
-    const IngenicIspLayout *l = isp_layout(s);
-    uint32_t ctl = R(l->raw32 + RAW32_CTL);
-    uint32_t tap = extract32(ctl, 0, 8), fmt = extract32(ctl, 16, 3);
-    uint32_t st0 = R(l->raw32 + RAW32_STRIDE) & 0xffff;
-    uint32_t st1 = R(l->raw32 + RAW32_STRIDE) >> 16;
-    size_t n = (size_t)w * h;
-    g_autofree uint8_t *buf0 = NULL, *buf1 = NULL;
-    const uint8_t *p0 = NULL, *p1 = NULL;
-    uint32_t row0 = 0, row1 = 0, rows1 = h;
-
-    switch (isp_raw32_class(tap)) {
-    case RAW32_BAYER:
-        if ((fmt & 3) != 3) {
-            row0 = w << (fmt & 3);
-            p0 = buf0 = isp_raw32_samples(raw, n, 1 << (fmt & 3));
-        }
-        if (fmt == 4 || fmt >= 6) {
-            /* 4: the 16-bit frame as a stream of lines of w bytes, h / 2 */
-            row1 = fmt == 4 ? w : w * 2;
-            rows1 = fmt == 4 ? h / 2 : h;
-            p1 = buf1 = isp_raw32_samples(raw, n, 2);
-        }
-        break;
-    case RAW32_RGB:
-        if (fmt == 2) {
-            g_autofree uint8_t *v8 = isp_raw32_samples(raw, n, 1);
-
-            row0 = w * 4;
-            p0 = buf0 = g_malloc(n * 4);
-            for (uint32_t y = 0; y < h; y++) {
-                for (uint32_t x = 0; x < w; x++) {
-                    int r, g, b;
-
-                    isp_raw_rgb(v8, w, h, isp_raw_order(s), x, y, &r, &g,
-                                &b);
-                    stl_le_p(buf0 + ((size_t)y * w + x) * 4,
-                             r << 16 | g << 8 | b);
-                }
-            }
-        }
-        break;
-    case RAW32_YUV:
-        if (fmt == 4) {
-            g_autofree uint8_t *v8 = isp_raw32_samples(raw, n, 1);
-
-            row0 = row1 = w;
-            rows1 = h / 2;
-            p0 = buf0 = g_malloc(n * 3 / 2);
-            p1 = buf0 + n;
-            isp_raw_yuv(v8, w, h, isp_raw_order(s), w, h, buf0, buf0 + n);
-            if (!extract32(ctl, 24, 1)) {
-                for (size_t i = 0; i < n / 2; i += 2) {
-                    uint8_t t = buf0[n + i];
-
-                    buf0[n + i] = buf0[n + i + 1];
-                    buf0[n + i + 1] = t;
-                }
-            }
-        }
-        break;
-    default:
-        break;
-    }
-    if (!p0 && !p1) {
-        return;
-    }
-    if (p0) {
-        isp_raw32_plane(s, s->w32_q[0][0], p0, row0, h, st0);
-    }
-    if (p1 && s->w32_n[1]) {
-        isp_raw32_plane(s, s->w32_q[1][0], p1, row1, rows1, st1);
-    }
-    trace_ingenic_isp_raw32_wdma(frame, s->w32_q[0][0], tap, fmt);
-    s->w32_c[0] = (s->w32_c[0] + 1) & 7;
-    s->w32_c[1] = (s->w32_c[1] + 1) & 7;
-    isp_raise(s, l->pipe[0].int_sta, RAW32_INT_WDMA);
-    isp_tick(s, &l->dma, RAW_DMA_WDMA);
-}
-
-/* The VIC's input size, 0 if unset */
-static bool isp_raw32_size(IngenicIspState *s, uint32_t *w, uint32_t *h)
-{
-    const IngenicIspLayout *l = isp_layout(s);
-    uint32_t size = VIC(0, l->vic_size);
-
-    *w = (size >> 16) & ~1;
-    *h = (size & 0xffff) & ~1;
-    return *w && *h;
-}
-
-/* Whether the WDMA has work at a frame, its module's output being modelled */
-static bool isp_raw32_wdma_busy(IngenicIspState *s)
-{
-    uint32_t ctl = R(isp_layout(s)->raw32 + RAW32_CTL);
-
-    return isp_raw32_class(extract32(ctl, 0, 8)) &&
-           (s->w32_en ? s->w32_n[0] : s->w32_pend);
-}
-
-/* The frame of @sensor into the WDMA */
-static void isp_raw32_wdma_frame(IngenicIspState *s, ImageSensorState *sensor,
-                                 uint32_t frame)
-{
-    uint32_t w, h;
-    g_autofree uint16_t *raw = NULL;
-    uint16_t keep = ~((1u << (16 - isp_vic_bits(s, 0))) - 1);
-
-    if (!isp_raw32_wdma_busy(s)) {
-        return;
-    }
-    if (!s->w32_en) {
-        isp_raw32_flush(s);
-        return;
-    }
-    if (!isp_raw32_size(s, &w, &h)) {
-        return;
-    }
-    raw = g_malloc((size_t)w * h * 2);
-    image_sensor_render_bayer(sensor, frame, w, h, raw);
-    for (size_t i = 0; i < (size_t)w * h; i++) {
-        raw[i] &= keep;
-    }
-    isp_raw32_wdma_out(s, raw, w, h, frame);
-}
-
-/* The RDMA's frame at @addr, which the WDMA takes as the core's input */
-static void isp_raw32_rdma_out(IngenicIspState *s, uint32_t addr,
-                               uint32_t stride)
-{
-    const IngenicIspLayout *l = isp_layout(s);
-    uint32_t w, h, tap = extract32(R(l->raw32 + RAW32_CTL), 0, 8);
-    g_autofree uint16_t *raw = NULL;
-    g_autofree uint8_t *row = NULL;
-
-    if (tap < isp_raw32_inject(s) || !isp_raw32_wdma_busy(s)) {
-        return;
-    }
-    if (!s->w32_en) {
-        isp_raw32_flush(s);
-        return;
-    }
-    if (!isp_raw32_size(s, &w, &h)) {
-        return;
-    }
-    raw = g_malloc((size_t)w * h * 2);
-    row = g_malloc(w * 2);
-    for (uint32_t y = 0; y < h; y++) {
-        address_space_read(&address_space_memory, addr + (hwaddr)y * stride,
-                           MEMTXATTRS_UNSPECIFIED, row, w * 2);
-        for (uint32_t x = 0; x < w; x++) {
-            raw[(size_t)y * w + x] = lduw_le_p(row + 2 * x);
-        }
-    }
-    isp_raw32_wdma_out(s, raw, w, h, 0);
 }
 
 /* @v in the curve of nodes @x (@n of them, 10 bits) from @y by @slope */
@@ -13340,83 +13217,759 @@ static void isp_t32_ysp(IngenicIspState *s, uint8_t *y, uint32_t w,
 }
 
 /*
- * The RDMA's NV12 frame, in at module @inj, through the stages the model has
- * and out by the WDMA where that takes a module behind it: the Y at +0x104c
- * (its lines +0x1054 bits 15:0 apart), the Cb and Cr at +0x1050 (+0x1058),
- * whose write starts it. The core and its channels do not take it here.
+ * The stages of a T32 from the Bayer frame to NV12, measured on a T32LQ with
+ * synthetic frames of the RDMA's: random samples and cells, every stage with
+ * settings of its own beside the driver's. Exact but where it says so. They
+ * only run for the raw WDMA's taps: the scene is a finished picture.
+ *
+ * - The black level and the gains (0x3000), behind the point 19 taps: the
+ *   samples have 12 bits there (their low four go). +0x40 bit 0 takes off 16
+ *   times the 12 bits of the sample's place in a 4 x 4 cell (+0x44 and +0x48,
+ *   halfwords of the first line, the two words swapped on the third; +0x17c
+ *   and +0x180 the second and fourth), and with +0x4c bit 0 multiplies by
+ *   +0x50 / 4096. +0x54 bit 0 is for the gains in 1024ths: +0x58 R and, in
+ *   the high half, G, +0x5c B. Each step rounds, and holds at 65535.
+ *
+ * - Lens shading (0x5000): the table written through 0x32024 (after a 1 to
+ *   0x32020, three words an entry) has 12 bit gains, two nodes' R, G and B an
+ *   entry, +0x44 bits 21:16 entries a line; 2048 is 1, less the shift of
+ *   +0x44. A node comes every +0x40 bits 6:0 samples (22:16 lines), from bits
+ *   14:8 (30:24) before the frame's start. Between nodes isp_t32_lerp(), along
+ *   the line first, a step every second sample. +0x50's byte is how much of
+ *   the gain counts, in 256ths, 255 all of it.
+ *
+ * - White balance (0x6000): +0x40 R and, in the high half, G, +0x44 B.
+ *
+ * - The colour matrix (0x9000) on 12 bits a colour, +0x40 to +0x50, 1024 for
+ *   1. Its result is held to 12 bits, and it counts less from +0x54's upper
+ *   to its lower limit of the largest colour, and from +0x60's of the
+ *   saturation (the largest less the least, over the largest, in 4096ths):
+ *   the lesser share of the two. Then the colours move from the middle of
+ *   their largest and least by a gain of the hue (six nodes from +0x78, at
+ *   red, yellow and so on), times a share by +0x64 and +0x68's limits of the
+ *   saturation. 99.7 % of samples come out the same at 12 bits, the rest one
+ *   or two off.
+ *
+ * - Gamma: three tables (R, G, B) of 128 stretches, two 12 bit values each,
+ *   written through 0x32044, 0x32064 and 0x32084; out come 8 bits.
+ *
+ * - The CSC (0xb000) with +0x48 to +0x58 to NV12: Cb and Cr are made for each
+ *   pixel, held to their limits, and four averaged, a half toward 128. Passed
+ *   by, it puts R, G and B out as Y, Cb and Cr.
+ *
+ * What the TOP's word passes by: bits 1 (the black level, not the gains), 2,
+ * 3, 6, 7 and 9 those above; 4 the tone mapping, which goes by a sample's
+ * surroundings, and 5 the demosaic, neither of them modelled: with both passed
+ * by a pixel's three colours are its sample. The defog between gamma and the
+ * CSC let every frame through as it was.
+ *
+ * Not modelled, and then a stage passes the frame on: the lens shading's ring
+ * mode (+0x60 bit 0) and its fade by brightness (+0x48 bit 31), the shifts and
+ * offsets at +0x3060, the matrix's bright fade (+0x58 bit 12) and soft limit
+ * (+0x6c bit 0) and other weights than 64 at +0x90. Assumed: that the CSC
+ * takes the gamma's 8 bits, and that the matrix's own tap cuts its 12.
  */
-static void isp_raw32_nv12(IngenicIspState *s, unsigned inj)
+#define T32_BYPASS_BLC      BIT(1)
+#define T32_BYPASS_LSC      BIT(2)
+#define T32_BYPASS_AWB      BIT(3)
+#define T32_BYPASS_TMO      BIT(4)
+#define T32_BYPASS_DMSC     BIT(5)
+#define T32_BYPASS_CCM      BIT(6)
+#define T32_BYPASS_GAMMA    BIT(7)
+#define T32_BYPASS_CSC      BIT(9)
+#define T32_LSC_PORT        0x32020
+#define T32_GAMMA_PORT      0x32040     /* R, G and B, 0x20 apart */
+
+static uint32_t isp_t32_mul(uint32_t v, uint32_t gain, unsigned shift)
+{
+    return MIN(((uint64_t)v * gain + (1u << (shift - 1))) >> shift, 65535);
+}
+
+/* A table's port: a 1 to its control word starts it, then its words */
+static void isp_t32_port_write(IngenicIspState *s, hwaddr off, uint32_t v)
+{
+    unsigned t = (off - T32_LSC_PORT) / 0x20;   /* 0 the LSC's */
+    uint32_t *tab = t ? s->t32_gamma[t - 1] : s->t32_lsc;
+    uint32_t len = t ? T32_GAMMA_WORDS : T32_LSC_WORDS;
+
+    if (!(off & 4)) {
+        s->t32_port_n[t] = v & 1 ? 0 : s->t32_port_n[t];
+    } else if (s->t32_port_n[t] < len) {
+        tab[s->t32_port_n[t]++] = v;
+    }
+}
+
+/* From @a to @b, @i of the cell's @m steps on */
+static int32_t isp_t32_lerp(int32_t a, int32_t b, unsigned i, unsigned m)
+{
+    unsigned k = m > 1 ? 32 - clz32(m - 1) : 0, r = (16u << k) / m;
+    uint32_t t = (abs(b - a) * i) >> k, d = t * (r >> 4);
+
+    /* the hardware adds 1 / m up from four bits, each part cut */
+    for (unsigned n = 1; n <= 4; n++) {
+        d += r & (16 >> n) ? t >> n : 0;
+    }
+    return b < a ? a - (int32_t)d : a + (int32_t)d;
+}
+
+/* The lens shading's gain for colour @c at node @n */
+static int32_t isp_t32_lsc_node(IngenicIspState *s, unsigned c, uint32_t n)
+{
+    const uint32_t *e = s->t32_lsc + MIN(n / 2, T32_LSC_WORDS / 3 - 1) * 3;
+    unsigned bit = c * 24 + n % 2 * 12;
+    uint64_t lo = e[bit / 32], hi = bit / 32 < 2 ? e[bit / 32 + 1] : 0;
+
+    return ((hi << 32 | lo) >> (bit % 32)) & 0xfff;
+}
+
+static void isp_t32_lsc(IngenicIspState *s, uint16_t *raw, uint32_t w,
+                        uint32_t h)
+{
+    uint32_t mesh = R(0x5040), mode = R(0x5044), part = R(0x5050) & 0xff;
+    unsigned mx = extract32(mesh, 0, 7) / 2, my = extract32(mesh, 16, 7) / 2;
+    unsigned pitch = extract32(mode, 16, 6) * 2;
+    ImageSensorBayer order = isp_raw_order(s);
+
+    if (!mx || !my || (R(0x5060) & 1) || (R(0x5048) >> 31)) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: LSC settings not modelled\n");
+        return;
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t yy = ((y & ~1) + extract32(mesh, 24, 7)) / 2;
+
+        for (uint32_t x = 0; x < w; x++, raw++) {
+            uint32_t xx = ((x & ~1) + extract32(mesh, 8, 7)) / 2;
+            uint32_t n = yy / my * pitch + xx / mx;
+            unsigned at = image_sensor_bayer_at(order, x, y), c = (at + 1) / 2;
+            unsigned shift = extract32(mode, c * 4, 2);
+            int32_t one = 2048 >> shift, g[2];
+
+            for (unsigned k = 0; k < 2; k++) {
+                g[k] = isp_t32_lerp(isp_t32_lsc_node(s, c, n + k * pitch),
+                                    isp_t32_lsc_node(s, c, n + k * pitch + 1),
+                                    xx % mx, mx);
+            }
+            g[0] = isp_t32_lerp(g[0], g[1], yy % my, my);
+            if (part != 255) {
+                g[0] = one + (((g[0] - one) * (int32_t)part + 128) >> 8);
+            }
+            *raw = isp_t32_mul(*raw, g[0] << shift, 11);
+        }
+    }
+}
+
+/* The Bayer frame @raw, in at module @from, as module @to puts it out */
+static void isp_t32_bayer(IngenicIspState *s, uint16_t *raw, uint32_t w,
+                          uint32_t h, unsigned from, unsigned to)
+{
+    ImageSensorBayer order = isp_raw_order(s);
+    uint32_t top = R(ISP_TOP_BYPASS);
+    size_t n = (size_t)w * h;
+
+    for (size_t i = 0; from < 20 && i < n; i++) {
+        raw[i] &= 0xfff0;
+    }
+    if (from <= 20 && to >= 20) {
+        bool black = !(top & T32_BYPASS_BLC) && (R(0x3040) & 1);
+        uint32_t slope = R(0x304c) & 1 ? R(0x3050) & 0x1fff : 4096;
+        uint32_t gain[3] = { 1024, 1024, 1024 };
+
+        if (R(0x3054) & 1) {
+            gain[0] = extract32(R(0x3058), 0, 14);
+            gain[1] = extract32(R(0x3058), 16, 14);
+            gain[2] = extract32(R(0x305c), 0, 14);
+        }
+        if (R(0x3060) || R(0x3064)) {
+            qemu_log_mask(LOG_UNIMP, "ingenic-isp: 0x3060 not modelled\n");
+        }
+        for (size_t i = 0; i < n; i++) {
+            uint32_t x = i % w, y = i / w, v = raw[i];
+
+            if (black) {
+                /* a line's two words, the second first on lines 2 and 3 */
+                hwaddr at = (y & 1 ? 0x317c : 0x3044) +
+                            4 * ((x >> 1 ^ y >> 1) & 1);
+                uint32_t b = extract32(R(at), x % 2 * 16, 12) * 16;
+
+                v = isp_t32_mul(v > b ? v - b : 0, slope, 12);
+            }
+            raw[i] = isp_t32_mul(
+                v, gain[(image_sensor_bayer_at(order, x, y) + 1) / 2], 10);
+        }
+    }
+    if (from <= 21 && to >= 21 && !(top & T32_BYPASS_LSC)) {
+        isp_t32_lsc(s, raw, w, h);
+    }
+    if (from <= 22 && to >= 22 && !(top & T32_BYPASS_AWB)) {
+        uint32_t gain[3] = { extract32(R(0x6040), 0, 14),
+                             extract32(R(0x6040), 16, 14),
+                             extract32(R(0x6044), 0, 14) };
+
+        for (size_t i = 0; i < n; i++) {
+            unsigned at = image_sensor_bayer_at(order, i % w, i / w);
+
+            raw[i] = isp_t32_mul(raw[i], gain[(at + 1) / 2], 10);
+        }
+    }
+    for (size_t i = 0; to >= 24 && i < n; i++) {
+        raw[i] &= 0xfff0;
+    }
+}
+
+/* 0 up to @lo, 1024 from @hi on, by @slope >> @shift between */
+static uint32_t isp_t32_ramp(uint32_t v, uint32_t lo, uint32_t hi,
+                             uint32_t slope, unsigned shift)
+{
+    if (v >= hi) {
+        return 1024;
+    }
+    return v <= lo ? 0 : MIN(((v - lo) * slope + (1u << shift >> 1)) >> shift,
+                             1024);
+}
+
+/* @v / 1024, a half away from 0 */
+static int32_t isp_t32_div1024(int32_t v)
+{
+    return v < 0 ? -((-v + 512) >> 10) : (v + 512) >> 10;
+}
+
+static void isp_t32_ccm(IngenicIspState *s, uint16_t *p, size_t n)
+{
+    uint32_t dark = R(0x9054), pale = R(0x9060), tint = R(0x9064);
+    int32_t m[9], hue[6];
+
+    /* 0x9050 bit 20: the dark share is by the largest colour, not the luma */
+    if ((R(0x9058) & BIT(12)) || (R(0x906c) & 1) ||
+        ((dark & 1) && !(R(0x9050) & BIT(20))) ||
+        R(0x9090) != 0x40404040 || (R(0x9094) & 0xffff) != 0x4040) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: CCM settings not modelled\n");
+        return;
+    }
+    for (unsigned i = 0; i < 9; i++) {
+        m[i] = sextract32(R(0x9040 + i / 2 * 4), i % 2 * 16, 14);
+    }
+    for (unsigned i = 0; i < 6; i++) {
+        hue[i] = extract32(R(0x9078 + i / 2 * 4), i % 2 * 16, 14);
+    }
+    for (size_t i = 0; i < n; i++, p += 3) {
+        int32_t hi = MAX(MAX(p[0], p[1]), p[2]), v[3];
+        int32_t lo = MIN(MIN(p[0], p[1]), p[2]);
+        uint32_t sat = hi ? MIN((((hi - lo) << 12) + hi / 2) / hi, 4095) : 0;
+        int32_t part = 1024, gain = 1024, mid;
+
+        if (dark & 1) {
+            part = isp_t32_ramp(hi, extract32(dark, 4, 11),
+                                extract32(dark, 16, 11),
+                                extract32(R(0x9058), 0, 10), dark >> 28);
+        }
+        if (pale & 1) {
+            part = MIN(part, isp_t32_ramp(sat, extract32(pale, 4, 11),
+                                          extract32(pale, 16, 11),
+                                          extract32(tint, 0, 10), pale >> 28));
+        }
+        for (unsigned k = 0; k < 3; k++) {
+            int32_t t = (m[3 * k] * p[0] + m[3 * k + 1] * p[1] +
+                         m[3 * k + 2] * p[2] + 512) >> 10;
+
+            t = MIN(MAX(t, 0), 4095) - p[k];
+            v[k] = p[k] + ((t * part + 512) >> 10);
+        }
+
+        hi = MAX(MAX(v[0], v[1]), v[2]);
+        lo = MIN(MIN(v[0], v[1]), v[2]);
+        if (hi > lo) {
+            unsigned top = hi == v[0] ? 0 : hi == v[1] ? 1 : 2, node;
+            int32_t d = v[(top + 1) % 3] - v[(top + 2) % 3], range = hi - lo;
+            int32_t f, a;
+
+            node = top * 2;
+            if (d < 0) {
+                d += range;
+                node += 5;
+            }
+            if (d == range) {
+                d = 0;
+                node++;
+            }
+            node %= 6;
+            f = ((d << 10) + range / 2) / range;
+            a = hue[node];
+            gain = a + (((hue[(node + 1) % 6] - a) * f + 512) >> 10);
+        }
+        if (tint & BIT(12)) {
+            gain = (gain * isp_t32_ramp(sat, extract32(tint, 16, 11),
+                                        extract32(R(0x9068), 0, 11),
+                                        extract32(R(0x9068), 12, 10),
+                                        tint >> 28) + 512) >> 10;
+        }
+        mid = (hi + lo + 1) >> 1;
+        for (unsigned k = 0; k < 3; k++) {
+            v[k] = mid + isp_t32_div1024((v[k] - mid) * gain);
+            p[k] = MIN(MAX(v[k], 0), 4095);
+        }
+    }
+}
+
+/* @n pixels of three 12 bit colours, in at module @from and out of @to */
+static void isp_t32_rgb(IngenicIspState *s, uint16_t *p, size_t n,
+                        unsigned from, unsigned to)
+{
+    uint32_t top = R(ISP_TOP_BYPASS);
+
+    if (from <= 32 && to >= 32 && !(top & T32_BYPASS_CCM)) {
+        isp_t32_ccm(s, p, n);
+    }
+    if (from <= 33 && to >= 33 && !(top & T32_BYPASS_GAMMA)) {
+        for (size_t i = 0; i < n * 3; i++) {
+            uint32_t seg = s->t32_gamma[i % 3][p[i] >> 5];
+            int32_t a = extract32(seg, 0, 12), d = extract32(seg, 12, 12) - a;
+            int32_t t = (abs(d) * (p[i] & 31) + 16) >> 5;
+
+            t = d < 0 ? a - t : a + t;
+            p[i] = MIN((t + 8) >> 4, 255) << 4;
+        }
+    }
+}
+
+static void isp_t32_csc(IngenicIspState *s, const uint16_t *p, uint32_t w,
+                        uint32_t h, uint8_t *y, uint8_t *uv)
+{
+    uint32_t my = R(0xb048), mu = R(0xb04c), mv = R(0xb050);
+    uint32_t off = R(0xb054), lim = R(0xb058);
+    /* Y's and the other two's */
+    const int32_t add[2] = { extract32(off, 0, 8), extract32(off, 8, 8) };
+    const int32_t least[2] = { extract32(lim, 0, 8), extract32(lim, 16, 8) };
+    const int32_t most[2] = { extract32(lim, 8, 8), extract32(lim, 24, 8) };
+    bool pass = (R(ISP_TOP_BYPASS) & T32_BYPASS_CSC) || (R(0xb040) & 1);
+    const int32_t m[3][3] = {
+        { extract32(my, 0, 9), extract32(my, 10, 10), extract32(my, 20, 9) },
+        { -(int32_t)extract32(mu, 0, 9), -(int32_t)extract32(mu, 10, 9),
+          extract32(mu, 20, 10) },
+        { extract32(mv, 0, 10), -(int32_t)extract32(mv, 10, 9),
+          -(int32_t)extract32(mv, 20, 9) },
+    };
+
+    if (!pass && (R(0xb040) || R(0xb044))) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: CSC settings not modelled\n");
+    }
+    for (uint32_t j = 0; j < h; j += 2) {
+        for (uint32_t i = 0; i < w; i += 2) {
+            int32_t sum[2] = { -512, -512 };
+
+            for (unsigned k = 0; k < 4; k++) {
+                size_t at = (size_t)(j + k / 2) * w + i + k % 2;
+                int32_t v[3];
+
+                for (unsigned c = 0; c < 3; c++) {
+                    const uint16_t *q = p + at * 3;
+
+                    if (pass) {
+                        v[c] = q[c] >> 4;
+                        continue;
+                    }
+                    v[c] = (m[c][0] * (q[0] >> 4) + m[c][1] * (q[1] >> 4) +
+                            m[c][2] * (q[2] >> 4) + 512) >> 10;
+                    v[c] = MIN(MAX(v[c] + add[c > 0], least[c > 0]),
+                               most[c > 0]);
+                }
+                y[at] = v[0];
+                sum[0] += v[1];
+                sum[1] += v[2];
+            }
+            for (unsigned c = 0; c < 2; c++) {
+                int32_t t = (abs(sum[c]) + 1) >> 2;
+
+                uv[(size_t)j / 2 * w + i + c] = 128 + (sum[c] < 0 ? -t : t);
+            }
+        }
+    }
+}
+
+/* NV12 at @pic, in at module @from, through the stages up to @to */
+static uint8_t *isp_t32_yuv(IngenicIspState *s, uint8_t *pic, uint32_t w,
+                            uint32_t h, unsigned from, unsigned to)
 {
     const IngenicIspLayout *l = isp_layout(s);
-    hwaddr base = l->raw32;
-    uint32_t ctl = R(base + RAW32_CTL), tap = extract32(ctl, 0, 8);
-    uint32_t w, h, top = R(ISP_TOP_BYPASS);
-    g_autofree uint8_t *pic = NULL, *out = NULL;
-    size_t n;
+    uint32_t top = R(ISP_TOP_BYPASS);
+    size_t n = (size_t)w * h;
 
+    if ((from <= 38 && to >= 38 && !(top & T32_BYPASS_LCE)) ||
+        (from <= 41 && to >= 41 && !(top & T32_BYPASS_CLM)) ||
+        (from <= 51 && to >= 51 && !(top & T32_BYPASS_CDNS))) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: the T32's LCE, CLM and CDNS "
+                      "not modelled, the frame passes\n");
+    }
+    if (from <= 39 && to >= 39) {
+        uint8_t *out = g_malloc(n * 3 / 2);
+        IspYdns p = { .w = w, .h = h, .y = pic, .uv = pic + n,
+                      .oy = out, .ouv = out + n };
+
+        if (isp_ydns(s, &p)) {
+            g_free(pic);
+            pic = out;
+        } else {
+            g_free(out);
+        }
+    }
+    if (l->bcsh && from <= 40 && to >= 40 && !(top & T32_BYPASS_BCSH)) {
+        isp_t32_bcsh(s, pic, pic + n, w, h);
+    }
+    if (l->ysp && from <= 49 && to >= 49 && !(top & T32_BYPASS_YSP)) {
+        isp_t32_ysp(s, pic, w, h);
+    }
+    return pic;
+}
+
+/* The planes of a frame to the first addresses pushed, and its done */
+static void isp_raw32_wdma_done(IngenicIspState *s, uint32_t frame,
+                                const uint8_t *p0, uint32_t row0,
+                                uint32_t rows0, const uint8_t *p1,
+                                uint32_t row1, uint32_t rows1)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t ctl = R(l->raw32 + RAW32_CTL), st = R(l->raw32 + RAW32_STRIDE);
+
+    if (!p0 && !p1) {
+        return;
+    }
+    if (p0) {
+        isp_raw32_plane(s, s->w32_q[0][0], p0, row0, rows0, st & 0xffff);
+    }
+    if (p1 && s->w32_n[1]) {
+        isp_raw32_plane(s, s->w32_q[1][0], p1, row1, rows1, st >> 16);
+    }
+    trace_ingenic_isp_raw32_wdma(frame, s->w32_q[0][0], ctl & 0xff,
+                                 extract32(ctl, 16, 3));
+    s->w32_c[0] = (s->w32_c[0] + 1) & 7;
+    s->w32_c[1] = (s->w32_c[1] + 1) & 7;
+    isp_raise(s, l->pipe[0].int_sta, RAW32_INT_WDMA);
+    isp_tick(s, &l->dma, RAW_DMA_WDMA);
+}
+
+/* The NV12 frame @pic at the WDMA's module, Cr first unless bit 24 is set */
+static void isp_raw32_wdma_yuv(IngenicIspState *s, uint8_t *pic, uint32_t w,
+                               uint32_t h, uint32_t frame)
+{
+    uint32_t ctl = R(isp_layout(s)->raw32 + RAW32_CTL);
+    size_t n = (size_t)w * h;
+
+    if (!extract32(ctl, 24, 1)) {
+        for (size_t i = n; i < n * 3 / 2; i += 2) {
+            uint8_t t = pic[i];
+
+            pic[i] = pic[i + 1];
+            pic[i + 1] = t;
+        }
+    }
+    isp_raw32_wdma_done(s, frame, pic, w, h, pic + n, w, h / 2);
+}
+
+/*
+ * The WDMA's frame from @rgb, three 12 bit colours a pixel at module @from:
+ * an RGB module's 0x00RRGGBB, or NV12 from the CSC on
+ */
+static void isp_raw32_wdma_rgb(IngenicIspState *s, uint16_t *rgb, uint32_t w,
+                               uint32_t h, unsigned from, uint32_t frame)
+{
+    uint32_t ctl = R(isp_layout(s)->raw32 + RAW32_CTL);
+    unsigned tap = extract32(ctl, 0, 8), fmt = extract32(ctl, 16, 3);
+    size_t n = (size_t)w * h;
+    g_autofree uint8_t *buf = NULL;
+
+    isp_t32_rgb(s, rgb, n, from, tap);
+    if (tap < 35) {
+        if (fmt != 2) {
+            return;
+        }
+        buf = g_malloc(n * 4);
+        for (size_t i = 0; i < n; i++) {
+            const uint16_t *q = rgb + i * 3;
+
+            stl_le_p(buf + i * 4, q[0] >> 4 << 16 | q[1] >> 4 << 8 | q[2] >> 4);
+        }
+        isp_raw32_wdma_done(s, frame, buf, w * 4, h, NULL, 0, 0);
+    } else if (fmt == 4) {
+        buf = g_malloc(n * 3 / 2);
+        isp_t32_csc(s, rgb, w, h, buf, buf + n);
+        buf = isp_t32_yuv(s, buf, w, h, 35, tap);
+        isp_raw32_wdma_yuv(s, buf, w, h, frame);
+    }
+}
+
+/*
+ * The raw WDMA: the @w x @h samples @raw (16 bits, as the VIC sends them), in
+ * at module @from. Past a stage that is not modelled the RGB module (25) and
+ * the NV12 ones have the frame's own colours.
+ */
+static void isp_raw32_wdma_out(IngenicIspState *s, uint16_t *raw, uint32_t w,
+                               uint32_t h, unsigned from, uint32_t frame)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t ctl = R(l->raw32 + RAW32_CTL);
+    uint32_t tap = extract32(ctl, 0, 8), fmt = extract32(ctl, 16, 3);
+    size_t n = (size_t)w * h;
+    g_autofree uint8_t *buf0 = NULL, *buf1 = NULL;
+    unsigned class = isp_raw32_class(s, tap);
+    uint32_t row0 = 0, row1 = 0, rows1 = h;
+
+    if (class == RAW32_BAYER) {
+        if (l->bcsh) {
+            isp_t32_bayer(s, raw, w, h, from, tap);
+        }
+        if ((fmt & 3) != 3) {
+            row0 = w << (fmt & 3);
+            buf0 = isp_raw32_samples(raw, n, 1 << (fmt & 3));
+        }
+        if (fmt == 4 || fmt >= 6) {
+            /* 4: the 16-bit frame as a stream of lines of w bytes, h / 2 */
+            row1 = fmt == 4 ? w : w * 2;
+            rows1 = fmt == 4 ? h / 2 : h;
+            buf1 = isp_raw32_samples(raw, n, 2);
+        }
+        isp_raw32_wdma_done(s, frame, buf0, row0, h, buf1, row1, rows1);
+    } else if (isp_t32_bayer_to_rgb(s)) {
+        g_autofree uint16_t *rgb = g_new(uint16_t, n * 3);
+
+        isp_t32_bayer(s, raw, w, h, from, 25);
+        for (size_t i = 0; i < n * 3; i++) {
+            rgb[i] = raw[i / 3] >> 4;
+        }
+        isp_raw32_wdma_rgb(s, rgb, w, h, 25, frame);
+    } else if (class == RAW32_RGB && fmt == 2) {
+        g_autofree uint8_t *v8 = isp_raw32_samples(raw, n, 1);
+
+        buf0 = g_malloc(n * 4);
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t x = 0; x < w; x++) {
+                int r, g, b;
+
+                isp_raw_rgb(v8, w, h, isp_raw_order(s), x, y, &r, &g, &b);
+                stl_le_p(buf0 + ((size_t)y * w + x) * 4,
+                         r << 16 | g << 8 | b);
+            }
+        }
+        isp_raw32_wdma_done(s, frame, buf0, w * 4, h, NULL, 0, 0);
+    } else if (class == RAW32_YUV && fmt == 4) {
+        g_autofree uint8_t *v8 = isp_raw32_samples(raw, n, 1);
+
+        buf0 = g_malloc(n * 3 / 2);
+        isp_raw_yuv(v8, w, h, isp_raw_order(s), w, h, buf0, buf0 + n);
+        isp_raw32_wdma_yuv(s, buf0, w, h, frame);
+    }
+}
+
+/* The VIC's input size, 0 if unset */
+static bool isp_raw32_size(IngenicIspState *s, uint32_t *w, uint32_t *h)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+    uint32_t size = VIC(0, l->vic_size);
+
+    *w = (size >> 16) & ~1;
+    *h = (size & 0xffff) & ~1;
+    return *w && *h;
+}
+
+/* Whether the WDMA has work at a frame, its module's output being modelled */
+static bool isp_raw32_wdma_busy(IngenicIspState *s)
+{
+    uint32_t tap = extract32(R(isp_layout(s)->raw32 + RAW32_CTL), 0, 8);
+
+    if (!isp_raw32_class(s, tap)) {
+        if (s->w32_en && tap >= 20 && tap <= 34) {
+            qemu_log_mask(LOG_UNIMP, "ingenic-isp: no raw WDMA frame of "
+                          "module %u: a stage before it is not modelled\n",
+                          tap);
+        }
+        return false;
+    }
+    return s->w32_en ? s->w32_n[0] : s->w32_pend;
+}
+
+/* The frame of @sensor into the WDMA */
+static void isp_raw32_wdma_frame(IngenicIspState *s, ImageSensorState *sensor,
+                                 uint32_t frame)
+{
+    uint32_t w, h;
+    g_autofree uint16_t *raw = NULL;
+    uint16_t keep = ~((1u << (16 - isp_vic_bits(s, 0))) - 1);
+
+    if (!isp_raw32_wdma_busy(s)) {
+        return;
+    }
+    if (!s->w32_en) {
+        isp_raw32_flush(s);
+        return;
+    }
     if (!isp_raw32_size(s, &w, &h)) {
         return;
     }
-    if (tap > inj && isp_raw32_wdma_busy(s) && !s->w32_en) {
-        isp_raw32_flush(s);
-    } else if (tap > inj && isp_raw32_wdma_busy(s) &&
-               extract32(ctl, 16, 3) == 4) {
-        n = (size_t)w * h;
-        pic = g_malloc(n * 3 / 2);
-        for (uint32_t y = 0; y < h * 3 / 2; y++) {
-            hwaddr a = y < h ? R(base + RAW32_RDMA_ADDR) + (hwaddr)y *
-                               (R(base + RAW32_RDMA_STRIDE) & 0xffff)
-                             : R(base + RAW32_RDMA_UV) + (hwaddr)(y - h) *
-                               (R(base + RAW32_RDMA_UV_STRIDE) & 0xffff);
-
-            address_space_read(&address_space_memory, a,
-                               MEMTXATTRS_UNSPECIFIED, pic + (size_t)y * w,
-                               w);
-        }
-        if (inj <= 39 && tap >= 39) {
-            IspYdns p = { .w = w, .h = h, .y = pic, .uv = pic + n };
-
-            out = g_malloc(n * 3 / 2);
-            p.oy = out;
-            p.ouv = out + n;
-            if (isp_ydns(s, &p)) {
-                uint8_t *t = pic;
-
-                pic = out;
-                out = t;
-            }
-        }
-        if (l->bcsh && inj <= 40 && tap >= 40 && !(top & T32_BYPASS_BCSH)) {
-            isp_t32_bcsh(s, pic, pic + n, w, h);
-        }
-        if (l->ysp && inj <= 49 && tap >= 49 && !(top & T32_BYPASS_YSP)) {
-            isp_t32_ysp(s, pic, w, h);
-        }
-        if (!extract32(ctl, 24, 1)) {
-            for (size_t i = n; i < n * 3 / 2; i += 2) {
-                uint8_t t = pic[i];
-
-                pic[i] = pic[i + 1];
-                pic[i + 1] = t;
-            }
-        }
-        isp_raw32_plane(s, s->w32_q[0][0], pic, w, h,
-                        R(base + RAW32_STRIDE) & 0xffff);
-        if (s->w32_n[1]) {
-            isp_raw32_plane(s, s->w32_q[1][0], pic + n, w, h / 2,
-                            R(base + RAW32_STRIDE) >> 16);
-        }
-        trace_ingenic_isp_raw32_wdma(0, s->w32_q[0][0], tap, 4);
-        s->w32_c[0] = (s->w32_c[0] + 1) & 7;
-        s->w32_c[1] = (s->w32_c[1] + 1) & 7;
-        isp_raise(s, l->pipe[0].int_sta, RAW32_INT_WDMA);
-        isp_tick(s, &l->dma, RAW_DMA_WDMA);
+    raw = g_malloc((size_t)w * h * 2);
+    image_sensor_render_bayer(sensor, frame, w, h, raw);
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        raw[i] &= keep;
     }
-    isp_raise(s, l->pipe[0].int_sta, RAW32_INT_RDMA);
-    isp_tick(s, &l->dma, RAW_DMA_RDMA);
-    isp_update(s);
+    isp_raw32_wdma_out(s, raw, w, h, 16, frame);
 }
 
+/*
+ * The RDMA's frame at @addr (NV12: its Cb and Cr at @uv) into the WDMA, if
+ * that takes a module behind the one it goes in at; at that module itself
+ * only a Bayer frame comes out
+ */
+static void isp_raw32_rdma_out(IngenicIspState *s, uint32_t addr, uint32_t uv)
+{
+    hwaddr base = isp_layout(s)->raw32;
+    uint32_t w, h, tap = extract32(R(base + RAW32_CTL), 0, 8);
+    uint32_t stride = R(base + RAW32_RDMA_STRIDE) & 0xffff;
+    uint32_t uv_stride = R(base + RAW32_RDMA_UV_STRIDE) & 0xffff;
+    unsigned in = isp_raw32_inject(s), class = isp_raw32_class(NULL, in);
+    g_autofree uint16_t *px = NULL;
+    g_autofree uint8_t *row = NULL, *pic = NULL;
+    size_t n;
+
+    if (tap < in || (tap == in && class != RAW32_BAYER) ||
+        !isp_raw32_wdma_busy(s)) {
+        return;
+    }
+    if (!s->w32_en) {
+        isp_raw32_flush(s);
+        return;
+    }
+    if (!isp_raw32_size(s, &w, &h)) {
+        return;
+    }
+    n = (size_t)w * h;
+    if (class == RAW32_YUV) {
+        if (extract32(R(base + RAW32_CTL), 16, 3) != 4) {
+            return;
+        }
+        pic = g_malloc(n * 3 / 2);
+        for (uint32_t y = 0; y < h * 3 / 2; y++) {
+            address_space_read(&address_space_memory,
+                               y < h ? addr + (hwaddr)y * stride :
+                                       uv + (hwaddr)(y - h) * uv_stride,
+                               MEMTXATTRS_UNSPECIFIED, pic + (size_t)y * w, w);
+        }
+        pic = isp_t32_yuv(s, pic, w, h, in, tap);
+        isp_raw32_wdma_yuv(s, pic, w, h, 0);
+        return;
+    }
+    px = g_new(uint16_t, class == RAW32_RGB ? n * 3 : n);
+    row = g_malloc(w * 4);
+    for (uint32_t y = 0; y < h; y++) {
+        uint16_t *o = px + (size_t)y * w * (class == RAW32_RGB ? 3 : 1);
+
+        address_space_read(&address_space_memory, addr + (hwaddr)y * stride,
+                           MEMTXATTRS_UNSPECIFIED, row,
+                           class == RAW32_RGB ? w * 4 : w * 2);
+        for (uint32_t x = 0; x < w; x++) {
+            if (class == RAW32_RGB) {
+                o[x * 3] = row[x * 4 + 2] << 4;
+                o[x * 3 + 1] = row[x * 4 + 1] << 4;
+                o[x * 3 + 2] = row[x * 4] << 4;
+            } else {
+                o[x] = lduw_le_p(row + 2 * x);
+            }
+        }
+    }
+    if (class == RAW32_RGB) {
+        isp_raw32_wdma_rgb(s, px, w, h, in, 0);
+    } else {
+        isp_raw32_wdma_out(s, px, w, h, in, 0);
+    }
+}
+
+/*
+ * The time a frame of the RDMA's takes to @what: its done (1) or the end of
+ * the WDMA's, which comes 0.62 ms before. A T32LQ, its core at 200 MHz, was
+ * done 18.90 ms after the write with 2560 x 1440: 65 clocks a line more than
+ * its samples, which other sizes are assumed to take as well.
+ */
+static int64_t isp_raw32_in_ns(IngenicIspState *s, bool done)
+{
+    uint32_t w, h;
+    int64_t t;
+
+    if (!isp_raw32_size(s, &w, &h)) {
+        return 0;
+    }
+    t = (int64_t)h * (w + 65) * SCALE_MS /
+        MAX(isp_clock_khz(s, isp_layout(s)->ispcdr), 1);
+    return done ? t : t * 1828 / 1890;
+}
+
+static void isp_raw32_in_drop(IngenicIspState *s)
+{
+    timer_del(s->w32_in_timer);
+    s->w32_in_n = s->w32_in_rd = s->w32_in_wr = 0;
+    s->w32_in_out = false;
+}
+
+/* The oldest frame written begins: a Bayer one is the core's as well */
+static void isp_raw32_in_start(IngenicIspState *s)
+{
+    uint32_t addr = s->w32_in_q[s->w32_in_rd][0];
+
+    R(isp_layout(s)->raw32 + RAW32_RDMA_LAST) = addr;
+    s->w32_in_out = false;
+    s->w32_in_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    timer_mod(s->w32_in_timer, s->w32_in_at + isp_raw32_in_ns(s, false));
+    if (isp_raw32_class(NULL, isp_raw32_inject(s)) == RAW32_BAYER) {
+        isp_raw_rdma_frame(s, addr);
+    }
+}
+
+static void isp_raw32_in_timer(void *opaque)
+{
+    isp_frame_due(opaque, ISP_DUE_RAW);
+}
+
+static void isp_raw32_in_step(IngenicIspState *s)
+{
+    const IngenicIspLayout *l = isp_layout(s);
+
+    if (!s->w32_in_n) {
+        return;
+    }
+    /* what it raises shows at once, as in isp_raw_rdma_frame() */
+    s->step_whole = true;
+    isp_txn_begin(s);
+    if (!s->w32_in_out) {
+        const uint32_t *q = s->w32_in_q[s->w32_in_rd];
+
+        s->w32_in_out = true;
+        isp_raw32_rdma_out(s, q[0], q[1]);
+        timer_mod(s->w32_in_timer, s->w32_in_at + isp_raw32_in_ns(s, true));
+    } else {
+        s->w32_in_rd = (s->w32_in_rd + 1) % INGENIC_ISP_RAW_FIFO;
+        s->w32_in_n--;
+        isp_raise(s, l->pipe[0].int_sta, RAW32_INT_RDMA);
+        isp_tick(s, &l->dma, RAW_DMA_RDMA);
+        if (s->w32_in_n) {
+            isp_raw32_in_start(s);
+        }
+    }
+    isp_update(s);
+    isp_txn_end(s);
+    s->step_whole = false;
+}
+
+/* A write of a frame's address: it waits for those before it */
+static void isp_raw32_in_push(IngenicIspState *s, uint32_t addr, uint32_t uv)
+{
+    if (!isp_vic_sensor(s, 0) || s->gated) {
+        return;
+    }
+    s->w32_in_q[s->w32_in_wr][0] = addr;
+    s->w32_in_q[s->w32_in_wr][1] = uv;
+    s->w32_in_wr = (s->w32_in_wr + 1) % INGENIC_ISP_RAW_FIFO;
+    s->w32_in_n = (s->w32_in_n + 1) & 7;
+    if (!s->w32_in_n) {
+        isp_raw32_in_drop(s);
+    } else if (s->w32_in_n == 1) {
+        isp_raw32_in_start(s);
+    }
+}
 /*
  * A VIC frame on a T32: into the WDMA at a module before the RDMA's, which
  * the frame ends at; true when it goes no further
@@ -13425,7 +13978,7 @@ static bool isp_raw32_vic_frame(IngenicIspState *s, ImageSensorState *sensor,
                                 uint32_t frame)
 {
     const IngenicIspLayout *l = isp_layout(s);
-    unsigned inj = isp_raw32_inject(s) ?: isp_raw32_inject_nv12(s);
+    unsigned inj = isp_raw32_inject(s);
 
     if (!inj || extract32(R(l->raw32 + RAW32_CTL), 0, 8) < inj) {
         isp_raw32_wdma_frame(s, sensor, frame);
@@ -13457,6 +14010,7 @@ static bool isp_raw32_write(IngenicIspState *s, hwaddr o, uint32_t v)
 {
     const IngenicIspLayout *l = isp_layout(s);
     hwaddr base = l->raw32;
+    unsigned in;
 
     switch (o) {
     case RAW32_PUSH0:
@@ -13487,18 +14041,24 @@ static bool isp_raw32_write(IngenicIspState *s, hwaddr o, uint32_t v)
         return true;
     case RAW32_RDMA_ADDR:
         R(base + o) = v;
-        if (isp_raw32_inject(s) && (R(base + RAW32_RDMA_MODE) & 0xf) == 1) {
-            R(base + RAW32_RDMA_LAST) = v;
-            isp_raw_rdma_frame(s, v);
+        in = isp_raw32_inject(s);
+        if (in >= 32 ? in <= 35 :
+            in && (R(base + RAW32_RDMA_MODE) & 0xf) == 1) {
+            isp_raw32_in_push(s, v, 0);
         }
         return true;
     case RAW32_RDMA_UV:
         R(base + o) = v;
-        if (isp_raw32_inject_nv12(s) && !s->gated) {
-            R(base + RAW32_RDMA_LAST) = R(base + RAW32_RDMA_ADDR);
-            isp_raw32_nv12(s, isp_raw32_inject_nv12(s));
+        if (isp_raw32_inject(s) > 35) {
+            isp_raw32_in_push(s, R(base + RAW32_RDMA_ADDR), v);
         }
         return true;
+    case RAW32_RDMA_FMT:
+        /* no module: what has not gone in yet does not */
+        if (!(v & 0xff)) {
+            isp_raw32_in_drop(s);
+        }
+        return false;
     }
     return false;
 }
@@ -13810,6 +14370,7 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr)
     const IngenicIspLayout *l = isp_layout(s);
     hwaddr base = l->raw_dma + RAW_RDMA;
     ImageSensorState *sensor = isp_vic_sensor(s, 0);
+    bool whole = s->step_whole;
 
     if (!sensor || s->gated) {
         return;
@@ -13825,22 +14386,19 @@ static void isp_raw_rdma_frame(IngenicIspState *s, uint32_t addr)
     trace_ingenic_isp_raw_rdma(addr, s->vic[0].frame, s->raw_in_bpp);
     isp_core_frame(s, sensor, s->vic[0].frame, 0, 0, false);
     isp_ivdc_start(s);
-    if (l->raw32) {
-        isp_raw32_rdma_out(s, addr, s->raw_in_stride);
-    }
     s->raw_in_bpp = 0;
     g_free(s->raw_in_v8);
     s->raw_in_v8 = NULL;
-    if (l->raw32) {
-        isp_raise(s, l->pipe[0].int_sta, RAW32_INT_RDMA);
-    } else if (s->rdma_done_n < INGENIC_ISP_RAW_FIFO) {
-        s->rdma_done[s->rdma_done_n++] = addr;
+    if (!l->raw32) {
+        if (s->rdma_done_n < INGENIC_ISP_RAW_FIFO) {
+            s->rdma_done[s->rdma_done_n++] = addr;
+        }
+        isp_tick(s, &l->dma, RAW_DMA_RDMA);
     }
-    isp_tick(s, &l->dma, RAW_DMA_RDMA);
     /* a T32's: no VIC takes it in, whose done the steps go by */
     s->step_whole = l->raw32;
     isp_update(s);
-    s->step_whole = false;
+    s->step_whole = whole;
 }
 
 /*
@@ -13925,7 +14483,7 @@ static void isp_core_kick(void *opaque)
 
 static void isp_core_timer(void *opaque)
 {
-    isp_frame_due(opaque, INGENIC_ISP_VICS);
+    isp_frame_due(opaque, ISP_DUE_CORE);
 }
 
 /*
@@ -14183,8 +14741,10 @@ static void isp_run_due(IngenicIspState *s)
         s->due &= ~BIT(n);
         if (n < INGENIC_ISP_VICS) {
             isp_frame(&s->vic[n]);
-        } else {
+        } else if (n == ISP_DUE_CORE) {
             isp_core_kick(s);
+        } else {
+            isp_raw32_in_step(s);
         }
     }
     s->from_loop = false;
@@ -14343,6 +14903,9 @@ static void isp_clock_now(void *opaque, int n, int level)
     }
     trace_ingenic_isp_clock(level);
     s->gated = !level;
+    if (s->gated) {
+        isp_raw32_in_drop(s);
+    }
     if (l->gate_holds && s->gated) {
         s->gated_at = now;
         for (unsigned v = 0; v < INGENIC_ISP_VICS; v++) {
@@ -15328,6 +15891,10 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         isp_raw32_write(s, off - l->raw32, v)) {
         return;
     }
+    if (l->bcsh && off >= T32_LSC_PORT && off < T32_LSC_PORT + 0x80 &&
+        !(off & 0x18)) {
+        isp_t32_port_write(s, off, v);
+    }
     if (isp_ram_stats(l)) {
         int port = isp_t41_ram_port(off);
 
@@ -15859,6 +16426,15 @@ static void ingenic_isp_reset_enter(Object *obj, ResetType type)
     memset(s->clk_logged, 0, sizeof(s->clk_logged));
 }
 
+/* The T32's tables, and what its RDMA has queued */
+static void isp_t32_tables_clear(IngenicIspState *s)
+{
+    isp_raw32_in_drop(s);
+    memset(s->t32_lsc, 0, sizeof(s->t32_lsc));
+    memset(s->t32_gamma, 0, sizeof(s->t32_gamma));
+    memset(s->t32_port_n, 0, sizeof(s->t32_port_n));
+}
+
 static void ingenic_isp_reset_hold(Object *obj, ResetType type)
 {
     IngenicIspState *s = INGENIC_ISP(obj);
@@ -15956,6 +16532,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     timer_del(s->start_timer);
     s->start_at = -1;
     s->start_waits = false;
+    isp_t32_tables_clear(s);
     timer_del(s->dones_timer);
     s->dones_ran = s->dones_waited = 0;
     isp_steps_stop(s, true);
@@ -16128,6 +16705,7 @@ static void ingenic_isp_init(Object *obj)
     s->late_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_late_timer, s);
     s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_start_timer, s);
     s->step_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_step_timer, s);
+    s->w32_in_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_raw32_in_timer, s);
     s->dones_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_dones_timer, s);
     s->step = UINT32_MAX;
     s->start_at = -1;
@@ -16653,6 +17231,52 @@ static const VMStateDescription vmstate_ingenic_isp_raw32_sub = {
     }
 };
 
+static bool isp_raw32_in_needed(void *opaque)
+{
+    return INGENIC_ISP(opaque)->w32_in_n;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_raw32_in_sub = {
+    /* not /raw32-*: the /raw32 before it would take it for its own */
+    .name = TYPE_INGENIC_ISP "/in-queue",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_raw32_in_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_2DARRAY(w32_in_q, IngenicIspState,
+                               INGENIC_ISP_RAW_FIFO, 2),
+        VMSTATE_UINT8(w32_in_n, IngenicIspState),
+        VMSTATE_UINT8(w32_in_rd, IngenicIspState),
+        VMSTATE_UINT8(w32_in_wr, IngenicIspState),
+        VMSTATE_BOOL(w32_in_out, IngenicIspState),
+        VMSTATE_INT64(w32_in_at, IngenicIspState),
+        VMSTATE_TIMER_PTR(w32_in_timer, IngenicIspState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool isp_t32_tables_needed(void *opaque)
+{
+    IngenicIspState *s = INGENIC_ISP(opaque);
+
+    return s->t32_port_n[0] || s->t32_port_n[1] || s->t32_port_n[2] ||
+           s->t32_port_n[3];
+}
+
+static const VMStateDescription vmstate_ingenic_isp_t32_tables_sub = {
+    .name = TYPE_INGENIC_ISP "/t32-tables",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = isp_t32_tables_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(t32_lsc, IngenicIspState, T32_LSC_WORDS),
+        VMSTATE_UINT32_2DARRAY(t32_gamma, IngenicIspState, 3,
+                               T32_GAMMA_WORDS),
+        VMSTATE_UINT16_ARRAY(t32_port_n, IngenicIspState, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool isp_switch_needed(void *opaque)
 {
     return isp_vic_waits(INGENIC_ISP(opaque));
@@ -16795,6 +17419,7 @@ static int ingenic_isp_pre_load(void *opaque)
 
     isp_quiesce(s);
     s->due = 0;
+    isp_t32_tables_clear(s);
     memset(s->push_late, 0, sizeof(s->push_late));
     timer_del(s->dones_timer);
     s->dones_ran = s->dones_waited = 0;
@@ -16822,9 +17447,10 @@ static int ingenic_isp_pre_save(void *opaque)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     isp_quiesce(s);
-    for (unsigned n = 0; n <= INGENIC_ISP_VICS; n++) {
+    for (unsigned n = 0; n <= ISP_DUE_RAW; n++) {
         if (s->due & BIT(n)) {
-            timer_mod(n < INGENIC_ISP_VICS ? s->vic[n].timer : s->core_timer,
+            timer_mod(n < INGENIC_ISP_VICS ? s->vic[n].timer :
+                      n == ISP_DUE_CORE ? s->core_timer : s->w32_in_timer,
                       now);
         }
     }
@@ -16914,6 +17540,8 @@ static const VMStateDescription vmstate_ingenic_isp = {
         &vmstate_ingenic_isp_mdma_fifo_sub,
         &vmstate_ingenic_isp_raw_dma_sub,
         &vmstate_ingenic_isp_raw32_sub,
+        &vmstate_ingenic_isp_raw32_in_sub,
+        &vmstate_ingenic_isp_t32_tables_sub,
         &vmstate_ingenic_isp_ivdc_taken_sub,
         &vmstate_ingenic_isp_turns_sub,
         &vmstate_ingenic_isp_csi_up_sub,

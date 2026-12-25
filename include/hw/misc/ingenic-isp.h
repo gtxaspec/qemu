@@ -46,6 +46,8 @@ OBJECT_DECLARE_TYPE(IngenicIspState, IngenicIspClass, INGENIC_ISP)
 #define INGENIC_ISP_LCE_BINS   32
 #define INGENIC_ISP_RAM_PORTS  8    /* T41: statistics RAM ports */
 #define INGENIC_ISP_RAW_FIFO   4    /* T41: raw WDMA and RDMA FIFOs */
+#define T32_LSC_WORDS           3456    /* 1152 entries of three */
+#define T32_GAMMA_WORDS         128
 #define INGENIC_ISP_MDMA_FIFO 4     /* T32 Pro: raw queue depth, chosen */
 
 typedef struct IngenicIspChan {
@@ -188,6 +190,16 @@ struct IngenicIspState {
     uint8_t w32_c[2];           /* frames done and not read, 3 bits */
     bool w32_en;
     bool w32_pend;              /* off, its queues kept till a frame */
+    /*
+     * The RDMA's: a ring of addresses (an NV12 frame's second plane beside
+     * the first), whose count of three bits goes past it; the first is under
+     * way since w32_in_at, and the WDMA has had it (w32_in_out)
+     */
+    uint32_t w32_in_q[INGENIC_ISP_RAW_FIFO][2];
+    uint8_t w32_in_n, w32_in_rd, w32_in_wr;
+    bool w32_in_out;
+    int64_t w32_in_at;
+    QEMUTimer *w32_in_timer;
     uint32_t msca_chans[INGENIC_ISP_PIPES];     /* the frame's channels, */
     bool msca_latched[INGENIC_ISP_PIPES];       /* once it reached the MSCA */
                                                 /* (after it, T31: those */
@@ -365,6 +377,10 @@ struct IngenicIspState {
     int mdns_hist_input;                /* of this sensor */
     int mdns_input;                     /* -1: none */
     uint32_t mdns_count;                /* T21: the frames it took */
+    /* T32: the tables behind its ports, and the words since each's start */
+    uint32_t t32_lsc[T32_LSC_WORDS];
+    uint32_t t32_gamma[3][T32_GAMMA_WORDS];
+    uint16_t t32_port_n[4];
 };
 
 /*
