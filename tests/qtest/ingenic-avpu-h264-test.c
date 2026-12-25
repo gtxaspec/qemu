@@ -20,6 +20,10 @@
  * to 15 above the window's centre, so a shift along one axis by an odd
  * number of samples is not found, nor one outside the window.
  *
+ * Whole I pictures (640x352), made here: the slice data's CRC32 is that of
+ * silicon's stream, over all of it, with silicon's kinds forced or, for
+ * flat and striped ones, on the model's own decision.
+ *
  * P pictures: an IDR coded with silicon's kinds, then two P pictures with
  * the motion search, as a guest's command lists have them. Silicon's
  * classes (skipped, coded, intra) and vectors, for the macroblocks whose
@@ -34,7 +38,10 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
+#include "qemu/bitops.h"
 #include "qemu/bswap.h"
+#include "qemu/host-utils.h"
 #include "libqtest.h"
 
 #define BASE            0x13200000
@@ -45,14 +52,15 @@
 #define SRC_Y           0x00800000
 #define SRC_C           0x00880000
 #define LIST            0x00900000
-#define BS              0x00910000
+#define BS              0x01000000
 #define MV              0x00930000
 #define EP2             0x00940000
-#define ROOM            0x10000
+#define ROOM            0x40000
 
 #define WIDTH           640
 #define I_ROWS          64
 #define P_ROWS          96
+#define FULL_ROWS       352
 #define P_MBS           (WIDTH / 16 * 4)    /* the rows whose window fits */
 #define FAST_SLACK      12      /* macroblocks the fast search may lose */
 
@@ -85,7 +93,21 @@ typedef struct {
     IngenicP264Job p[2];
 } IngenicP264Case;
 
+typedef enum {
+    FULL_FLAT, FULL_COLUMNS, FULL_ROWS_STRIPES, FULL_NOISE, FULL_PATTERNS,
+} FullPic;
+
+typedef struct {
+    const char *name;
+    FullPic pic;
+    uint32_t w[5];              /* entry words 0, 2, 3, 4, 9 */
+    unsigned len;               /* silicon's slice data */
+    uint32_t crc;
+    const char *types;          /* silicon's kinds; NULL: the model's own */
+} IngenicFull264Case;
+
 #include "ingenic-avpu-h264-data.inc"
+#include "ingenic-avpu-h264-full.inc"
 
 static uint32_t crc32_le(const uint8_t *p, size_t n)
 {
@@ -284,6 +306,148 @@ static void test_intra(const void *data)
         len += kinds[i] == c->types[i] - '0';
     }
     g_assert_cmpuint(len, >=, c->free_kinds);
+    rig_free(r);
+}
+
+/* PCG64, as numpy's default_rng() seeds and draws from it */
+typedef struct {
+    uint64_t hi, lo, inc_hi, inc_lo;
+    uint32_t kept;
+    bool has_kept;
+} Pcg;
+
+static const Pcg pcg_seed_7 = {
+    0x9d0aecc4e7b18891, 0x9ae2415a6b292038,
+    0xc4751896ce8acebf, 0x66887f5ac070d959,
+};
+static const Pcg pcg_seed_11 = {
+    0x6b00d0fb170ad4f8, 0xa9bbfcf88690096e,
+    0x05f8ac07ffe071c3, 0xb00016928186734b,
+};
+
+static uint32_t pcg_u32(Pcg *p)
+{
+    uint64_t lo, hi, x;
+
+    if (p->has_kept) {
+        p->has_kept = false;
+        return p->kept;
+    }
+    mulu64(&lo, &hi, p->lo, 0x4385df649fccf645);
+    hi += p->hi * 0x4385df649fccf645 + p->lo * 0x2360ed051fc65da4;
+    p->lo = lo + p->inc_lo;
+    p->hi = hi + p->inc_hi + (p->lo < lo);
+    x = ror64(p->hi ^ p->lo, p->hi >> 58);
+    p->kept = x >> 32;
+    p->has_kept = true;
+    return x;
+}
+
+/* From 0 to @n - 1, all as likely */
+static uint32_t pcg_below(Pcg *p, uint32_t n)
+{
+    uint64_t m = (uint64_t)pcg_u32(p) * n;
+
+    while ((uint32_t)m < -n % n) {
+        m = (uint64_t)pcg_u32(p) * n;
+    }
+    return m >> 32;
+}
+
+/* The sample at (x, y) of macroblock @mb: 22 patterns in turn, of growing @v */
+static int pattern(Pcg *rng, int mb, int x, int y)
+{
+    int k = mb % 22, v = mb / 22, amp;
+
+    switch (k) {
+    case 0:
+        return 16 + v * 5;
+    case 1:
+        return 40 + x * (2 + v % 8);
+    case 2:
+        return 40 + y * (2 + v % 8);
+    case 3:
+        return 30 + (x + y) * (1 + v % 6);
+    case 4:
+        return x < 1 + v % 15 ? 60 : 190;
+    case 5:
+        return y < 1 + v % 15 ? 60 : 190;
+    case 6:
+        return x > y + v % 9 - 4 ? 50 : 200;
+    case 7:
+        return x / (1 + v % 4) % 2 ? 70 : 180;
+    case 8:
+        return y / (1 + v % 4) % 2 ? 70 : 180;
+    case 9:
+        return (x / 4 + y / 4) % 2 ? 60 + v : 190 - v;
+    case 10:
+        return (x / 8 + y / 8) % 2 ? 60 + v : 190 - v;
+    case 11 ... 14:
+        amp = (k == 11 ? 2 : k == 12 ? 6 : k == 13 ? 16 : 48) * (1 + v % 3);
+        return 128 - amp + (int)pcg_below(rng, 2 * amp + 1);
+    case 15:
+        return 128 + 60 * sin(x * (0.2 + 0.05 * v));
+    case 16:
+        return 128 + 60 * sin(y * (0.2 + 0.05 * v));
+    case 17:
+        return 128 + 50 * sin((x + y) * (0.15 + 0.03 * v));
+    case 18:
+        return x == 4 + v % 8 && y == x ? 220 : 100;
+    case 19:
+        return (x - 8) * (x - 8) + (y - 8) * (y - 8) < 4 + 3 * v ? 200 : 60;
+    case 20:
+        return x == 7 || x == 8 || y == 7 || y == 8 ? 210 : 90;
+    default:
+        return 20 + (x * 7 + y * 13 + v * 5) % 200;
+    }
+}
+
+static uint8_t *full_picture(FullPic kind)
+{
+    size_t n = WIDTH * FULL_ROWS;
+    uint8_t *p = g_malloc(n * 3 / 2);
+    Pcg rng = kind == FULL_NOISE ? pcg_seed_11 : pcg_seed_7;
+
+    memset(p, 128, n * 3 / 2);
+    for (size_t i = 0; i < (kind == FULL_NOISE ? n * 3 / 2 : n); i++) {
+        int x = i % WIDTH, y = i / WIDTH;
+
+        switch (kind) {
+        case FULL_FLAT:
+            break;
+        case FULL_COLUMNS:
+            p[i] = 64 + x * 37 % 128;
+            break;
+        case FULL_ROWS_STRIPES:
+            p[i] = 64 + y * 37 % 128;
+            break;
+        case FULL_NOISE:
+            p[i] = pcg_below(&rng, 256);
+            break;
+        case FULL_PATTERNS:
+            /* a macroblock after the other */
+            x = i / 256 % (WIDTH / 16) * 16 + i % 16;
+            y = i / 256 / (WIDTH / 16) * 16 + i / 16 % 16;
+            p[y * WIDTH + x] = MIN(MAX(pattern(&rng, i / 256, i % 16,
+                                               i / 16 % 16), 0), 255);
+            break;
+        }
+    }
+    return p;
+}
+
+static void test_full(const void *data)
+{
+    const IngenicFull264Case *c = data;
+    g_autofree uint8_t *pic = full_picture(c->pic);
+    g_autofree uint8_t *out = g_malloc(ROOM);
+    uint8_t kinds[WIDTH / 16 * FULL_ROWS / 16];
+    Rig *r = rig_new(c->types, NULL);
+    size_t n = encode(r, pic, FULL_ROWS, c->w, out, kinds, NULL);
+
+    g_assert_true(!c->types || strlen(c->types) == sizeof(kinds));
+    g_assert_cmpuint(n, ==, c->len);
+    g_assert_cmphex(crc32_le(out, n), ==, c->crc);
     rig_free(r);
 }
 
@@ -805,6 +969,13 @@ int main(int argc, char **argv)
                                                 icases[i].name);
 
         qtest_add_data_func(path, &icases[i], test_intra);
+    }
+    for (int i = 0; i < ARRAY_SIZE(full_cases); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic/avpu/el150/"
+                                                "h264-full/%s",
+                                                full_cases[i].name);
+
+        qtest_add_data_func(path, &full_cases[i], test_full);
     }
     for (int i = 0; i < ARRAY_SIZE(pcases); i++) {
         g_autofree char *path = g_strdup_printf("ingenic/avpu/el150/"
