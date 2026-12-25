@@ -3,15 +3,14 @@
  *
  * One JPEG job at each of several sizes up to 3840x2160, of two pictures
  * (LCG noise, and a smooth gradient with a little noise that has long
- * zero runs and ZRL codes), on the A1's engine (the EL200's DCT) and the
- * T10's, T20's, T21's, T23's, T30's and T41's (the T32's DCT), libimp's
- * quality 75 quantizers on all. The scan's length and CRC32 are what the
- * model gave when the test was written: a regression pin for speeding the
- * encoder up, not a hardware measurement. With HELIX_PIN_PRINT set, the
- * table is printed instead.
+ * zero runs and ZRL codes), with libimp's quality 75 quantizers. The engines
+ * of all the parts code alike, with the T32's DCT. The scan's length and
+ * CRC32 are what the model gave when the test was written: a regression pin
+ * for speeding the encoder up, not a hardware measurement. With
+ * HELIX_PIN_PRINT set, the table is printed instead.
  *
  * silicon/ is one: four 1280x720 pictures whose scans a T10L, T20X, T21N,
- * T23N, T23DL and T30X all wrote alike.
+ * T23N, T23DL, T30X and A1N all wrote alike.
  *
  * The core's picture is read during the job: mid-read/ stops, saves, resets
  * and takes the picture away at random moments of a job, and has a picture
@@ -61,14 +60,14 @@ typedef struct {
 } Case;
 
 static const Case cases[] = {
-    { 0, false, 32, 16, 409, 0x13edf38a },
-    { 0, false, 640, 368, 188081, 0xa780018d },
-    { 0, false, 1920, 1088, 1666574, 0x6399d78a },
-    { 0, false, 3840, 2160, 6621656, 0x07d0333e },
-    { 0, true, 32, 16, 37, 0x7edf9d63 },
-    { 0, true, 640, 368, 12823, 0x13ad2b23 },
-    { 0, true, 1920, 1088, 109481, 0x01fda2a4 },
-    { 0, true, 3840, 2160, 431555, 0x2d743977 },
+    { 0, false, 32, 16, 410, 0x65ac3bec },
+    { 0, false, 640, 368, 188150, 0x1093c3d7 },
+    { 0, false, 1920, 1088, 1667048, 0x4909a5ed },
+    { 0, false, 3840, 2160, 6623867, 0x6669dbf2 },
+    { 0, true, 32, 16, 37, 0x869478e7 },
+    { 0, true, 640, 368, 12833, 0x1dd9d992 },
+    { 0, true, 1920, 1088, 109879, 0x7738291d },
+    { 0, true, 3840, 2160, 433256, 0x8c516fea },
     { 1, false, 32, 16, 410, 0x65ac3bec },
     { 1, false, 640, 368, 188150, 0x1093c3d7 },
     { 1, false, 1920, 1088, 1667048, 0x4909a5ed },
@@ -473,11 +472,14 @@ int main(int argc, char **argv)
             qtest_add_data_func(mid, c, test_mid_read);
         }
     }
-    for (int i = 2; i < ARRAY_SIZE(parts); i++) {
+    for (int i = 0; i < ARRAY_SIZE(parts); i++) {
         g_autofree char *path = g_strdup_printf("ingenic/helix-jpeg-pin/"
                                                 "%s/silicon",
                                                 parts[i].machine);
 
+        if (!strcmp(parts[i].machine, "ingenic-t41")) {
+            continue;                   /* not read with these pictures */
+        }
         qtest_add_data_func(path, GINT_TO_POINTER(i), test_silicon);
     }
     return g_test_run();

@@ -53,11 +53,11 @@
  * bits 4:0 set (libimp's P pictures). It raises its interrupt while
  * 0x34 bit 0 and the end interrupt's enable (0x0 bit 16) are both set.
  * A JPEG job (0x40000 bits 15:14 = 1) codes a scan with the JPEG core's
- * tables, see helix_jpeg(). The scans of a T10L, T20X, T21N, T23N, T23DL
- * and T30X are those of the T32's DCT, byte for byte (1280x720 of noise, in
- * luma, in chroma, in both, and in a column); an A1's were not read and
- * keep the EL200's. A source address with bit 31 set (0x40010) comes over
- * IVDC, straight from the ISP, which draws it (the "isp" link).
+ * tables, see helix_jpeg(), and the T32's DCT: the scans of a T10L, T20X,
+ * T21N, T23N, T23DL, T30X and A1N are the model's byte for byte (1280x720
+ * of noise, in luma, in chroma, in both, and in a column). A source address
+ * with bit 31 set (0x40010) comes over IVDC, straight from the ISP, which
+ * draws it (the "isp" link).
  *
  * The T41 keeps the JPEG path alone as an engine of its own (0x13280000,
  * 256 KiB, INTC source 0, reset by the CPM's SRBC bit 28), which libimp
@@ -275,7 +275,6 @@ struct IngenicHelixLayout {
     const uint8_t *units;       /* the part's unit numbers, as the T23's */
     uint32_t list_base;         /* a list's register index of offset 0 */
     uint32_t iosize;            /* the window, if not INGENIC_HELIX_IOSIZE */
-    bool t32_dct;               /* JPEG with the T32 engine's DCT */
     /* what they read after a decode; a T23N that has only coded: 0, varies */
     uint32_t jpgc_e20, jpgc_e60;
     uint32_t glbc_mask;         /* GLBC's bits, if not all of them */
@@ -306,7 +305,6 @@ struct IngenicHelixJob {
     int pending;                /* bands not yet done; the last codes */
     int64_t start;              /* host ns at the start */
     bool jpeg;
-    bool t32_dct;               /* the layout's, read off the thread */
     uint32_t mul[2][64];        /* JPEG: the quantizers, natural order */
     uint8_t shift[2][64];
     IngenicAvpuJpegHuff huff[4];
@@ -390,7 +388,6 @@ static const IngenicHelixLayout ingenic_helix_t23 = {
     .high = true,
     .jpeg_limit = true,
     .t23 = true,
-    .t32_dct = true,
     .busy = BIT(19),
     .jpgc_e20 = 0xf0, .jpgc_e60 = 0x00250600,
     .reset = helix_t23_reset,
@@ -428,7 +425,6 @@ static const IngenicHelixLayout ingenic_helix_t21 = {
     .ref_y = REF_Y, .ref_c = REF_C,
     .high = true,
     .cmpx = true,
-    .t32_dct = true,
 };
 
 static const IngenicHelixLayout ingenic_helix_t30 = {
@@ -436,7 +432,6 @@ static const IngenicHelixLayout ingenic_helix_t30 = {
     .ref_y = MCE_REF_Y, .ref_c = MCE_REF_C,
     .cmpx = true,
     .busy = BIT(18),
-    .t32_dct = true,
     .jpgc_e20 = 0xf0, .jpgc_e60 = 0x001a0600,
     .glbc_mask = 0xaffffff7,
 };
@@ -447,7 +442,6 @@ static const IngenicHelixLayout ingenic_helix_t10 = {
     .border = true,
     .cmpx = true,
     .busy = BIT(17),
-    .t32_dct = true,
 };
 
 /*
@@ -464,7 +458,6 @@ static const IngenicHelixLayout ingenic_helix_t41 = {
     .units = helix_t41_units,
     .list_base = 0x80000,
     .iosize = 256 * KiB,
-    .t32_dct = true,
 };
 
 static const IngenicHelixLayout *helix_layout(IngenicHelixState *s)
@@ -1364,7 +1357,7 @@ static void helix_submit(IngenicHelixState *s, IngenicHelixJob *j)
         j->nbands = MAX(1, MIN(MIN(JPEG_BANDS_MAX, g_get_num_processors()),
                                (j->h / 16) / JPEG_BAND_ROWS));
         j->jjob = ingenic_avpu_jpeg_job_new(j->y, j->w, j->uv, j->w, j->w,
-                                            j->h, j->t32_dct, j->mul, j->shift,
+                                            j->h, true, j->mul, j->shift,
                                             j->huff, 0, j->nbands);
         j->tasks = j->pending = j->nbands;
         for (unsigned i = 0; i < j->nbands; i++) {
@@ -1550,7 +1543,6 @@ static void helix_jpeg(IngenicHelixState *s)
     uint32_t cstride = R(EFE_RAW_STRD) & 0xffff;
 
     j->jpeg = true;
-    j->t32_dct = helix_layout(s)->t32_dct;
     j->w = (extract32(geom, 0, 16) + 1) * 16;
     j->h = (extract32(geom, 16, 16) + 1) * 16;
     j->data = g_byte_array_new();
@@ -1569,12 +1561,9 @@ static void helix_jpeg(IngenicHelixState *s)
     for (int t = 0; t < 2; t++) {
         for (int k = 0; k < 64; k++) {
             uint32_t e = R(JPGC_QMEM + 4 * (64 * t + k));
-            bool t32 = helix_layout(s)->t32_dct;
 
-            /* the T32's DCT gives the coefficients, the EL200's 8 times */
-            j->mul[t][zigzag[k]] = e > 1 ? e & 0x7ff : t32 ? e << 1 : e;
-            j->shift[t][zigzag[k]] = e > 1 ? (t32 ? 11 : 14) +
-                                     extract32(e, 11, 3) : t32 ? 1 : 3;
+            j->mul[t][zigzag[k]] = e > 1 ? e & 0x7ff : e << 1;
+            j->shift[t][zigzag[k]] = e > 1 ? 11 + extract32(e, 11, 3) : 1;
         }
     }
     for (int c = 0; c < 2; c++) {
