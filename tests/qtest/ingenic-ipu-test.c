@@ -575,6 +575,30 @@ static void test_jobs(const void *data)
     qtest_quit(qts);
 }
 
+/* A reset through the trigger clears the OSD channels' registers */
+static void test_reset(void)
+{
+    static const uint32_t regs[] = {
+        IPU_OSD_Y_ADDR + 0x10, IPU_OSD_Y_STRIDE + 0x30, IPU_OSD_UV_ADDR + 0x20,
+        IPU_OSD_GS + 4, IPU_OSD_POS + 8, IPU_OSD_PARA + 12, IPU_OSD_BAK + 4,
+        IPU_CSC(0) + 0x18, IPU_CSC(5) + 0x48,
+    };
+    QTestState *qts = qtest_init("-machine ingenic-t40");
+
+    for (int i = 0; i < ARRAY_SIZE(regs); i++) {
+        w32(qts, regs[i], 0x00130474);
+        g_assert_cmphex(qtest_readl(qts, IPU + regs[i]), ==, 0x00130474);
+    }
+    /* a UV address is a word's */
+    w32(qts, IPU_OSD_UV_ADDR, 0x0100000f);
+    g_assert_cmphex(qtest_readl(qts, IPU + IPU_OSD_UV_ADDR), ==, 0x0100000c);
+    w32(qts, IPU_TRIGGER, 8);
+    for (int i = 0; i < ARRAY_SIZE(regs); i++) {
+        g_assert_cmphex(qtest_readl(qts, IPU + regs[i]), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     /* libimp's jobs: opaque, half (T32, T41), T40 with gAlphaEn 0 */
@@ -605,5 +629,6 @@ int main(int argc, char **argv)
                                                 job_sets[i].name);
         qtest_add_data_func(path, &job_sets[i], test_jobs);
     }
+    qtest_add_func("ingenic-ipu/t40-reset", test_reset);
     return g_test_run();
 }

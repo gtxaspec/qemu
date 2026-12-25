@@ -33,7 +33,8 @@
  * Writing IPU_RUN to IPU_TRIGGER runs the job; IPU_STATUS bit 0 (OUT_END)
  * then reads set, and the interrupt is up while it is and IPU_GLB_CTRL
  * enables it. The driver clears OUT_END itself. All as a T31X does at
- * U-Boot, byte for byte; the masks and the blend modes are as a T40XP does.
+ * U-Boot, byte for byte; the masks, the blend modes and what a reset through
+ * IPU_TRIGGER clears are as a T40XP does.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -679,6 +680,14 @@ static void ingenic_ipu_write(void *opaque, hwaddr off, uint64_t value,
     case IPU_TRIGGER:
         if (v & (TRIGGER_STOP | TRIGGER_RESET)) {
             R(IPU_STATUS) = 0;
+        }
+        if (v & TRIGGER_RESET) {
+            /* the OSD channels' registers; what else is not known */
+            memset(&R(IPU_OSD_IN_Y_ADDR(0)), 0,
+                   IPU_OSD_CH_BK_PARA - IPU_OSD_IN_Y_ADDR(0));
+            memset(&R(IPU_OSD_BAK_ARGB(0)), 0, 4 * INGENIC_IPU_OSD_CHANNELS);
+            memset(&R(IPU_CSC(0, 0)), 0,
+                   IPU_CSC(INGENIC_IPU_OSD_CHANNELS, 0) - IPU_CSC(0, 0));
         }
         if (v & TRIGGER_RUN) {
             ipu_run(s);
