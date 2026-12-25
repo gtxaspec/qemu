@@ -15,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
 
@@ -607,7 +608,7 @@ static const uint32_t vector[] = {
 };
 
 /* The guest's clock is the host's here, and the decoder has its threads */
-static QTestState *thread_init(unsigned host_delay_ms, char **path)
+static QTestState *thread_init(const char *prop, unsigned val, char **path)
 {
     uint8_t img[64 + sizeof(program)] = { 0 };
     int fd = g_file_open_tmp("ingenic-a1-vdec-XXXXXX", path, NULL);
@@ -626,8 +627,7 @@ static QTestState *thread_init(unsigned host_delay_ms, char **path)
     g_assert(write(fd, img, sizeof(img)) == sizeof(img));
     close(fd);
     qts = qtest_initf("-machine ingenic-a1 -smp 2 -accel tcg -kernel %s "
-                      "-global ingenic-a1-vc8000d.x-host-delay-ms=%u",
-                      *path, host_delay_ms);
+                      "-global ingenic-a1-vc8000d.%s=%u", *path, prop, val);
     for (unsigned i = 0; i < ARRAY_SIZE(vector); i++) {
         qtest_writel(qts, 0x180 + 4 * i, vector[i]);
     }
@@ -650,7 +650,7 @@ static void test_thread_smp(void)
 {
     const unsigned rounds = 50;
     g_autofree char *img = NULL;
-    QTestState *qts = thread_init(20, &img);
+    QTestState *qts = thread_init("x-host-delay-ms", 20, &img);
     uint32_t cause = 0, done = 0, time;
 
     /* fills in the buffer and the registers, and runs it once */
@@ -678,13 +678,61 @@ static void test_thread_smp(void)
 }
 
 /*
+ * A chain of 16 jobs of 498 us whose ends the host comes to 400 us late: the
+ * guest has it after 8 ms and one delay, not 16 of them
+ */
+static void test_thread_late(void)
+{
+    const uint32_t buf[] = {
+        OP_WREG(1, 0x100c), 0x0fu << 27,
+        OP_WREG(1, 0x1010), PIC(640, 368, 1),
+        OP_WREG(1, 0x1018), 7000,
+        OP_WREG(1, 0x12a4), RAM + 0x100000,
+        OP_WREG(1, 0x1104), RAM + 0x200000,
+        OP_WREG(1, 0x118c), RAM + 0x600000,
+        OP_WREG(1, 0x1408), 0x80000,
+        OP_WREG(1, 0x140c), 0,
+        OP_WREG(1, 0x1004), 1,
+        OP_STALL(0x100), 0,
+    };
+    const unsigned jobs = 16, rounds = 20;
+    g_autofree char *img = NULL;
+    QTestState *qts = thread_init("x-late-us", 400, &img);
+    uint32_t done = 0, time;
+
+    for (unsigned i = 0; i < jobs; i++) {
+        uint32_t at = RAM + 0x100 * i;
+        const uint32_t jmp[] = {
+            OP_JMP | (i < jobs - 1 ? BIT(26) : 0), at + 0x100, 0, i + 1,
+        };
+
+        put(qts, at, buf, ARRAY_SIZE(buf));
+        put(qts, at + sizeof(buf), jmp, ARRAY_SIZE(jmp));
+    }
+    qtest_writel(qts, MB_PA + MB_ROUNDS, rounds);
+    qtest_writel(qts, MB_PA + MB_GO, 1);
+    for (int t = 0; t < 6000 && done != rounds; t++) {
+        g_usleep(10 * 1000);
+        done = qtest_readl(qts, MB_PA + MB_DONE);
+    }
+    time = qtest_readl(qts, MB_PA + MB_TIME) / 24 / rounds;
+    g_test_message("%u chains, %u us each", done, time);
+    g_assert_cmphex(qtest_readl(qts, MB_PA + MB_CAUSE), ==, 0);
+    g_assert_cmpuint(done, ==, rounds);
+    g_assert_cmpuint(time, >=, jobs * 497);
+    g_assert_cmpuint(time, <, jobs * (497 + 300));
+    qtest_quit(qts);
+    unlink(img);
+}
+
+/*
  * A stop with a job in flight has it done, in RAM, and the chain goes on
  * after cont; the clock runs again for the next job
  */
 static void test_thread_stop(void)
 {
     g_autofree char *img = NULL;
-    QTestState *qts = thread_init(200, &img);
+    QTestState *qts = thread_init("x-host-delay-ms", 200, &img);
 
     for (int i = 0; i < 3; i++) {
         job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
@@ -706,7 +754,7 @@ static void test_thread_stop(void)
 static void test_thread_reset(void)
 {
     g_autofree char *img = NULL;
-    QTestState *qts = thread_init(100, &img);
+    QTestState *qts = thread_init("x-host-delay-ms", 100, &img);
 
     for (int i = 0; i < 3; i++) {
         job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
@@ -742,6 +790,7 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/halt", test_halt);
     qtest_add_func("ingenic-a1-vc8000d/cache-stall", test_cache_stall);
     qtest_add_func("ingenic-a1-vc8000d/thread/smp", test_thread_smp);
+    qtest_add_func("ingenic-a1-vc8000d/thread/late", test_thread_late);
     qtest_add_func("ingenic-a1-vc8000d/thread/stop", test_thread_stop);
     qtest_add_func("ingenic-a1-vc8000d/thread/reset", test_thread_reset);
     return g_test_run();

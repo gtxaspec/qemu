@@ -60,7 +60,9 @@ struct IngenicA1Vc8000dState {
      */
     bool silicon_time;
     uint32_t host_delay_ms;     /* tests: the host decodes this slowly */
+    uint32_t late_us;           /* tests: the due thread is this late */
     int64_t due;                /* the job's end in guest time, or 0 */
+    int64_t at;                 /* what the sequencer goes on from, or 0 */
     Vc8000dJob *job;            /* in flight on job_thread */
     bool job_done;              /* the host has done it (atomic) */
     bool time_up;               /* the timer came */

@@ -172,6 +172,16 @@ static void vc8000d_chain_end(IngenicA1Vc8000dState *s)
     vc8000d_update_irq(s);
 }
 
+/*
+ * The sequencer goes on from the end of a job or a stall. On a busy host the
+ * due thread comes to that late: the next one counts from the end itself, so
+ * that a chain of jobs does not add the delays up.
+ */
+static int64_t vc8000d_now(IngenicA1Vc8000dState *s)
+{
+    return s->at ? s->at : qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
 static int64_t vc8000d_job_ns(IngenicA1Vc8000dState *s)
 {
     uint32_t pic = s->dec[DEC_PICSIZE];
@@ -228,7 +238,7 @@ static void vc8000d_job_end(IngenicA1Vc8000dState *s)
 /* Start the job in the registers */
 static void vc8000d_job_start(IngenicA1Vc8000dState *s)
 {
-    int64_t at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + vc8000d_job_ns(s);
+    int64_t at = vc8000d_now(s) + vc8000d_job_ns(s);
     Vc8000dJob *j;
 
     if (s->job) {
@@ -397,14 +407,13 @@ static bool vc8000d_run(IngenicA1Vc8000dState *s, uint64_t addr)
                 /* The cache channel's, as each job shuts it */
                 s->resume = addr + 8;
                 s->stalled = true;
-                vc8000d_arm(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                            CACHE_STALL_NS);
+                vc8000d_arm(s, vc8000d_now(s) + CACHE_STALL_NS);
                 return false;
             }
             s->resume = addr + 8;
             s->stalled = true;
             if (!s->job) {
-                int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                int64_t now = vc8000d_now(s);
 
                 vc8000d_arm(s, s->due ? MAX(s->due, now) : now + STALL_NS);
             }
@@ -517,6 +526,7 @@ static void vc8000d_advance(IngenicA1Vc8000dState *s)
     if (s->job) {
         vc8000d_job_reap(s);
     }
+    s->at = s->due;
     s->due = 0;
     if (s->stalled) {
         s->stalled = false;
@@ -524,6 +534,7 @@ static void vc8000d_advance(IngenicA1Vc8000dState *s)
             vc8000d_chain_end(s);
         }
     }
+    s->at = 0;
     if (s->holding) {
         s->holding = false;
         ingenic_hold_release();
@@ -549,6 +560,9 @@ static void vc8000d_due_fire(void *opaque)
 {
     IngenicA1Vc8000dState *s = opaque;
 
+    if (s->late_us) {
+        g_usleep(s->late_us);
+    }
     qemu_mutex_lock(&s->due_lock);
     if (s->armed) {
         s->armed = false;
@@ -801,6 +815,7 @@ static const Property vc8000d_props[] = {
     DEFINE_PROP_BOOL("silicon-time", IngenicA1Vc8000dState, silicon_time, true),
     DEFINE_PROP_UINT32("x-host-delay-ms", IngenicA1Vc8000dState,
                        host_delay_ms, 0),
+    DEFINE_PROP_UINT32("x-late-us", IngenicA1Vc8000dState, late_us, 0),
 };
 
 static void vc8000d_class_init(ObjectClass *klass, const void *data)
