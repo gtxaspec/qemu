@@ -47,6 +47,19 @@ typedef struct T32Ysp {
 
 #include "ingenic-isp-stage-data.inc"
 
+typedef struct T32Reg {
+    uint32_t off, val;
+} T32Reg;
+
+typedef struct T32Sweep {
+    uint32_t stage;             /* YDNS or BCSH */
+    unsigned pic;
+    uint32_t y, uv;             /* a T32LQ's CRC32s */
+    T32Reg regs[8];
+} T32Sweep;
+
+#include "ingenic-isp-stage-sweep.inc"
+
 static uint32_t hash(uint32_t x, uint32_t y, uint32_t seed)
 {
     uint32_t h = x * 0x9e3779b1u ^ y * 0x85ebca77u ^ seed * 0xc2b2ae3du;
@@ -264,6 +277,64 @@ static void test_bypass(void)
     qtest_quit(qts);
 }
 
+static uint32_t window_crc(QTestState *qts, uint32_t addr, unsigned w,
+                           unsigned h)
+{
+    uint32_t crc = ~0u;
+
+    for (unsigned y = 0; y < h; y++) {
+        uint8_t row[128];
+
+        qtest_memread(qts, addr + y * W, row, w);
+        for (unsigned x = 0; x < w; x++) {
+            crc ^= row[x];
+            for (unsigned k = 0; k < 8; k++) {
+                crc = crc >> 1 ^ (crc & 1 ? 0xedb88320 : 0);
+            }
+        }
+    }
+    return ~crc;
+}
+
+/* Every setting the part was given on picture @data, each from the defaults */
+static void test_sweep(const void *data)
+{
+    unsigned pic = (uintptr_t)data, bad = 0;
+    QTestState *qts = start(pic, 38);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(t32_sweep); i++) {
+        const T32Sweep *t = &t32_sweep[i];
+        bool ydns = t->stage == YDNS;
+        const T32Reg *df = ydns ? ydns_defaults : bcsh_defaults;
+        unsigned ndf = ydns ? ARRAY_SIZE(ydns_defaults)
+                            : ARRAY_SIZE(bcsh_defaults);
+        unsigned w = ydns ? 96 : 128;
+        uint32_t y, uv;
+
+        if (t->pic != pic) {
+            continue;
+        }
+        qtest_writel(qts, ISP + 0x40, BYPASS & ~t->stage);
+        for (unsigned r = 0; r < ndf; r++) {
+            qtest_writel(qts, ISP + df[r].off, df[r].val);
+        }
+        for (unsigned r = 0; r < ARRAY_SIZE(t->regs) && t->regs[r].off; r++) {
+            qtest_writel(qts, ISP + t->regs[r].off, t->regs[r].val);
+        }
+        run(qts);
+        y = window_crc(qts, OUT + 400 * W + 640, w, 64);
+        uv = window_crc(qts, OUT + W * H + 200 * W + 640, w, ydns ? 16 : 32);
+        if (y != t->y || uv != t->uv) {
+            g_test_message("setting %u: Y 0x%08x, the part 0x%08x; "
+                           "UV 0x%08x, the part 0x%08x", i, y, t->y, uv,
+                           t->uv);
+            bad++;
+        }
+    }
+    g_assert_cmpuint(bad, ==, 0);
+    qtest_quit(qts);
+}
+
 static int by_value(const void *a, const void *b)
 {
     return *(const uint8_t *)a - *(const uint8_t *)b;
@@ -442,6 +513,12 @@ int main(int argc, char **argv)
     if (!qtest_has_machine("ingenic-t32")) {
         return 0;
     }
+    qtest_add_data_func("ingenic-isp-stage/t32/sweep/noise", (void *)0,
+                        test_sweep);
+    qtest_add_data_func("ingenic-isp-stage/t32/sweep/cells", (void *)1,
+                        test_sweep);
+    qtest_add_data_func("ingenic-isp-stage/t32/sweep/blocks", (void *)2,
+                        test_sweep);
     qtest_add_func("ingenic-isp-stage/t32/bypass", test_bypass);
     qtest_add_func("ingenic-isp-stage/t32/scene", test_scene);
     qtest_add_func("ingenic-isp-stage/t32/coded", test_coded);
