@@ -361,6 +361,22 @@ static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
 }
 #endif
 
+/* @s + the squares of both of each pair, by lane */
+static inline HK_AI HK(sum) HK(energy)(HK(sum) s, HK(pair) p)
+{
+#if defined(HK_AVX2)
+    s.a += (HK(vs))_mm256_madd_epi16((__m256i)p.a, (__m256i)p.a);
+    s.b += (HK(vs))_mm256_madd_epi16((__m256i)p.b, (__m256i)p.b);
+    return s;
+#elif defined(CONFIG_AVX2_OPT)
+    s.a += (HK(vs))_mm_madd_epi16((__m128i)p.a, (__m128i)p.a);
+    s.b += (HK(vs))_mm_madd_epi16((__m128i)p.b, (__m128i)p.b);
+    return s;
+#else
+    return HK(dot)(HK(dot)(s, p.a, p.a), p.b, p.b);
+#endif
+}
+
 #ifndef HK_AVX2
 static inline HK_AI void HK(store32)(int32_t *p, HK(sum) s)
 {
@@ -570,13 +586,52 @@ static inline HK_AI void HK(inv)(int n, int st, int nk, const int16_t *in,
     }
 }
 
-static inline HK_AI void HK(fdct_n)(int n, int log2, const int16_t *res,
-                                    int16_t *coef)
+static inline HK_AI uint32_t HK(total)(HK(sum) s)
+{
+    int32_t v[HK_LANES / 2];
+    uint32_t t = 0;
+
+    s.a += s.b;
+    memcpy(v, &s.a, sizeof(v));
+    for (int i = 0; i < HK_LANES / 2; i++) {
+        t += v[i];
+    }
+    return t;
+}
+
+static inline HK_AI bool HK(fdct_n)(int n, int log2, const int16_t *res,
+                                    int16_t *coef, int top)
 {
     QEMU_UNINITIALIZED int16_t a[32 * 32], b[32 * 32];
+    int shift = log2 + 6;
+    uint64_t n2 = tables.norm2[log2];
     HK(vh) all = { 0 };
-    int16_t m[HK_LANES], top = 0;
+    int16_t m[HK_LANES], most = 0;
+    bool any = false;
 
+    if (top && n <= 16) {
+        /*
+         * The even outputs down the columns are those of the sums of the
+         * rows mirrored, the odd ones of their differences: each has the
+         * energy of its half alone, by Parseval
+         */
+        HK(sum) all2 = { { 0 } }, cross = { { 0 } };
+        uint64_t lim = (uint64_t)top << (log2 - 1 + shift);
+        int32_t c;
+
+        HK_UNROLL
+        for (int i = 0; i < n * n / 2; i += HK_LANES) {
+            HK(vh) u = HK(load)(res + i);
+            HK(vh) v = HK(load)(res + (n - 1 - i / n) * n + i % n);
+
+            all2 = HK(dot)(HK(dot)(all2, u, u), v, v);
+            cross = HK(dot)(cross, u, v);
+        }
+        c = HK(total)(cross);
+        if (n2 * n2 * (HK(total)(all2) / 2 + abs(c) + 1) <= lim * lim) {
+            return false;
+        }
+    }
     HK(flip)(n, n, res, a);
     for (int x = 0; x < n; x += HK_LANES) {
         HK(fwd)(n, n, a + x, b + x, log2 - 1);
@@ -586,16 +641,44 @@ static inline HK_AI void HK(fdct_n)(int n, int log2, const int16_t *res,
     }
     memcpy(m, &all, sizeof(m));
     for (int i = 0; i < HK_LANES; i++) {
-        top = MAX(top, m[i]);
+        most = MAX(most, m[i]);
     }
     HK(flip)(n, n, b, a);
     for (int x = 0; x < n; x += HK_LANES) {
-        if (top * (n / 2) <= 32767) {
-            HK(fwd)(n, n, a + x, coef + x, log2 + 6);
-        } else {
-            HK(fwd_big)(n, n, a + x, coef + x, log2 + 6);
+        if (most * (n / 2) > 32767) {
+            HK(fwd_big)(n, n, a + x, coef + x, shift);
+            any = true;
+            continue;
         }
+        if (top) {
+            /* no output of a column is over what its energy gives */
+            HK(sum) e = { { 0 } };
+            uint64_t lim = ((uint64_t)top << shift);
+            int32_t v[HK_LANES], worst = 0;
+
+            HK_UNROLL
+            for (int y = 0; y < n; y += 2) {
+                HK(pair) p = HK(zip)(HK(load)(a + y * n + x),
+                                     HK(load)(a + (y + 1) * n + x));
+
+                e = HK(energy)(e, p);
+            }
+            memcpy(v, &e, sizeof(v));
+            for (int i = 0; i < HK_LANES; i++) {
+                worst = MAX(worst, v[i]);
+            }
+            if (n2 * worst <= lim * lim) {
+                HK_UNROLL
+                for (int y = 0; y < n; y++) {
+                    HK(store)(coef + y * n + x, (HK(vh)) { 0 });
+                }
+                continue;
+            }
+        }
+        HK(fwd)(n, n, a + x, coef + x, shift);
+        any = true;
     }
+    return any;
 }
 
 static inline HK_AI void HK(idct_n)(int n, const int16_t *d, int nx, int ny,
@@ -654,28 +737,28 @@ static void hevc_idct4(const int16_t *d, int ny, int16_t *res)
 
 /*
  * The HM encoder's forward DCT of the n x n residual @res: along its rows,
- * then down the columns of that
+ * then down the columns of that. With @top the caller does not ask for
+ * coefficients of no more than @top + 2 (the 2 for the stages' rounding):
+ * returns false where it is certain that there are only such, and @coef may
+ * have 0 for a whole column of 4x4 groups of them
  */
-static HK_ATTR void HK(fdct)(const int16_t *res, int log2, int16_t *coef)
+static HK_ATTR bool HK(fdct)(const int16_t *res, int log2, int16_t *coef,
+                             int top)
 {
     switch (log2) {
     case 5:
-        HK(fdct_n)(32, 5, res, coef);
-        break;
+        return HK(fdct_n)(32, 5, res, coef, top);
     case 4:
-        HK(fdct_n)(16, 4, res, coef);
-        break;
+        return HK(fdct_n)(16, 4, res, coef, top);
 #ifndef HK_AVX2
     case 3:
-        HK(fdct_n)(8, 3, res, coef);
-        break;
+        return HK(fdct_n)(8, 3, res, coef, top);
     default:
         hevc_fdct4(res, coef);
-        break;
+        return true;
 #else
     default:
-        hevc_fdct_base(res, log2, coef);
-        break;
+        return hevc_fdct_base(res, log2, coef, top);
 #endif
     }
 }
@@ -782,19 +865,6 @@ static inline HK_AI HK(vh) HK(row)(const uint8_t *p, int stride, int n)
     }
 #endif
     return HK(bytes)(p);
-}
-
-static inline HK_AI uint32_t HK(total)(HK(sum) s)
-{
-    int32_t v[HK_LANES / 2];
-    uint32_t t = 0;
-
-    s.a += s.b;
-    memcpy(v, &s.a, sizeof(v));
-    for (int i = 0; i < HK_LANES / 2; i++) {
-        t += v[i];
-    }
-    return t;
 }
 
 /* The n x n difference of @src and @pred, and the sums the levels hang on */

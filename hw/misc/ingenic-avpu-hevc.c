@@ -273,6 +273,7 @@ typedef struct HevcTables {
      * 2i + 1, and at i those of the 4 << lv points' 4j + 1 and 4j + 3
      */
     int32_t fwd[32][8], inv[4][16][8];
+    uint32_t norm2[6];          /* the largest square norm of 1 << i points */
     /* by pStateIdx << 2 | valMps << 1 | bin: the next state, and the bits */
     uint8_t next[256];
     uint16_t cost[256];
@@ -600,6 +601,15 @@ static void hevc_tables_init(void)
             }
             tables.dct[k][n] = sign * dct_cos[m];
         }
+    }
+    for (int k = 0; k < 32 * 4; k++) {
+        int log2 = 2 + k / 32, n = 1 << log2;
+        uint32_t sum = 0;
+
+        for (int i = 0; i < n && !(k % (32 / n)); i++) {
+            sum += tables.dct[k % 32][i] * tables.dct[k % 32][i];
+        }
+        tables.norm2[log2] = MAX(tables.norm2[log2], sum);
     }
     for (int i = 0; i < 16; i++) {
         for (int k = 0; k < 32 && i < 8; k++) {
@@ -1314,7 +1324,7 @@ static void hevc_predict(int mode, int cidx, int n, const uint8_t *ref,
 
 /* What of a block's arithmetic a host may have faster instructions for */
 typedef struct HevcKern {
-    void (*fdct)(const int16_t *res, int log2, int16_t *coef);
+    bool (*fdct)(const int16_t *res, int log2, int16_t *coef, int top);
     void (*idct)(const int16_t *d, int log2, int nx, int ny, int16_t *res);
     bool (*quant)(const int16_t *coef, const uint16_t *qc, int size,
                   uint32_t offset, int qbits, int16_t *level, int32_t *q);
@@ -1526,7 +1536,10 @@ static int hevc_tidy(int16_t *level, const int32_t *q, int log2, int qbits,
                                qbits, tables.scan[scan_idx][2]);
                 m = hevc_group_mask(g, n);
             }
-            k = ctpop16(m);
+            /* the bits of 16, in place of what may be a library's */
+            k = m - (m >> 1 & 0x5555);
+            k = (k & 0x3333) + (k >> 2 & 0x3333);
+            k = ((k + (k >> 4)) & 0x0f0f) * 0x0101 >> 8 & 31;
             signs += k - (k > 1);
             *ny = MAX(*ny, y + 4 - (clz32(m << 16) >> 2));
             m |= m >> 8;
@@ -1606,6 +1619,20 @@ enum { HEVC_TX_DCT, HEVC_TX_DST, HEVC_TX_SKIP, HEVC_TX_AUTO };
 #define HEVC_TS_SHIFT 5
 
 /*
+ * A coefficient that has no level whatever its place, or 0: one is zero
+ * below (2^qbits - rounding) over the scale of the smallest weight of any
+ * list (16), less 3 for the rounding of the transform's two stages
+ */
+static int hevc_top_coef(int log2, int qp, int round)
+{
+    int qbits = 21 + qp / 6 - log2;
+    int top = ((1u << qbits) - ((uint32_t)round << (qbits - 9)) - 1) /
+              quant_scale[qp % 6];
+
+    return MAX(top - 3, 0);
+}
+
+/*
  * Quantize the residual of an n x n block, or its transform @dct; returns
  * whether any level is left (as hevc_tidy() counts them), and then the
  * decoder's residual from them in res. @tx: how the block is transformed; @ts, for HEVC_TX_AUTO, says if it
@@ -1669,8 +1696,10 @@ static int hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
             for (int i = 0; i < 16; i++) {
                 coef[i] = res[i] * (1 << HEVC_TS_SHIFT);
             }
-        } else if (!dct) {
-            hevc_kern->fdct(res, log2, coef);
+        } else if (!dct &&
+                   !hevc_kern->fdct(res, log2, coef,
+                                    hevc_top_coef(log2, qp, round))) {
+            return 0;
         }
         any = hevc_kern->quant(dct ?: coef, qc, size, offset, qbits, level,
                                sdh ? q : NULL);
@@ -1728,21 +1757,13 @@ static bool hevc_has_level(const int16_t *dct, int log2, int qp, bool flat,
  * Whether a residual of @sad (the sum of its absolute values) and @ssd (of
  * their squares) quantizes to nothing whatever its shape. The transform's
  * gain is 128 / n, and a coefficient is at most a basis function's 2 / n of
- * @sad or, by Parseval, the root of @ssd; add 3 for the rounding of the two
- * stages. A level is zero below (2^qbits - rounding) over the scale of the
- * smallest weight of any list (16).
+ * @sad or, by Parseval, the root of @ssd.
  */
 static bool hevc_levels_vanish(uint32_t sad, uint32_t ssd, int log2, int qp,
                                int round)
 {
-    int qbits = 21 + qp / 6 - log2;
-    uint64_t top = ((1ull << qbits) - ((uint64_t)round << (qbits - 9)) - 1) /
-                   quant_scale[qp % 6];
+    uint64_t top = hevc_top_coef(log2, qp, round);
 
-    if (top < 3) {
-        return false;
-    }
-    top -= 3;
     return ((uint64_t)sad * 256 >> (2 * log2)) <= top ||
            (uint64_t)ssd * 128 * 128 <= (top << log2) * (top << log2);
 }
@@ -5359,9 +5380,9 @@ static void hevc_inter_find(const HevcEnc *e, int x0, int y0, int log2,
                         &sad, &ssd[i]);
         if (res && !hevc_levels_vanish(sad, ssd[i], sz, qpi,
                                        MAX(round, last))) {
-            hevc_kern->fdct(e->sc->res, sz, e->sc->dct[i]);
-            dct[i] = true;
-            any |= hevc_has_level(e->sc->dct[i], sz, qpi, flat, round);
+            dct[i] = hevc_kern->fdct(e->sc->res, sz, e->sc->dct[i],
+                                     hevc_top_coef(sz, qpi, MAX(round, last)));
+            any |= dct[i] && hevc_has_level(e->sc->dct[i], sz, qpi, flat, round);
         }
     }
     for (int i = 0; i < 3 && any; i++) {
@@ -6439,7 +6460,7 @@ static uint64_t hevc_ac_error(const HevcEnc *e, int x0, int y0, int log2,
             res[y * n + x] = p[x] - sum;
         }
     }
-    hevc_kern->fdct(res, log2, coef);
+    hevc_kern->fdct(res, log2, coef, 0);
     for (int i = 1; i < n * n; i++) {
         uint64_t u = (uint64_t)abs(coef[i]) * quant_scale[qp % 6];
         uint64_t l = (u + ((uint64_t)HEVC_SPLIT8_ROUND << (qbits - 9))) >>
