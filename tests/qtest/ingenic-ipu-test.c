@@ -10,9 +10,9 @@
  * of type 4; the CSC command to NV21, ARGB and HSV, each plane one row
  * longer than the frame, read from past it.
  *
- * libimp's COVER and jobs of several channels are checked against a T40XP's
- * frames for the same jobs, sent through its driver over 48x32 frames of
- * pseudo-random bytes.
+ * libimp's COVER, the blend modes and jobs of several channels are checked
+ * against a T40XP's frames for the same jobs, sent through its driver over
+ * 48x32 frames of pseudo-random bytes.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -510,6 +510,30 @@ static void jobs_overlap(QTestState *qts, GByteArray *out)
     run_job(qts, out, 1, ch, ARRAY_SIZE(ch));
 }
 
+/* PARA bits 22:19, covers then pictures, plain then premultiplied */
+static void jobs_modes(QTestState *qts, GByteArray *out)
+{
+    for (unsigned i = 0; i < 64; i++) {
+        unsigned mode = i & 15, prem = i >> 4 & 1, mask = i < 32;
+        Channel ch = { 0x020347fd | prem << 18 | mode << 19 | mask << 23,
+                       0x9036c8e1, 5, 3, 17, 9, mask ? 0 : 0x1000 + mode };
+
+        run_job(qts, out, 1 + i, &ch, 1);
+    }
+}
+
+/* A picture with PARA bits 1 and 2 both set: the alphas are multiplied */
+static void jobs_both(QTestState *qts, GByteArray *out)
+{
+    static const Channel ch[] = {
+        { 0x020343ff, 0, 5, 3, 17, 9, 0x207f },
+        { 0x020347ff, 0, 5, 3, 17, 9, 0x20ff },
+    };
+
+    run_job(qts, out, 1, &ch[0], 1);
+    run_job(qts, out, 2, &ch[1], 1);
+}
+
 /* Pictures of any width, rows packed: ARGB, 16-bit, NV12 and NV21 */
 static void jobs_rows(QTestState *qts, GByteArray *out)
 {
@@ -535,6 +559,8 @@ static const JobSet job_sets[] = {
     { "t40-mask-shape", jobs_shape, 0x0e170e98 },
     { "t40-mask-form", jobs_form, 0xaa98176d },
     { "t40-mask-overlap", jobs_overlap, 0xa2ef2e49 },
+    { "t40-blend-modes", jobs_modes, 0x23889562 },
+    { "t40-alpha-both", jobs_both, 0x33b5bb6d },
     { "t40-picture-rows", jobs_rows, 0x44f2c8c7 },
 };
 

@@ -7,19 +7,20 @@
  * IPU_NV_OUT_ADDR), and up to four OSD channels, each a picture at a
  * position (IPU_OSD_CHn_POS) blended in by its IPU_OSD_CHn_PARA: bit 0
  * enables it, bit 1 takes the global alpha (bits 10:3) instead of the
- * pixels', bit 2 multiplies the two ((a * g) >> 8), bits 13:11 give the
- * picture type, bits 17:14 the order of a pixel's bytes, bit 18 says the
- * colours are premultiplied, and bit 25 takes them as RGB, to YUV through
+ * pixels', bit 2 multiplies the two ((a * g) >> 8, also with bit 1 set),
+ * bits 13:11 give the picture type, bits 17:14 the order of a pixel's bytes,
+ * bit 18 says the colours are premultiplied, bits 22:19 how the picture and
+ * the frame combine (0 the picture over the frame, the others as
+ * blend_modes[] below), and bit 25 takes the colours as RGB, to YUV through
  * the channel's coefficients (C0..C4, two to a register in bits 11:0 and
  * 31:20, the offsets Y in bits 15:0 and UV in bits 31:16 of
  * IPU_CHn_CSC_OFSET_PARA, out of 1024); without it they are Y, U and V.
  * The types are ARGB (4 bytes a pixel), NV12 and NV21 (no alpha: seen
  * only through the global alpha) and 16-bit (type 4: three 5-bit fields,
  * low first, in the order's colour bytes, alpha bit 15); RGB (type 1) and
- * types 5 to 7 draw nothing, nor does a PARA with bit 20 set. With bit 23
- * set the window is filled with the channel's IPU_OSD_CHn_BAK_ARGB and no
- * picture is read: libimp's COVER; bit 23 is from libimp's job, the vendor
- * driver only passes PARA and BAK_ARGB on.
+ * types 5 to 7 draw nothing. With bit 23 set the window is filled with the
+ * channel's IPU_OSD_CHn_BAK_ARGB and no picture is read: libimp's COVER; bit
+ * 23 is from libimp's job, the vendor driver only passes PARA and BAK_ARGB on.
  * A pixel blends as (f * a + b * (255 - a) + 128) >> 8, alpha 0 and 255
  * exact, premultiplied as f + that of black; chroma blends each pixel's U
  * and V, then averages the 2x2 block as (sum + 2) >> 2.
@@ -32,8 +33,7 @@
  * Writing IPU_RUN to IPU_TRIGGER runs the job; IPU_STATUS bit 0 (OUT_END)
  * then reads set, and the interrupt is up while it is and IPU_GLB_CTRL
  * enables it. The driver clears OUT_END itself. All as a T31X does at
- * U-Boot, byte for byte, the masks as a T40XP does; what PARA bits 21, 22
- * and 24 do is not modelled.
+ * U-Boot, byte for byte; the masks and the blend modes are as a T40XP does.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -88,7 +88,7 @@
 #define PARA_GLOBAL_ALPHA   BIT(1)
 #define PARA_ALPHA_X_GLOBAL BIT(2)
 #define PARA_PREMULTIPLIED  BIT(18)
-#define PARA_HIDDEN         BIT(20)
+#define PARA_MODE(para)     extract32(para, 19, 4)
 #define PARA_MASK           BIT(23)
 #define PARA_CSC            BIT(25)
 
@@ -156,9 +156,9 @@ static int clip8(int v)
 #ifndef __clang__
 __attribute__((optimize("O3")))
 #endif
-static void mix_row(uint8_t *restrict out, const uint8_t *restrict bg,
-                    const uint8_t *restrict fg, const uint8_t *restrict a,
-                    uint32_t n, bool premultiplied)
+static void mix_over(uint8_t *restrict out, const uint8_t *restrict bg,
+                     const uint8_t *restrict fg, const uint8_t *restrict a,
+                     uint32_t n, bool premultiplied)
 {
     if (premultiplied) {
         for (uint32_t i = 0; i < n; i++) {
@@ -178,6 +178,69 @@ static void mix_row(uint8_t *restrict out, const uint8_t *restrict bg,
 
         v = q == 0 ? b : v;
         out[i] = q == 255 ? f : v;
+    }
+}
+
+/*
+ * PARA bits 22:19: whether the picture counts and what the frame is scaled
+ * by, the Porter-Duff operators over an opaque frame
+ */
+enum { FRAME_0, FRAME_1, FRAME_A, FRAME_1_A };
+
+static const struct {
+    bool picture;
+    uint8_t frame;
+} blend_modes[16] = {
+    [0]  = { true, FRAME_1_A },
+    [1]  = { true, FRAME_0 },
+    [2]  = { false, FRAME_1 },
+    [4]  = { true, FRAME_1 },
+    [6]  = { false, FRAME_A },
+    [7]  = { true, FRAME_0 },
+    [8]  = { false, FRAME_1_A },
+    [9]  = { false, FRAME_1_A },
+    [10] = { true, FRAME_A },
+    [11] = { true, FRAME_1_A },
+    /* 3, 5 and 12 to 15: black */
+};
+
+static unsigned scale8(unsigned v, unsigned a)
+{
+    return a == 255 ? v : (v * a + 128) >> 8;
+}
+
+static void mix_row(uint8_t *out, const uint8_t *bg, const uint8_t *fg,
+                    const uint8_t *a, uint32_t n, uint32_t para)
+{
+    bool prem = para & PARA_PREMULTIPLIED;
+    unsigned mode = PARA_MODE(para);
+
+    if (blend_modes[mode].picture && blend_modes[mode].frame == FRAME_1_A) {
+        mix_over(out, bg, fg, a, n, prem);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        unsigned v = 0;
+
+        if (blend_modes[mode].picture) {
+            v = prem ? fg[i] : scale8(fg[i], a[i]);
+        }
+        switch (blend_modes[mode].frame) {
+        case FRAME_1:
+            v += bg[i];
+            break;
+        case FRAME_A:
+            if (blend_modes[mode].picture && !prem) {
+                v = scale8(fg[i] + bg[i], a[i]);    /* rounded once */
+            } else {
+                v += scale8(bg[i], a[i]);
+            }
+            break;
+        case FRAME_1_A:
+            v += scale8(bg[i], 255 - a[i]);
+            break;
+        }
+        out[i] = MIN(v, 255);
     }
 }
 
@@ -209,25 +272,22 @@ static void ipu_osd_blend(IngenicIpuState *s, uint32_t para, uint32_t ox,
 {
     uint32_t outs = R(IPU_OUT_STRIDE) ? R(IPU_OUT_STRIDE) : w;
     uint32_t nvs = R(IPU_NV_OUT_STRIDE) ? R(IPU_NV_OUT_STRIDE) : w;
-    bool prem = para & PARA_PREMULTIPLIED;
     /* the 2x2 blocks the picture touches, from x0 */
     uint32_t x0 = ox & ~1u, cw = ((ox + ow + 1) & ~1u) - x0;
-    g_autofree uint8_t *work = g_malloc0((size_t)cw * 7);
-    uint8_t *line = work, *out = line + cw, *bg = out + cw;
-    uint8_t *fg = bg + cw, *fa = fg + cw, *mixed = fa + cw;
+    g_autofree uint8_t *work = g_malloc((size_t)cw * 5);
+    uint8_t *line = work, *out = line + cw, *bg = out + cw, *mixed = bg + cw;
 
     for (uint32_t j = 0; j < oh; j++) {
         hwaddr a = R(IPU_OUT_ADDR) + (hwaddr)(oy + j) * outs + ox;
 
         dma_read(a, line, ow);
-        mix_row(out, line, py + (size_t)j * ow, pa + (size_t)j * ow, ow, prem);
+        mix_row(out, line, py + (size_t)j * ow, pa + (size_t)j * ow, ow, para);
         dma_write(a, out, ow);
     }
 
     /*
      * Chroma by 2x2 blocks: each pixel's own U and V blended, the four then
      * averaged; a pixel of the block outside the picture keeps the frame's
-     * (@fg and @fa are 0 there)
      */
     for (uint32_t cy = oy / 2; cy < (oy + oh + 1) / 2; cy++) {
         hwaddr a = R(IPU_NV_OUT_ADDR) + (hwaddr)cy * nvs + x0;
@@ -243,13 +303,11 @@ static void ipu_osd_blend(IngenicIpuState *s, uint32_t para, uint32_t ox,
                 uint32_t yy = cy * 2 + r;
                 size_t at = (size_t)(yy - oy) * ow;
 
-                if (yy < oy || yy >= oy + oh) {
-                    memcpy(mixed + r * cw, bg, cw);
-                    continue;
+                memcpy(mixed + r * cw, bg, cw);
+                if (yy >= oy && yy < oy + oh) {
+                    mix_row(mixed + r * cw + (ox - x0), bg + (ox - x0),
+                            pc + at, pa + at, ow, para);
                 }
-                memcpy(fg + (ox - x0), pc + at, ow);
-                memcpy(fa + (ox - x0), pa + at, ow);
-                mix_row(mixed + r * cw, bg, fg, fa, cw, prem);
             }
             for (uint32_t x = 0; x < cw; x += 2) {
                 line[x + c] = (mixed[x] + mixed[x + 1] + mixed[cw + x] +
@@ -275,7 +333,7 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
     uint32_t raw, last = 0;
     IpuCsc k;
 
-    if (type == PIC_RGB || type > PIC_1555 || (para & PARA_HIDDEN)) {
+    if (type == PIC_RGB || type > PIC_1555) {
         return;
     }
     if (type == PIC_ARGB || type == PIC_1555) {
@@ -383,12 +441,12 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
             }
         }
     }
-    if (para & PARA_GLOBAL_ALPHA) {
-        memset(pa, extract32(para, 3, 8), (size_t)ow * oh);
-    } else if (para & PARA_ALPHA_X_GLOBAL) {
+    if (para & PARA_ALPHA_X_GLOBAL) {
         for (size_t i = 0; i < (size_t)ow * oh; i++) {
             pa[i] = pa[i] * extract32(para, 3, 8) >> 8;
         }
+    } else if (para & PARA_GLOBAL_ALPHA) {
+        memset(pa, extract32(para, 3, 8), (size_t)ow * oh);
     }
     ipu_osd_blend(s, para, ox, oy, ow, oh, w, h, py, pu, pv, pa);
 }
@@ -580,10 +638,12 @@ static void ipu_run(IngenicIpuState *s)
                 trace_ingenic_ipu_osd(n, para, R(IPU_OSD_BAK_ARGB(n)),
                                       R(IPU_OSD_GS(n)), R(IPU_OSD_POS(n)));
             }
-            if ((para & (PARA_EN | PARA_HIDDEN | PARA_MASK)) ==
-                (PARA_EN | PARA_MASK)) {
+            if (!(para & PARA_EN)) {
+                continue;
+            }
+            if (para & PARA_MASK) {
                 ipu_osd_mask(s, n, w, h);
-            } else if (para & PARA_EN) {
+            } else {
                 ipu_osd(s, n, w, h);
             }
         }
