@@ -45,10 +45,12 @@
  * 0x800e0 the intra 16x16 macroblocks (bits 14:0) and the 4x4 or 8x8 ones
  * (30:16), 0x80168 the others of these (14:0) and part of the inter ones
  * (30:16), 0x800e4 the rest of the inter ones (14:0) and the skipped ones
- * (30:16), 0x800f8 all of them; 0x80080 a sum of absolute differences
+ * (30:16), 0x800f8 those whose luma (15:0) and chroma (31:16) are not coded
+ * exactly; 0x80080 a sum of absolute differences
  * against the prediction, 0x80088 (64 bits) the luma squared error, and
  * 0x40094-0x400a0 the macroblocks by activity class (16 bits each),
- * against the thresholds at 0x4007c-0x40088. It raises its interrupt while
+ * against the thresholds at 0x4007c-0x40088, on a T23 only with 0x40074
+ * bits 4:0 set (libimp's P pictures). It raises its interrupt while
  * 0x34 bit 0 and the end interrupt's enable (0x0 bit 16) are both set.
  * A JPEG job (0x40000 bits 15:14 = 1) codes a scan with the JPEG core's
  * tables, see helix_jpeg(). A source address with bit 31 set (0x40010)
@@ -88,10 +90,23 @@
  * T23, 0xaffffff7 on the T20 and T30), TLBA and TLBC through the soft
  * reset.
  *
+ * A T23N's other registers, read before, during and after pictures of
+ * 1280x720 made in memory (H.264 I and P, and JPEG; noise, flat, a ramp;
+ * three power cycles): 0x34 bit 19 is set while a video picture is coded, bit
+ * 18 coming and going there and in a JPEG; the run bits, the list's address
+ * (0x84, 0x1000c) and a dozen of the list's registers read 0; the source
+ * addresses end past the picture, and JPGC_BSA past the scan's last whole
+ * 128 bytes; 0x40110 and 0x90000 hold the last macroblock's row and column;
+ * the deblocker reads one word for all its registers; and 0x400a4 sums the
+ * macroblocks' QPs. What a power-on leaves in the scheduler, the MCE and the
+ * SDE differs from one to the next, and is modelled as 0.
+ *
  * Not modelled: the bitstream-full protocol, motion search (inter
  * macroblocks do not move, so 0x800e4 bits 14:0 and the motion sums
  * 0x800e8-0x800f4 stay 0), macroblock rate control (one QP per picture),
- * and 0x80120-0x8014c; the JPGC's UNIV mode and its encoding from tiles;
+ * and 0x80120-0x8014c; the counters' way through the picture, which reads
+ * finished or untouched here; the JPGC's UNIV mode and its encoding from
+ * tiles;
  * the blocks a T23N decodes past the data of a scan of two or three
  * bytes; a run past three multiples of 64 (a bitstream error here); where
  * the fetch stands at a bitstream error, which on a T23N varies with the
@@ -155,10 +170,16 @@
 #define  IVDC_ADDR          BIT(31)     /* a source address over IVDC */
 #define EFE_RAWC            0x40014
 #define EFE_RAW_STRD        0x40038
+#define EFE_RAWV            0x40034
+#define EFE_QPG_CTRL        0x40074
+#define  QPG_ON             0x1fu
 #define EFE_ACT_THD         0x4007c     /* 4 words of u16 thresholds */
 #define EFE_ACT_HIST        0x40094     /* 4 words of u16 counts */
+#define EFE_QP_TOTAL        0x400a4     /* written, a threshold (helix.h) */
 #define EFE_SSAD            0x40108
+#define EFE_POS             0x40110
 #define EFE_CQP_OFST        0x40120
+#define MCE_GLB_CTRL        0x50000
 #define MCE_REF1_Y          0x50304     /* T10 */
 #define MCE_REF1_C          0x50b04
 #define MCE_REF_Y           0x50800     /* T20, T30 */
@@ -172,12 +193,19 @@
 #define ODMA_RING_C         0x60018
 #define ODMA_RING_Y_END     0x6001c
 #define ODMA_RING_C_END     0x60020
+#define DBLK_FIRST          0x70064     /* on a T23 these read alike */
+#define DBLK_LAST           0x70094
+#define  DBLK_T23           0x03ff0222u
+#define  DBLK_T23_DONE      BIT(7)
 #define DBLK_GSTA           0x70070
 #define  DBLK_DOEND         BIT(0)
 #define DBLK_CTRL           0x70064
 #define  DBLK_EN            BIT(0)
 #define DBLK_RECON_Y        0x70084
 #define DBLK_RECON_C        0x70088
+#define VMAU_STATUS         0x80048     /* 1 while idle */
+#define VMAU_VIDEO_TYPE     0x80050
+#define VMAU_ACMASK         0x8007c
 #define VMAU_SAD            0x80080
 #define VMAU_SSE            0x80088     /* and 0x8008c, the high word */
 #define VMAU_INTRA          0x800e0
@@ -186,7 +214,9 @@
 #define VMAU_INTRA8         0x80168
 #define SDE_STAT            0x90000
 #define  SDE_BSEND          BIT(1)
+#define  SDE_T23_ON         BIT(0)
 #define SDE_BS_ADDR         0x90024     /* helix.h: REG_SDE_CFG4 */
+#define SDE_BS_LEN2         0x9002c
 #define SDE_BS_LEN          0x90038     /* helix.h: REG_SDE_CFG9 */
 #define REF_Y               0xb0014
 #define REF_C               0xb0018
@@ -209,12 +239,12 @@
 #define JPGC_P1A            0xe0014     /* chroma tiles */
 #define JPGC_P2A            0xe0018
 #define JPGC_P3A            0xe001c
-#define JPGC_E20            0xe0020     /* a constant, by part */
+#define JPGC_E20            0xe0020     /* by part */
 #define JPGC_GLBI_RD        0xe0024     /* GLBI's bits 5:2 as read */
 #define JPGC_NMCU           0xe0028
 #define JPGC_NRSM           0xe002c
 #define JPGC_CCI            0xe0030     /* 4 components */
-#define JPGC_E60            0xe0060     /* a constant, by part */
+#define JPGC_E60            0xe0060     /* by part */
 #define JPGC_MCUS           0xe0064
 #define JPGC_MAX_BS         0xe0068
 #define  MAX_BS_EN          BIT(31)
@@ -238,12 +268,14 @@ struct IngenicHelixLayout {
     bool high;                  /* 8x8 transform, libimp's 8x8 lists */
     bool cmpx;                  /* the SAD in EFE_SSAD too */
     bool jpeg_limit;            /* JPGC_MAX_BS caps the scan */
-    uint32_t busy;              /* 0x34 while it codes; 0 between pictures */
+    bool t23;                   /* registers read as a T23N's */
+    uint32_t busy;              /* 0x34 while it codes */
     const uint8_t *units;       /* the part's unit numbers, as the T23's */
     uint32_t list_base;         /* a list's register index of offset 0 */
     uint32_t iosize;            /* the window, if not INGENIC_HELIX_IOSIZE */
     bool t32_dct;               /* JPEG with the T32 engine's DCT */
-    uint32_t jpgc_e20, jpgc_e60; /* what they read, 0 if not measured */
+    /* what they read after a decode; a T23N that has only coded: 0, varies */
+    uint32_t jpgc_e20, jpgc_e60;
     uint32_t glbc_mask;         /* GLBC's bits, if not all of them */
     const uint32_t (*reset)[2]; /* registers that reset to a value */
     unsigned nreset;
@@ -296,6 +328,7 @@ struct IngenicHelixJob {
     GByteArray *data;
     IngenicAvpuStats st;
     uint64_t sad, sse;
+    unsigned y_mbs, c_mbs;      /* macroblocks not coded exactly */
     uint16_t hist[ACT_CLASSES];
     bool ok;
     /* JPEG decoding: the JPGC's registers, the scan from JPGC_BSA */
@@ -339,13 +372,26 @@ static const uint8_t zigzag[64] = {
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 };
 
+/* A T23N's after power-on and after the CPM's soft reset alike */
+static const uint32_t helix_t23_reset[][2] = {
+    { 0x4000c, 0x13100000 }, { 0x40018, 0x13100000 },
+    { 0x4001c, 0x13100000 }, { 0x40020, 0x13100000 },
+    { 0x40024, 0x13100000 }, { 0x40028, 0x13100000 },
+    { 0x4002c, 0x13100000 }, { 0x40030, 0x13100000 },
+    { VMAU_STATUS, 1 },
+};
+
 static const IngenicHelixLayout ingenic_helix_t23 = {
     .window = true,
     .recon_y = ODMA_RECON_Y, .recon_c = ODMA_RECON_C,
     .ref_y = REF_Y, .ref_c = REF_C,
     .high = true,
     .jpeg_limit = true,
+    .t23 = true,
+    .busy = BIT(19),
     .jpgc_e20 = 0xf0, .jpgc_e60 = 0x00250600,
+    .reset = helix_t23_reset,
+    .nreset = ARRAY_SIZE(helix_t23_reset),
 };
 
 /*
@@ -456,7 +502,7 @@ static void helix_unit_end(IngenicHelixState *s)
     }
     if (!end) {
         R(SCH_STAT) &= ~(STAT_END | STAT_JPEG |
-                         (helix_layout(s)->busy ? BIT(8) : 0));
+                         (helix_layout(s)->window ? 0 : BIT(8)));
     }
     helix_update(s);
 }
@@ -1020,6 +1066,32 @@ static int helix_jpeg_band(void *opaque)
     return 0;
 }
 
+/* The macroblocks whose reconstruction is not the source */
+static void helix_count_inexact(IngenicHelixJob *j, uint8_t *const *ref)
+{
+    for (uint32_t my = 0; my < j->h; my += 16) {
+        for (uint32_t mx = 0; mx < j->w; mx += 16) {
+            bool luma = false, chroma = false;
+
+            for (int r = 0; r < 16 && !luma; r++) {
+                size_t at = (size_t)(my + r) * j->w + mx;
+
+                luma = memcmp(j->y + at, ref[0] + at, 16);
+            }
+            for (int r = 0; r < 8 && !chroma; r++) {
+                size_t at = (size_t)(my / 2 + r) * j->w + mx;
+
+                for (int i = 0; i < 8; i++) {
+                    chroma |= j->uv[at + 2 * i] != ref[1][at / 2 + i] ||
+                              j->uv[at + 2 * i + 1] != ref[2][at / 2 + i];
+                }
+            }
+            j->y_mbs += luma;
+            j->c_mbs += chroma;
+        }
+    }
+}
+
 static int helix_work(void *opaque)
 {
     IngenicHelixJob *j = opaque;
@@ -1063,6 +1135,7 @@ static int helix_work(void *opaque)
         }
         j->sse += row;
     }
+    helix_count_inexact(j, ref);
     j->rec_uv = g_malloc((size_t)j->w * j->h / 2);
     for (size_t i = 0; i < (size_t)cw * j->h / 2; i += 8) {
         for (int k = 0; k < 8; k++) {
@@ -1140,6 +1213,17 @@ static void helix_tap(IngenicHelixState *s, IngenicHelixJob *j, uint32_t len)
     ingenic_enc_tap_au(&s->tap, &au);
 }
 
+/* A T23's source addresses once the picture is read; not known over IVDC */
+static void helix_source_end(IngenicHelixState *s, IngenicHelixJob *j)
+{
+    if (j->from_isp) {
+        return;
+    }
+    R(EFE_RAWY) += j->src_plane[0].stride * j->h;
+    R(EFE_RAWC) += j->src_plane[1].stride * j->h / 2;
+    R(EFE_RAWV) += j->src_plane[1].stride * j->h / 2;
+}
+
 static void helix_done(void *opaque, int ret)
 {
     IngenicHelixJob *j = opaque;
@@ -1192,6 +1276,13 @@ static void helix_done(void *opaque, int ret)
         helix_tap(s, j, len);
         R(JPGC_STAT) = JPGC_ENDF | (len & 0xffffff);
         R(JPGC_ACT_BS) = len;
+        if (helix_layout(s)->t23) {
+            R(JPGC_ACT_BS) |= JPGC_ENDF;
+            R(JPGC_BSA) = (j->bs + len) & ~127u;
+            R(JPGC_MCUS) = (j->w / 16) * (j->h / 16);
+            helix_source_end(s, j);
+            R(EFE_POS) = (j->h / 16) << 16;
+        }
         R(VDMA_TASKST) = TASKST_END;
         R(SCH_STAT) = STAT_END | STAT_JPEG;
         s->job = NULL;
@@ -1225,7 +1316,7 @@ static void helix_done(void *opaque, int ret)
     R(VMAU_INTRA) = j->st.i16_mbs | i4 << 16;
     R(VMAU_INTRA8) = j->st.i8_mbs | j->st.inter_mbs << 16;
     R(VMAU_INTER) = j->st.skip_mbs << 16;
-    R(VMAU_MBS) = (j->w / 16) * (j->h / 16);
+    R(VMAU_MBS) = j->y_mbs | j->c_mbs << 16;
     R(VMAU_SAD) = MIN(j->sad, UINT32_MAX);
     if (helix_layout(s)->cmpx) {
         R(EFE_SSAD) = R(VMAU_SAD);
@@ -1233,7 +1324,18 @@ static void helix_done(void *opaque, int ret)
     R(VMAU_SSE) = j->sse;
     R(VMAU_SSE + 4) = j->sse >> 32;
     for (int c = 0; c < ACT_CLASSES; c += 2) {
-        R(EFE_ACT_HIST + 2 * c) = j->hist[c] | j->hist[c + 1] << 16;
+        R(EFE_ACT_HIST + 2 * c) = helix_layout(s)->t23 &&
+                                  !(R(EFE_QPG_CTRL) & QPG_ON) ? 0 :
+                                  j->hist[c] | j->hist[c + 1] << 16;
+    }
+    if (helix_layout(s)->t23) {
+        uint32_t last = (j->h / 16 - 1) << 8 | (j->w / 16 - 1);
+
+        R(SDE_BS_LEN2) = len;
+        R(SDE_STAT) = last << 16 | SDE_T23_ON;
+        R(EFE_POS) = last << 16 | (j->pic.intra ? 0 : last);
+        R(EFE_QP_TOTAL) = (j->w / 16) * (j->h / 16) * j->pic.qp;
+        helix_source_end(s, j);
     }
     R(SDE_STAT) |= SDE_BSEND;
     R(DBLK_GSTA) |= DBLK_DOEND;
@@ -1301,7 +1403,9 @@ static void helix_start(IngenicHelixState *s, IngenicHelixJob *j)
     j->start = get_clock();
     j->tasks = j->jpeg || j->dec ? 1 : 2;
     R(VDMA_TASKST) = TASKST_BUSY;
-    R(SCH_STAT) |= helix_layout(s)->busy;
+    if (!helix_layout(s)->window || !(j->jpeg || j->dec)) {
+        R(SCH_STAT) |= helix_layout(s)->busy;
+    }
     if (j->from_isp && ingenic_isp_in_pass(s->isp)) {
         j->wait_isp = true;
         qemu_bh_schedule(s->isp_bh);
@@ -1537,9 +1641,36 @@ static void helix_jpgc_start(IngenicHelixState *s)
     helix_start(s, j);
 }
 
+/* A T23's registers that keep fewer bits: the list's values, as read */
+static uint32_t helix_t23_kept(hwaddr off, uint32_t v)
+{
+    switch (off) {
+    case EFE_CTRL:
+    case MCE_GLB_CTRL:
+        return v & ~1u;
+    case VMAU_VIDEO_TYPE:
+        return v & ~0x300u;
+    case VMAU_ACMASK:
+        return v & ~2u;
+    case 0x400b0 ... 0x400bc:
+    case 0x50104 ... 0x5010c:
+    case 0x8002c:
+    case 0x90004:
+    case 0x9001c ... SDE_BS_ADDR:
+        return 0;
+    }
+    return v;
+}
+
 /* A register as written: the JPGC's keep only some bits */
 static void helix_store(IngenicHelixState *s, hwaddr off, uint32_t v)
 {
+    if (helix_layout(s)->t23) {
+        if (off == VMAU_STATUS) {
+            return;
+        }
+        v = helix_t23_kept(off, v);
+    }
     switch (off) {
     case JPGC_TRIG:
     case JPGC_E20:
@@ -1677,6 +1808,15 @@ static uint64_t ingenic_helix_read(void *opaque, hwaddr addr, unsigned size)
     IngenicHelixState *s = INGENIC_HELIX(opaque);
 
     addr = helix_reg(s, addr);
+    if (helix_layout(s)->t23) {
+        switch (addr) {
+        case VDMA_TASKRG_T21:
+        case VDMA_TASKST:
+            return 0;
+        case DBLK_FIRST ... DBLK_LAST:
+            return DBLK_T23 | (R(SCH_STAT) & BIT(8) ? DBLK_T23_DONE : 0);
+        }
+    }
     switch (addr) {
     case JPGC_GLBI:
         return helix_glbi_read(s);
