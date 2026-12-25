@@ -522,16 +522,23 @@ bool ingenic_enc_in_ram(hwaddr addr, hwaddr len)
     return memory_region_is_ram(mr) && l == len;
 }
 
+/* What a plane's last line takes: a JPEG's whole MCUs, past the stride too */
+static size_t avpu_line(const IngenicAvpuJob *j, uint32_t stride)
+{
+    return j->jpeg ? MAX(stride, ROUND_UP(j->pic.width, 16)) : stride;
+}
+
 static size_t avpu_ylen(const IngenicAvpuJob *j)
 {
-    return (size_t)j->stride * j->pic.height;
+    return (size_t)j->stride * (j->pic.height - 1) + avpu_line(j, j->stride);
 }
 
 static size_t avpu_uvlen(const IngenicAvpuJob *j)
 {
     uint32_t cstride = j->jpeg ? j->cstride : j->stride;
 
-    return (size_t)cstride * ((j->pic.height + 1) / 2);
+    return (size_t)cstride * ((j->pic.height + 1) / 2 - 1) +
+           avpu_line(j, cstride);
 }
 
 /*
@@ -1285,20 +1292,31 @@ static void avpu_lambda(IngenicAvpuJob *j)
     }
 }
 
-/* A picture over IVDC, as the ISP draws it */
+/*
+ * A picture over IVDC, as the ISP draws it. A JPEG's lines are made whole
+ * MCUs, the last sample repeated (what the part takes there is not known)
+ */
 static void avpu_ivdc_source(IngenicAvpuState *s, IngenicAvpuJob *j)
 {
     uint32_t w = j->pic.width, h = ROUND_UP(j->pic.height, 2);
+    uint32_t stride = avpu_line(j, w);
 
-    j->stride = j->cstride = w;
-    j->y = g_malloc0((size_t)w * h);
-    j->uv = g_malloc0((size_t)w * h / 2);
+    j->stride = j->cstride = stride;
+    j->y = g_malloc0((size_t)stride * h);
+    j->uv = g_malloc0((size_t)stride * h / 2);
     if (s->isp) {
         g_autofree uint8_t *nv12 = g_malloc((size_t)w * h * 3 / 2);
 
         ingenic_isp_render(s->isp, w, h, nv12);
-        memcpy(j->y, nv12, (size_t)w * h);
-        memcpy(j->uv, nv12 + (size_t)w * h, (size_t)w * h / 2);
+        for (uint32_t y = 0; y < h * 3 / 2; y++) {
+            uint8_t *d = y < h ? j->y + (size_t)y * stride
+                               : j->uv + (size_t)(y - h) * stride;
+
+            memcpy(d, nv12 + (size_t)y * w, w);
+            for (uint32_t x = w; x < stride; x++) {
+                d[x] = d[x - (y < h ? 1 : 2)];
+            }
+        }
     }
 }
 

@@ -988,8 +988,13 @@ uint32_t ingenic_avpu_jpeg_encode(const uint8_t *y, uint32_t ystride,
             shift[t][k] = 19;
         }
     }
-    return put_scan(y, ystride, uv, cstride, width, height, dct_el200, mul,
-                    shift, restart, out);
+    /*
+     * The core takes whole MCUs across, past the width what memory has there
+     * (the next line, past the stride too), and repeats the last row: as
+     * measured on a T40XP
+     */
+    return put_scan(y, ystride, uv, cstride, ROUND_UP(width, 16), height,
+                    dct_el200, mul, shift, restart, out);
 }
 
 uint32_t ingenic_avpu_jpeg_encode_bare(const uint8_t *y, uint32_t ystride,
