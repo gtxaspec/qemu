@@ -192,6 +192,87 @@ static void w32(QTestState *qts, uint32_t off, uint32_t v)
     qtest_writel(qts, IPU + off, v);
 }
 
+/* @rows rows of @w bytes to guest memory, @stride apart */
+static void put_rows(QTestState *qts, uint32_t addr, const uint8_t *p,
+                     unsigned w, unsigned rows, unsigned stride)
+{
+    for (unsigned y = 0; y < rows; y++) {
+        qtest_memwrite(qts, addr + y * stride, p + y * w, w);
+    }
+}
+
+/*
+ * An OSD job of the T31X's with every line further from the next than it is
+ * long, each plane by a distance of its own, the frame's and the picture's:
+ * the same frame comes out, and nothing is written between its lines
+ */
+static void test_strides(const void *data)
+{
+    /* the picture's rows start at multiples of 8 (t40-picture-rows) */
+    enum { YS = 40, UVS = 48, OYS = 40, OUVS = 16, FUV = BG + 0x1000,
+           PUV = OSD + 0x1000 };
+    static const uint32_t csc[2][6] = {
+        { 0x133 | 0x25a << 20, 0x75 | 0x97 << 20, 0x128 | 0x1bf << 20,
+          0x276 | 0x210 << 20, 0x67, 0x10 | 0x80 << 16 },
+        { 0x400, 0x490 | 0x400 << 20, 0x190 | 0x252 << 20,
+          0x400 | 0x81f << 20, 0, 0x10 | 0x80 << 16 },
+    };
+    const Case *c = data;
+    QTestState *qts = qtest_init("-machine ingenic-t31");
+    unsigned bpp = c->pic == PIC_NV12 ? 1 : 4;
+    uint8_t mem[1024], pic[128], gap[UVS - W];
+
+    frame(mem, 8);
+    picture(pic, c->pic);
+    qtest_memset(qts, BG, 0xa5, 0x2000);
+    put_rows(qts, BG, mem, W, 8, YS);
+    put_rows(qts, FUV, mem + W * 8, W, 4, UVS);
+    put_rows(qts, OSD, pic, 8 * bpp, 4, OYS);
+    put_rows(qts, PUV, pic + 32, 8, 2, OUVS);
+    w32(qts, IPU_TRIGGER, 2);
+    w32(qts, IPU_TRIGGER, 8);
+    w32(qts, IPU_IN_FM_GS, W << 16 | 8);
+    w32(qts, IPU_Y_STRIDE, YS);
+    w32(qts, IPU_UV_STRIDE, UVS << 16 | UVS);
+    w32(qts, IPU_Y_ADDR, BG);
+    w32(qts, IPU_U_ADDR, FUV);
+    w32(qts, IPU_CH_B_BAK, 0xffaa7733);
+    w32(qts, IPU_OUT_STRIDE, YS);
+    w32(qts, IPU_NV_OUT_STRIDE, UVS);
+    w32(qts, IPU_CH_BK_PARA, 2 << 11 | 1 << 18 | 1);
+    w32(qts, IPU_D_FMT, 0x2);
+    w32(qts, IPU_OUT_ADDR, BG);
+    w32(qts, IPU_NV_OUT_ADDR, FUV);
+    w32(qts, IPU_OSD_Y_STRIDE, OYS);
+    w32(qts, IPU_OSD_UV_STRIDE, OUVS);
+    w32(qts, IPU_OSD_GS, (8 * bpp) << 16 | 4);
+    w32(qts, IPU_OSD_POS, 8 << 16 | 2);
+    for (int i = 0; i < 6; i++) {
+        w32(qts, IPU_CSC(i), csc[bpp == 1][i]);
+    }
+    w32(qts, IPU_OSD_BAK, 0);
+    w32(qts, IPU_OSD_PARA, c->para);
+    w32(qts, IPU_OSD_Y_ADDR, OSD);
+    w32(qts, IPU_OSD_UV_ADDR, PUV);
+    w32(qts, IPU_STATUS, 0);
+    w32(qts, IPU_REG_CTRL, 0xffffffff);
+    w32(qts, IPU_TRIGGER, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + IPU_STATUS) & 1, ==, 1);
+    for (unsigned y = 0; y < 12; y++) {
+        bool uv = y >= 8;
+        uint32_t at = uv ? FUV + (y - 8) * UVS : BG + y * YS;
+        unsigned len = (uv ? UVS : YS) - W;
+
+        qtest_memread(qts, at, mem + y * W, W);
+        qtest_memread(qts, at + W, gap, len);
+        for (unsigned i = 0; i < len; i++) {
+            g_assert_cmphex(gap[i], ==, 0xa5);
+        }
+    }
+    g_assert_cmphex(crc32_le(mem, W * 12), ==, c->crc);
+    qtest_quit(qts);
+}
+
 static void test_case(const void *data)
 {
     const Case *c = data;
@@ -619,6 +700,11 @@ int main(int argc, char **argv)
         g_autofree char *path = g_strdup_printf("ingenic-ipu/%s",
                                                 cases[i].name);
         qtest_add_data_func(path, &cases[i], test_case);
+        if (cases[i].pic == PIC_NV12 || cases[i].pic == PIC_COLOURS) {
+            g_autofree char *wide = g_strdup_printf("%s/strides", path);
+
+            qtest_add_data_func(wide, &cases[i], test_strides);
+        }
     }
     for (int i = 0; i < ARRAY_SIZE(masks); i++) {
         qtest_add_data_func(masks[i].name, &masks[i].m, test_mask);

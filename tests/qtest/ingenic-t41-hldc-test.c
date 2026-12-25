@@ -51,6 +51,15 @@ static const uint32_t s255[] = {
     0x00006d55, 0x0014ffec, 0x000afff6, 0, 0,
 };
 
+/*
+ * Its luma for strength 200, centre (360, 150), and its chroma for strength
+ * 150, centre (280, 220): no field alike in the two
+ */
+static const uint32_t mixed[] = {
+    0x00080125, 0x00000059, 0x00000926, 0x0000084c, 0x0000184e,
+    0x00005f7e, 0xffe20028, 0x0014ffec, 0, 0,
+};
+
 static uint32_t rd(QTestState *qts, uint32_t reg)
 {
     return qtest_readl(qts, HLDC + reg);
@@ -208,18 +217,19 @@ static bool frame(QTestState *qts, int n, bool first)
  * A frame through the correction against the same scene bypassed (with
  * the sensor at 1 fps every other frame's scene is the same)
  */
-static void test_remap(void)
+static void test_remap(const void *data)
 {
+    const uint32_t *a = data;
     QTestState *qts = start();
     g_autofree uint8_t *want = g_malloc(W * H * 3 / 2);
     g_autofree uint8_t *got = g_malloc(W * H * 3 / 2);
 
-    set(qts, s255);
+    set(qts, a);
     g_assert_true(frame(qts, 0, true));
     /* the settings took effect at that frame's start, bypassed or not */
     for (int i = 0; i < 10; i++) {
         g_assert_cmphex(rd(qts, 0x04 + i * 4), ==,
-                        s255[i] & masks[i].ones);
+                        a[i] & masks[i].ones);
     }
     g_assert_cmphex(rd(qts, 0x44), ==, 0);
     /* an idle block's state, 0x34 and 0x40 the lines of its frame */
@@ -235,14 +245,14 @@ static void test_remap(void)
     qtest_memread(qts, BUF_Y(2), got, W * H);
     qtest_memread(qts, BUF_UV(2), got + W * H, W * H / 2);
     g_assert_true(memcmp(want, got, W * H * 3 / 2));
-    ref_remap(s255, 0, want, W, H, 1, W);
-    ref_remap(s255, 1, want + W * H, W / 2, H / 2, 2, W);
+    ref_remap(a, 0, want, W, H, 1, W);
+    ref_remap(a, 1, want + W * H, W / 2, H / 2, 2, W);
     g_assert_cmpmem(got, W * H * 3 / 2, want, W * H * 3 / 2);
 
     /* 0x44 not asked: a new setting waits */
     wr(qts, 0x0c, 0x800);
     g_assert_true(frame(qts, 3, false));
-    g_assert_cmphex(rd(qts, 0x0c), ==, 0xa9f);
+    g_assert_cmphex(rd(qts, 0x0c), ==, a[2]);
     qtest_quit(qts);
 }
 
@@ -287,7 +297,8 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/ingenic-t41-hldc/regs", test_regs);
-    qtest_add_func("/ingenic-t41-hldc/remap", test_remap);
+    qtest_add_data_func("/ingenic-t41-hldc/remap", s255, test_remap);
+    qtest_add_data_func("/ingenic-t41-hldc/remap-mixed", mixed, test_remap);
     qtest_add_func("/ingenic-t41-hldc/stall", test_stall);
     return g_test_run();
 }
