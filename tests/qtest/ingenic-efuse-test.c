@@ -42,13 +42,18 @@
 /* Word 15 on a T20X, T30X and T31X; a T21N reads it with bit 24 flipped */
 #define MXU_LICENCE     0x5f8040b7
 
-/* A bench T30X's chip ID, its MXU licence as it reads, and the signature */
-#define BENCH_ID        "a4063f37060780000c0a1914"
-#define BENCH0          0xa4063f37
-#define BENCH1          0x06078000
-#define BENCH2          0x0c0a1914
-#define BENCH_LICENCE   0x1ec32d6e
-#define BENCH_SIGN      0x7219c759
+/*
+ * An invented chip ID, and what follows from it by the rules the model has
+ * (ingenic-efuse-id.c): the MXU licence of a T30X and the signature. The
+ * IDs in the cases below are invented too. The rules gave the words that a
+ * T30X, a T31ZX and a T23DL read with their own IDs.
+ */
+#define BENCH_ID        "51454d550badcafe12345678"
+#define BENCH0          0x51454d55
+#define BENCH1          0x0badcafe
+#define BENCH2          0x12345678
+#define BENCH_LICENCE   0x8b304266
+#define BENCH_SIGN      0x7e9447d6
 
 typedef enum {
     BY_WORD,    /* the control register holds a word index */
@@ -229,7 +234,7 @@ static const EfuseCase cases[] = {
                     [9] = 0x03030000, [11] = 0x4000, [20] = 0x11112222 },
         .ctrl_mask = 0x07e00000, .addr_bits = 6, .state_hi = 0x300,
     }, {
-        /* A chip ID given: its MXU licence as that T30X reads it */
+        /* A chip ID given: the MXU licence follows it */
         .part = "t30x-chipid", .machine = "ingenic-t30", .soc = "ingenic-t31",
         .variant = "t30x",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
@@ -250,25 +255,25 @@ static const EfuseCase cases[] = {
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
-        /* A T31ZX (a Wyze Cam Pan v2), word for word */
+        /* A T31ZX: the signature in word 13, the MXU licence in word 15 */
         .part = "t31zx-chipid", .machine = "ingenic-t31", .soc = "ingenic-t31",
         .variant = "t31zx",
-        .props = "-global ingenic-t31.efuse-chipid=dcc14d343892980102001456",
+        .props = "-global ingenic-t31.efuse-chipid=51454d550c0ffee031415926",
         .mode = BY_WORD, .nwords = 32,
-        .window = { 0xdcc14d34, 0x38929801, 0x02001456, [4] = 0x01000000,
-                    [13] = 0x3e304d96, [14] = 0x66661111,
-                    [15] = 0xfbaac41c },
+        .window = { 0x51454d55, 0x0c0ffee0, 0x31415926, [4] = 0x01000000,
+                    [13] = 0xad94ce34, [14] = 0x66661111,
+                    [15] = 0x15d43f03 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
         .tail = true,
         .latches = true, .ctrl_boot = 0x00a00000, .latch_word = 0,
     }, {
-        /* A T23DL, word for word, its word 12 the crc8 of word 0 */
+        /* A T23DL: the crc8 of word 0 in word 12 */
         .part = "t23dl-chipid", .machine = "ingenic-t23", .soc = "ingenic-t31",
         .variant = "t23dl",
-        .props = "-global ingenic-t31.efuse-chipid=76cd3d483585300100000040",
+        .props = "-global ingenic-t31.efuse-chipid=51454d560decade027182818",
         .mode = BY_WORD, .nwords = 32,
-        .window = { 0x76cd3d48, 0x35853001, 0x00000040, [4] = 0x01000000,
-                    [5] = 0x40000000, [12] = 0x00d90000, [14] = 0x33331111 },
+        .window = { 0x51454d56, 0x0decade0, 0x27182818, [4] = 0x01000000,
+                    [5] = 0x40000000, [12] = 0x00470000, [14] = 0x33331111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
         .tail = true,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
@@ -276,9 +281,9 @@ static const EfuseCase cases[] = {
         /* the crc8 of word 0 is 0 here, which a T23DL's SPL reads as 0x5a */
         .part = "t23dl-crc0", .machine = "ingenic-t23", .soc = "ingenic-t31",
         .variant = "t23dl",
-        .props = "-global ingenic-t31.efuse-chipid=000000e63585300100000040",
+        .props = "-global ingenic-t31.efuse-chipid=514d00590decade027182818",
         .mode = BY_WORD, .nwords = 32,
-        .window = { 0x000000e6, 0x35853001, 0x00000040, [4] = 0x01000000,
+        .window = { 0x514d0059, 0x0decade0, 0x27182818, [4] = 0x01000000,
                     [5] = 0x40000000, [12] = 0x005a0000, [14] = 0x33331111 },
         .ctrl_mask = 0x03e00000, .addr_bits = 5, .state_hi = 0x100,
         .tail = true,
@@ -305,28 +310,28 @@ static const EfuseCase cases[] = {
         .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0x2100,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
-        /* A T33L, word for word: 32 words, twice over the window */
+        /* A T33L: 32 words, twice over the window; none follows from the ID */
         .part = "t33l-chipid", .machine = "ingenic-t33", .soc = "ingenic-t31",
         .variant = "t33l",
-        .props = "-global ingenic-t31.efuse-chipid=6083383a003088814a729c37",
+        .props = "-global ingenic-t31.efuse-chipid=51454d570facade016180339",
         .mode = BY_WORD, .nwords = 64,
-        .window = { 0x6083383a, 0x00308881, 0x4a729c37, 0x00802100,
+        .window = { 0x51454d57, 0x0facade0, 0x16180339, 0x00802100,
                     0x00002000, [7] = 0x99dd0000,
-                    [32] = 0x6083383a, 0x00308881, 0x4a729c37, 0x00802100,
+                    [32] = 0x51454d57, 0x0facade0, 0x16180339, 0x00802100,
                     0x00002000, [39] = 0x99dd0000 },
         .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
-        /* a T33ZL's key of the ID in byte 0x213, class 2 (0x80 | 0x22) */
+        /* a T33ZL's key of the ID in byte 0x213, class 2 (0x80 | 0x39) */
         .part = "t33zl-chipid", .machine = "ingenic-t33", .soc = "ingenic-t31",
         .variant = "t33zl",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
         .mode = BY_WORD, .nwords = 64,
-        .window = { BENCH0, BENCH1, BENCH2, 0x00802100, 0xa2002000,
+        .window = { BENCH0, BENCH1, BENCH2, 0x00802100, 0xb9002000,
                     [7] = 0x55dd0000, [13] = 1,
-                    [32] = BENCH0, BENCH1, BENCH2, 0x00802100, 0xa2002000,
+                    [32] = BENCH0, BENCH1, BENCH2, 0x00802100, 0xb9002000,
                     [39] = 0x55dd0000, [45] = 1 },
-        .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0xa200,
+        .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0xb900,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         /* a T33ZN's words 3, 4 and 7, the key of the ID in bytes 0x213-2 */
@@ -334,11 +339,11 @@ static const EfuseCase cases[] = {
         .variant = "t33zn",
         .props = "-global ingenic-t31.efuse-chipid=" BENCH_ID,
         .mode = BY_WORD, .nwords = 64,
-        .window = { BENCH0, BENCH1, BENCH2, 0x00932100, 0xa2a20e00,
+        .window = { BENCH0, BENCH1, BENCH2, 0x00932100, 0xb9b90e00,
                     [7] = 0x77ff0000,
-                    [32] = BENCH0, BENCH1, BENCH2, 0x00932100, 0xa2a20e00,
+                    [32] = BENCH0, BENCH1, BENCH2, 0x00932100, 0xb9b90e00,
                     [39] = 0x77ff0000 },
-        .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0xa200,
+        .ctrl_mask = 0x0fe00000, .addr_bits = 7, .state_hi = 0xb900,
         .latches = true, .ctrl_boot = 0, .latch_word = 0,
     }, {
         /* in a T41's word 19, its words 3-5 repeating the ID */

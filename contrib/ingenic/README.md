@@ -237,7 +237,7 @@ user space that alias of a KSEG1 buffer. A T32 shows it at 0x30000000,
 
 Every machine reports the model's own chip ID in eFuse words 0 to 2
 unless `efuse-chipid` gives one, as 24 hex digits (words 0 to 2):
-`-global ingenic-t31.efuse-chipid=a4063f37060780000c0a1914` on the T10 to
+`-global ingenic-t31.efuse-chipid=51454d550badcafe12345678` on the T10 to
 T33, `ingenic-t40.` on the T40 and T41, `ingenic-a1.` on the A1, so that
 several machines in one test are told apart. The words Ingenic computes
 from the chip ID follow it: the MXU licence in word 15 of a T20, T21, T30
