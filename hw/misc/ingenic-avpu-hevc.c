@@ -1247,34 +1247,38 @@ typedef struct HevcKern {
     bool (*quant)(const int16_t *coef, const uint16_t *qc, int size,
                   uint32_t offset, int qbits, int16_t *level, int32_t *q);
     void (*dequant)(const int16_t *level, const uint8_t *m, int size,
-                    int32_t scale, int shift, int16_t *d);
+                    int scale, int per, int shift, int16_t *d);
     void (*diff)(int n, const uint8_t *src, int ss, const uint8_t *pred,
                  int ps, int16_t *r, uint32_t *sad, uint32_t *ssd);
-    uint32_t (*recon)(int n, const uint8_t *src, int ss, const uint8_t *pred,
-                      int ps, const int16_t *r, uint8_t *dst, int ds);
-    uint32_t (*ssd)(int n, const uint8_t *a, int as, const uint8_t *b, int bs);
+    void (*recon)(int n, const uint8_t *src, int ss, const uint8_t *pred,
+                  int ps, const int16_t *r, uint8_t *dst, int ds,
+                  uint32_t *ssd);
+    void (*ssd)(int n, const uint8_t *a, int as, const uint8_t *b, int bs,
+                uint32_t *ssd);
     uint32_t (*satd)(const uint8_t *src, int ss, const uint8_t *pred, int ps,
                      int n);
 } HevcKern;
 
-/* @f for blocks of a size the compiler knows */
-#define HK_SIZES(n, f, ...)                                                 \
+/*
+ * @f for blocks of a size the compiler knows; those under the variant's lanes
+ * are @base's
+ */
+#define HK_SIZES(n, f, base, ...)                                           \
     do {                                                                    \
-        switch (n) {                                                        \
-        case 32:                                                            \
+        if (n == 32) {                                                      \
             f(32, __VA_ARGS__);                                             \
-            break;                                                          \
-        case 16:                                                            \
+        } else if (n == 16) {                                               \
             f(16, __VA_ARGS__);                                             \
-            break;                                                          \
-        case 8:                                                             \
+        } else if (HK_LANES == 16) {                                        \
+            base(n, __VA_ARGS__);                                           \
+        } else if (n == 8) {                                                \
             f(8, __VA_ARGS__);                                              \
-            break;                                                          \
-        default:                                                            \
+        } else {                                                            \
             f(4, __VA_ARGS__);                                              \
-            break;                                                          \
         }                                                                   \
     } while (0)
+
+#define HK_UNROLL   _Pragma("GCC unroll 32")
 
 #define HK(name)    hevc_##name##_base
 #define HK_ATTR
@@ -1581,7 +1585,7 @@ static bool hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
     }
     hevc_extent(level, n, &nx, &ny);
     hevc_kern->dequant(level, m, tx == HEVC_TX_DCT ? ny * n : size,
-                       level_scale[qp % 6] << (qp / 6), 3 + log2, d);
+                       level_scale[qp % 6], qp / 6, 3 + log2, d);
     if (tx == HEVC_TX_DST) {
         hevc_idst4(d, res);
         return true;
@@ -1693,18 +1697,20 @@ static bool hevc_block(const HevcAn *a, int cidx, int x0, int y0, int log2,
     QEMU_UNINITIALIZED int16_t res[32 * 32];
     const uint8_t *src = e->src[cidx] + y0 * ss + x0;
     uint8_t *rec = a->out[cidx] + y0 * stride + x0;
+    int round = hevc_intra_round(e->pic, qp);
+    int tx = cidx || log2 != 2 ? HEVC_TX_DCT :
+             ts && e->syn->transform_skip && e->pic->ts_pick ? HEVC_TX_AUTO :
+             HEVC_TX_DST;
     uint32_t sad, ssd;
 
     hevc_predict(mode, cidx, n, ref, filt, pred);
     hevc_kern->diff(n, src, ss, pred, n, res, &sad, &ssd);
-    if (hevc_quant(res, log2, qp, !e->pic->scaling_list,
-                   e->syn->sign_hiding, false, hevc_intra_round(e->pic, qp),
-                   hevc_scan_idx(mode, log2, cidx), level,
-                   cidx || log2 != 2 ? HEVC_TX_DCT :
-                   ts && e->syn->transform_skip && e->pic->ts_pick ?
-                   HEVC_TX_AUTO :
-                   HEVC_TX_DST, ts)) {
-        hevc_kern->recon(n, src, ss, pred, n, res, rec, stride);
+    if ((tx != HEVC_TX_DCT ||
+         !hevc_levels_vanish(sad, ssd, log2, qp, round)) &&
+        hevc_quant(res, log2, qp, !e->pic->scaling_list, e->syn->sign_hiding,
+                   false, round, hevc_scan_idx(mode, log2, cidx), level, tx,
+                   ts)) {
+        hevc_kern->recon(n, src, ss, pred, n, res, rec, stride, &ssd);
         return true;
     }
     for (int y = 0; y < n; y++) {
@@ -2292,8 +2298,11 @@ static int hevc_qp_c(int qpi)
 static uint64_t hevc_ssd_luma(const HevcEnc *e, int x0, int y0, int n,
                               const uint8_t *p)
 {
-    return hevc_kern->ssd(n, e->src[0] + y0 * e->src_stride[0] + x0,
-                          e->src_stride[0], p + y0 * e->w + x0, e->w);
+    uint32_t ssd;
+
+    hevc_kern->ssd(n, e->src[0] + y0 * e->src_stride[0] + x0,
+                   e->src_stride[0], p + y0 * e->w + x0, e->w, &ssd);
+    return ssd;
 }
 
 /* The squared error of a coding block's samples in @p, all components */
@@ -2306,9 +2315,11 @@ static uint64_t hevc_ssd(const HevcEnc *e, int x0, int y0, int n,
         int sub = i ? 2 : 1, m = n / sub, stride = e->w / sub;
         int xs = x0 / sub, ys = y0 / sub;
 
-        ssd += hevc_kern->ssd(m, e->src[i] + ys * e->src_stride[i] + xs,
-                              e->src_stride[i], p[i] + ys * stride + xs,
-                              stride);
+        uint32_t s;
+
+        hevc_kern->ssd(m, e->src[i] + ys * e->src_stride[i] + xs,
+                       e->src_stride[i], p[i] + ys * stride + xs, stride, &s);
+        ssd += s;
     }
     return ssd;
 }
@@ -2948,7 +2959,7 @@ static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd)
                        e->syn->sign_hiding, true, HEVC_ROUND_ZERO, 0,
                        cd->ilevel[i], HEVC_TX_DCT, NULL)) {
             cd->icbf |= 1 << i;
-            ssd = hevc_kern->recon(m, src, ss, rf, stride, res, rec, stride);
+            hevc_kern->recon(m, src, ss, rf, stride, res, rec, stride, &ssd);
         } else {
             for (int y = 0; y < m; y++) {
                 memcpy(rec + y * stride, rf + y * stride, m);
@@ -5143,7 +5154,7 @@ static void hevc_inter_find(const HevcEnc *e, int x0, int y0, int log2,
             continue;
         }
         ic->cbf |= 1 << i;
-        ssd[i] = hevc_kern->recon(m, src, e->src_stride[i], rec, m, r, rec, m);
+        hevc_kern->recon(m, src, e->src_stride[i], rec, m, r, rec, m, &ssd[i]);
     }
     if (ic->cbf && merge && e->pic->p_level_round && e->pic->p_chroma_skip &&
         !(ic->cbf & 6)) {
