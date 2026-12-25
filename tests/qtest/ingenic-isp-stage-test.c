@@ -353,6 +353,88 @@ static void test_scene(void)
     qtest_quit(qts);
 }
 
+/*
+ * Eight frames of a stream whose reference is coded, so not in memory; the
+ * channel has a buffer for those of @take, each put at @got in turn, through
+ * the YDNS as @on has it
+ */
+static void coded_run(uint32_t take, uint32_t on, uint8_t *got)
+{
+    enum { SW = 640, SH = 256, AGES = 0x02000000, CH = 0x02100000 };
+    const uint32_t len = SW * SH * 3 / 2;
+    QTestState *qts = qtest_init("-machine ingenic-t32 -device image-sensor,"
+                                 "model=gc4653,bus=i2c0,fps=30,noise=on,"
+                                 "object=on");
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, 0x10000090, 0);
+    qtest_writel(qts, ISP + 0x40, BYPASS & ~YDNS);
+    qtest_writel(qts, ISP + 0x80, SW << 16 | SH);
+    qtest_writel(qts, ISP + 0xd050, AGES);
+    qtest_writel(qts, ISP + 0xd054, 16);
+    qtest_writel(qts, ISP + 0xd100, 32);
+    qtest_writel(qts, ISP + 0xd10c, (SH / 32) << 16 | SW / 32);
+    /* a weight an age, the gate shut for some samples and not for others */
+    qtest_writel(qts, ISP + 0xd144, 4);
+    qtest_writel(qts, ISP + 0xd14c, 0xff00);
+    qtest_writel(qts, ISP + 0xd150, 0xff00);
+    qtest_writel(qts, ISP + 0xd154, 0xa0806020);
+    qtest_writel(qts, ISP + 0xd158, 0xd0c8c0b0);
+    qtest_writel(qts, ISP + 0xe050, on);
+    qtest_writel(qts, ISP + 0xe060, 0x12ff);
+    qtest_writel(qts, ISP + 0xe064, 0x80808080);
+    qtest_writel(qts, ISP + 0xe068, 0x80808080);
+    qtest_writel(qts, ISP + 0xe070, 0x00c0c001);
+    qtest_writel(qts, ISP + 0xe074, 0x80808080);
+    qtest_writel(qts, ISP + 0xe078, 0x80808080);
+    qtest_writel(qts, ISP + 0xf0040, 1);
+    qtest_writel(qts, ISP + 0xf0104, SW << 16 | SH);
+    qtest_writel(qts, ISP + 0xf0140, SW);
+    qtest_writel(qts, ISP + 0xf0160, SW);
+    qtest_writel(qts, ISP + 0x80010, 1);
+    qtest_clock_step(qts, 1000000000 / 30 * 3 / 2);
+    for (unsigned f = 0; f < 8; f++) {
+        if (take & (1 << f)) {
+            qtest_writel(qts, ISP + 0xf0130, CH);
+            qtest_writel(qts, ISP + 0xf0150, CH + SW * SH);
+        }
+        qtest_clock_step(qts, 1000000000 / 30);
+        if (take & (1 << f)) {
+            g_assert_cmphex(qtest_readl(qts, ISP + 0xf0138), ==, CH);
+            qtest_memread(qts, CH, got, len);
+            got += len;
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * With a coded reference the noise reducer goes on from its own last output:
+ * the pictures are the same whether the frames before were taken or not, and
+ * the YDNS works on them and does not get into the next
+ */
+static void test_coded(void)
+{
+    enum { SW = 640, SH = 256, LEN = SW * SH * 3 / 2 };
+    static const unsigned at[3] = { 3, 4, 7 };
+    g_autofree uint8_t *all = g_malloc(8 * LEN), *some = g_malloc(3 * LEN);
+    g_autofree uint8_t *want = g_malloc(LEN);
+
+    coded_run(0xff, 0, all);
+    g_assert(memcmp(all, all + LEN, SW * SH));
+    for (unsigned on = 0; on < 4; on++) {
+        coded_run(0x98, (on & 1) | (on & 2) << 3, some);
+        for (unsigned i = 0; i < 3; i++) {
+            const uint8_t *in = all + at[i] * LEN, *got = some + i * LEN;
+
+            smooth(in, want, SW, SH);
+            g_assert(!memcmp(got, on & 1 ? want : in, SW * SH));
+            g_assert(!memcmp(got + SW * SH,
+                             (on & 2 ? want : in) + SW * SH, SW * SH / 2));
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -362,6 +444,7 @@ int main(int argc, char **argv)
     }
     qtest_add_func("ingenic-isp-stage/t32/bypass", test_bypass);
     qtest_add_func("ingenic-isp-stage/t32/scene", test_scene);
+    qtest_add_func("ingenic-isp-stage/t32/coded", test_coded);
     for (unsigned i = 0; i < ARRAY_SIZE(t32_stages); i++) {
         g_autofree char *path = g_strdup_printf("ingenic-isp-stage/t32/%s",
                                                 t32_stages[i].name);

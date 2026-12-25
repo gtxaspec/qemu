@@ -6790,9 +6790,10 @@ static void isp_mdns_sad3(const uint8_t *c, const uint8_t *r, uint16_t *o,
 /*
  * Blend plane @cur with @ref (@w samples a row, @step apart, rows @h) into
  * @out: the reference weighs wt[age of the sample's block] where the 3 x 3
- * of like samples' sum of |cur - ref|, doubled, is within @lim; @wmap takes
- * the weight each sample got. It is worked in passes over bands of rows,
- * each of which needs the rows next to its own from the one before.
+ * of like samples' sum of |cur - ref|, doubled, is within @lim; @wmap, if
+ * not NULL, takes the weight each sample got. It is worked in passes over
+ * bands of rows, each of which needs the rows next to its own from the one
+ * before.
  */
 typedef struct IspMdnsBlend {
     const uint8_t *cur, *ref;
@@ -6913,6 +6914,7 @@ static void isp_mdns_blend_band(void *arg, unsigned i, unsigned n)
         break;
     default:
         for (uint32_t y = y0; y < y1; y++) {
+            uint8_t none[MDNS_SEG];
             uint32_t ya = y ? y - 1 : 0, yb = y + 1 < h ? y + 1 : y;
             int32_t *vs = b->vs + (size_t)i * w;
 
@@ -6958,12 +6960,16 @@ static void isp_mdns_blend_band(void *arg, unsigned i, unsigned n)
 
                 if (!b->nearby[y * segs + sg]) {
                     memcpy(o + x0, c + x0, x1 - x0);
-                    memcpy(b->wmap + (size_t)y * w + x0, wrow + x0, x1 - x0);
+                    if (b->wmap) {
+                        memcpy(b->wmap + (size_t)y * w + x0, wrow + x0,
+                               x1 - x0);
+                    }
                     continue;
                 }
                 ISP_KERNEL(mdns_mix, c + x0, b->ref + (size_t)y * w + x0,
                            up + x0, mid + x0, dn + x0, wrow + x0, o + x0,
-                           b->wmap + (size_t)y * w + x0, x1 - x0, b->lim,
+                           b->wmap ? b->wmap + (size_t)y * w + x0 : none,
+                           x1 - x0, b->lim,
                            b->glut, b->wmin, vs + x0, b->cut);
             }
         }
@@ -8050,7 +8056,7 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     uint32_t lim_y;
     uint8_t wmin = 0, wmin_uv = 0;
     size_t n;
-    bool through, coded, filt, rec, any;
+    bool through, coded, filt, rec, any, uv_as_is;
     int prev_input = s->mdns_input;
 
     s->mdns_input = -1;
@@ -8091,9 +8097,14 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     rec = coded && filt && prev_input == sensor->input && s->mdns_w == w &&
           s->mdns_h == h && s->mdns_pic_rec && s->mdns_pic_len >= n * 3 / 2;
     if (rec) {
-        uint8_t *last = isp_mdns_work(s, 5, n);
+        uint8_t *last = s->mdns_pic;
+        size_t len = s->mdns_pic_len;
 
-        memcpy(last, s->mdns_pic, n);
+        /* the last output is read where it lies, the new one put beside it */
+        s->mdns_pic = isp_mdns_work(s, 5, n * 3 / 2);
+        s->mdns_pic_len = s->mdns_work_len[5];
+        s->mdns_work[5] = last;
+        s->mdns_work_len[5] = len;
         ref = last;
         ref_uv = NULL;
     } else if (coded) {
@@ -8167,12 +8178,15 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     if (!through && !filt) {
         isp_copy(s, s->mdns_pic, cur, n);
     }
-    if (!through && (!m->wt || !(fun & BIT(28)))) {
+    /* a YDNS takes the chroma of a coded reference's frame where it lies */
+    uv_as_is = !through && (!m->wt || !(fun & BIT(28)));
+    if (uv_as_is && !(coded && isp_layout(s)->ydns)) {
         isp_copy(s, s->mdns_pic + n, cur + n, n / 2);
+        uv_as_is = false;
     }
     if (m->wt && !through) {
-        uint8_t *wmap = isp_mdns_work(s, 11, n);
-        uint8_t *uvmap = isp_mdns_work(s, 13, n / 2);
+        /* only isp_mdns_post() reads the weights */
+        uint8_t *wmap = m->spa || m->sharp ? isp_mdns_work(s, 11, n) : NULL;
 
         if (fun & BIT(12)) {
             isp_mdns_blend(s, cur, ref, s->mdns_pic, w, h, 1, 0, age, bw, bh,
@@ -8184,7 +8198,7 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
                            1, age, bw, bh, bsz, gx, gy, wt_uv,
                            m->uv_ramp ? lim_y
                                       : 9 * extract32(MDNS(m->gate_uv), 3, 9),
-                           wmin_uv, m->uv_ramp, true, 0, uvmap);
+                           wmin_uv, m->uv_ramp, true, 0, NULL);
         }
     }
     if (map_y) {
@@ -8251,13 +8265,16 @@ static void isp_mdns_frame(IngenicIspState *s, ImageSensorState *sensor,
     if (isp_layout(s)->ydns) {
         /* into a copy, the reducer's stays its reference: isp_ydns_take() */
         IspYdns p = {
-            .w = w, .h = h, .y = s->mdns_out, .uv = s->mdns_out + n,
+            .w = w, .h = h, .y = s->mdns_out,
+            .uv = (uv_as_is ? cur : s->mdns_out) + n,
             .age = age, .bw = bw, .bh = bh, .bsz = bsz, .gx = gx, .gy = gy,
         };
 
         if (isp_ydns_setup(s, &p)) {
             s->ydns_due = g_memdup2(&p, sizeof(p));
             age = NULL;
+        } else if (uv_as_is) {
+            isp_copy(s, s->mdns_pic + n, cur + n, n / 2);
         }
     }
     s->mdns_w = w;
