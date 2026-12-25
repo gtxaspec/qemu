@@ -12,7 +12,8 @@
  * it with WDTS set: the vendor SPL and U-Boot the census ran under start the
  * watchdog's clock (TSCR), a bootrom-booted loader leaves it stopped. A
  * block the model only stubs as zeroes appears when the silicon also read
- * zero.
+ * zero. A T30X's RADIX (0x13600000) was read under Linux before any job, a
+ * register only kept if two power-ons gave it the same value.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *

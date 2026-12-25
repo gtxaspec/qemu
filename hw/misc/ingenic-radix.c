@@ -25,9 +25,17 @@
  * but the core reads.
  *
  * At the end the core holds the slice data's length in bytes in 0x68024
- * and 0x44, and the status 0x104 (radix.h: RADIX_END, GLB_END) in 0x40. It
- * raises its interrupt while 0x40 bit 8 and the end interrupt's enable (0x0
- * bit 24) are both set. libimp takes a length of 0 for a failure.
+ * and 0x44, and RADIX_END (radix.h) in 0x40 bit 8. It raises its interrupt
+ * while that bit and the end interrupt's enable (0x0 bit 24) are both set.
+ * libimp takes a length of 0 for a failure.
+ *
+ * The status, as a T30X reads it (I and P pictures of 1280x720 from memory,
+ * three power cycles): 0x24 from reset, 1 while a job runs, 0x12d at its
+ * end. Writes set bits 0, 1 and 8; bits 2, 3 and 5 are the core's own, and
+ * read on through a write of 0. The scheduler's address register reads the
+ * 256 bytes of the list it fetched last, the front end's status 0x40000004
+ * while it runs and 0x80000004 after, the units' start bits 0 (the mode
+ * decision's 2 after a job) and two of the frame sizes 0.
  *
  * libimp's slice header announces no deblocking offsets, though it gives the
  * hardware -1 for both (0x50010 bits 15:0): the model deblocks as the
@@ -52,7 +60,10 @@
  * Not modelled: the QP generator (one QP per picture: ROI, the per-CTB QP
  * table at 0x20168), and the statistics libimp's rate control reads back
  * (0x40028-0x400b8, 0x200a0-0x200bc, 0x20128-0x20130), which stay 0: a
- * still scene to it.
+ * still scene to it. On a T30X 0x40028 and 0x50 are the squared error so
+ * far, 0x40030 and 0x58 the cost, both counting up with the picture, as
+ * 0x44 and 0x68024 do; status bit 5 comes and goes while a job runs; and the
+ * TLB's registers hold what the power-on left in them.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -82,15 +93,20 @@
 #define CFGC_TLBV           0x00018
 #define CFGC_TLBE           0x0001c     /* reads 0 */
 #define CFGC_STAT           0x00040
+#define  STAT_RUN           BIT(0)      /* stays set at the end */
 #define  STAT_ACM_ERR       BIT(1)
 #define  STAT_GLB_END       BIT(2)
+#define  STAT_DONE          BIT(3)
+#define  STAT_IDLE          BIT(5)
 #define  STAT_END           BIT(8)
-#define CFGC_BSLEN          0x00044
+#define  STAT_WRITE         (STAT_RUN | STAT_ACM_ERR | STAT_END)
 /*
- * Read from a T30X at U-Boot on every boot, with and without the CPM's soft
- * reset, before any job
+ * U-Boot runs the VPU undivided (VPUCDR 0x60000000), where a T30X's RADIX
+ * answers each read with the register read before: this value then shows up
+ * in BSLEN
  */
-#define BSLEN_RESET         0x24
+#define  STAT_RESET         (STAT_GLB_END | STAT_IDLE)
+#define CFGC_BSLEN          0x00044
 
 #define CL_VLD              BIT(31)
 #define CL_TERM             BIT(30)
@@ -107,10 +123,20 @@
 #define EFE_RAW_STR         0x20014
 #define EFE_STAT            0x20018
 #define  EFE_RUN            BIT(0)
+#define  EFE_STAT_RUN       0x40000004u
+#define  EFE_STAT_END       0x80000004u
 #define MCE_FRM_STRD        0x30064
 #define MCE_REF_Y           0x30800
 #define MCE_REF_C           0x30804
 #define DBLK_FLT_PARA       0x50010
+#define MCE_GLB_CTRL        0x30000     /* bit 0 starts it, reads 0 */
+#define TFM_SINIT           0x38004     /* reads 0 */
+#define TFM_FRM_SIZE        0x3807c     /* reads 0 */
+#define MD_INIT             0x40000
+#define  MD_INIT_DONE       BIT(1)
+#define DT_INIT             0x48000     /* reads 0 */
+#define DBLK_FRM_SIZE       0x50018     /* reads 0 */
+#define IPRED_CTRL          0x70000     /* bit 0 starts it, reads 0 */
 #define SDE_CFG0            0x68000
 #define SDE_BS_ADDR         0x68008
 #define SDE_SLBL            0x68024
@@ -238,8 +264,9 @@ static void radix_done(void *opaque, int ret)
     }
     R(SDE_SLBL) = len;
     R(CFGC_BSLEN) = len;
-    R(EFE_STAT) &= ~EFE_RUN;
-    R(CFGC_STAT) |= STAT_END | STAT_GLB_END;
+    R(EFE_STAT) = EFE_STAT_END;
+    R(MD_INIT) = MD_INIT_DONE;
+    R(CFGC_STAT) |= STAT_END | STAT_IDLE | STAT_DONE | STAT_GLB_END;
     s->job = NULL;
     radix_update(s);
     radix_job_free(j);
@@ -333,7 +360,7 @@ static void radix_encode(IngenicRadixState *s)
 }
 
 /* Replay a command list into the registers; the last pair ends it */
-/* A register as written: the TLB's keep only some bits */
+/* A register as written: some keep only some bits */
 static void radix_store(IngenicRadixState *s, hwaddr off, uint32_t v)
 {
     switch (off) {
@@ -346,8 +373,19 @@ static void radix_store(IngenicRadixState *s, hwaddr off, uint32_t v)
     case CFGC_TLBV:
         v &= 0x0fff0fffu;
         break;
+    case MCE_GLB_CTRL:
+    case IPRED_CTRL:
+        v &= ~1u;
+        break;
     case CFGC_TLBE:
+    case TFM_SINIT:
+    case TFM_FRM_SIZE:
+    case DT_INIT:
+    case DBLK_FRM_SIZE:
         return;
+    case MD_INIT:
+        v = 0;
+        break;
     }
     R(off) = v;
 }
@@ -361,6 +399,8 @@ static void radix_run(IngenicRadixState *s, uint32_t list)
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-radix: started while busy\n");
         return;
     }
+    R(CFGC_STAT) = STAT_RUN;
+    R(EFE_STAT) = 0;
     for (n = 0; n < CL_MAX; n++, addr += 8) {
         if (address_space_read(&address_space_memory, addr,
                                MEMTXATTRS_UNSPECIFIED, pair, sizeof(pair)) !=
@@ -375,6 +415,7 @@ static void radix_run(IngenicRadixState *s, uint32_t list)
             break;
         }
     }
+    R(CFGC_ACM_CTRL) = addr & ACM_ADDR;
     if (n == CL_MAX || !(cmd & CL_TERM)) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-radix: command list at "
                       "0x%08x has no end\n", list);
@@ -382,6 +423,7 @@ static void radix_run(IngenicRadixState *s, uint32_t list)
         return;
     }
     if (R(EFE_STAT) & EFE_RUN) {
+        R(EFE_STAT) = EFE_STAT_RUN;
         radix_encode(s);
     }
 }
@@ -401,12 +443,14 @@ static void ingenic_radix_write(void *opaque, hwaddr addr, uint64_t value,
 
     switch (addr) {
     case CFGC_GLB_CTRL:
-    case CFGC_STAT:
         R(addr) = v;
         radix_update(s);
         return;
+    case CFGC_STAT:
+        R(addr) = (R(addr) & ~STAT_WRITE) | (v & STAT_WRITE);
+        radix_update(s);
+        return;
     case CFGC_ACM_CTRL:
-        R(addr) = v;
         if (v & ACM_RUN) {
             radix_run(s, v & ACM_ADDR);
         }
@@ -431,7 +475,7 @@ static void ingenic_radix_reset_hold(Object *obj, ResetType type)
         s->job = NULL;
     }
     memset(s->regs, 0, INGENIC_RADIX_IOSIZE);
-    R(CFGC_BSLEN) = BSLEN_RESET;
+    R(CFGC_STAT) = STAT_RESET;
 }
 
 static void ingenic_radix_reset_exit(Object *obj, ResetType type)
@@ -445,7 +489,8 @@ static void ingenic_radix_reset_exit(Object *obj, ResetType type)
 
 /*
  * The CPM's soft reset (SRBC bit 28), which the kernel pulses per job; the
- * TLB's base, control and check registers keep their values through it
+ * TLB's base, control and check registers and the list's address keep their
+ * values through it
  */
 static void radix_soft_reset(void *opaque, int n, int level)
 {
@@ -453,12 +498,13 @@ static void radix_soft_reset(void *opaque, int n, int level)
 
     if (level) {
         uint32_t tba = R(CFGC_TLB_TBA), ctrl = R(CFGC_TLB_CTRL);
-        uint32_t tlbv = R(CFGC_TLBV);
+        uint32_t tlbv = R(CFGC_TLBV), acm = R(CFGC_ACM_CTRL);
 
         ingenic_radix_reset_hold(OBJECT(opaque), RESET_TYPE_COLD);
         R(CFGC_TLB_TBA) = tba;
         R(CFGC_TLB_CTRL) = ctrl;
         R(CFGC_TLBV) = tlbv;
+        R(CFGC_ACM_CTRL) = acm;
         radix_update(s);
     }
 }
