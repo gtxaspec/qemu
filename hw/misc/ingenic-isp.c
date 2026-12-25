@@ -2826,6 +2826,13 @@ static int isp_vic(IngenicIspState *s, hwaddr off, hwaddr *reg)
 
 #define VIC(n, reg)         R(l->vic + (n) * l->vic_stride + (reg))
 
+/* Whether a write of @v to a VIC's control ends its frames */
+static bool isp_vic_ctrl_stops(const IngenicIspLayout *l, uint32_t v)
+{
+    return v & VIC_RESET || (l->vic_stop && (v & VIC_STOP)) ||
+           (l->vic_ctrl_level && !(v & VIC_START));
+}
+
 #define ISP_NAME_LEN        24
 
 /* The guest PC behind an access, as of the start of its translation block */
@@ -9444,9 +9451,58 @@ static unsigned isp_cut_words(unsigned head, unsigned rows, unsigned words)
     return (head + rows * words) & ~63;
 }
 
-static void isp_stats_dma(hwaddr addr, const void *buf, hwaddr len)
+static void isp_clock_now(void *opaque, int n, int level);
+static void isp_soft_reset_now(void *opaque, int n, int level);
+static void isp_csi_reset_now(void *opaque, int n, int level);
+static void isp_mclk_now(void *opaque, int n, int level);
+
+/*
+ * The guest has ended the data of the frame whose pass ran meanwhile: its
+ * sensor put in standby or without its clock, the CSI receiver in reset, the
+ * ISP reset or gated, its VIC stopped. A chip writes nothing of the frame
+ * from there on, and the drivers give the statistics' buffers back around
+ * it: a T31's, which waits for nothing, 0.6 ms before the CSI's reset.
+ */
+static bool isp_data_over(IngenicIspState *s)
 {
-    if (addr) {
+    const IngenicIspLayout *l = isp_layout(s);
+    unsigned vic = s->frame_vic;
+    ImageSensorState *sensor = isp_vic_sensor(s, vic);
+    bool mipi = l->vic_mode && VIC(vic, l->vic_mode) == VIC_MODE_MIPI;
+
+    if (!s->txn) {
+        return false;
+    }
+    if (sensor && image_sensor_stopping(sensor)) {
+        return true;
+    }
+    for (unsigned i = 0; i < s->held->len; i++) {
+        IngenicIspHeld *h = &g_array_index(s->held, IngenicIspHeld, i);
+        hwaddr reg;
+
+        if (h->line) {
+            if ((h->val && (h->line == isp_soft_reset_now ||
+                            (mipi && h->line == isp_csi_reset_now))) ||
+                (!h->val && (h->line == isp_clock_now ||
+                             h->line == isp_mclk_now))) {
+                return true;
+            }
+        } else if (l->core_reset && h->off == l->core_reset) {
+            if (h->val & 1) {
+                return true;
+            }
+        } else if (isp_vic(s, h->off, &reg) == vic && reg == l->vic_ctrl &&
+                   isp_vic_ctrl_stops(l, h->val)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void isp_stats_dma(IngenicIspState *s, hwaddr addr, const void *buf,
+                          hwaddr len)
+{
+    if (addr && !isp_data_over(s)) {
         address_space_write(&address_space_memory, addr,
                             MEMTXATTRS_UNSPECIFIED, buf, len);
     }
@@ -9517,10 +9573,10 @@ static void isp_ae_write_t32(IngenicIspState *s, unsigned pipe,
         hist[i] = cpu_to_le32(hist[i]);
     }
     if (zaddr) {
-        isp_stats_dma(zaddr, zone, (2 + nz * 4 + 2) * 4);
+        isp_stats_dma(s, zaddr, zone, (2 + nz * 4 + 2) * 4);
     }
     if (haddr) {
-        isp_stats_dma(haddr, hist, sizeof(hist));
+        isp_stats_dma(s, haddr, hist, sizeof(hist));
     }
     s->ae_seq[pipe] = (s->ae_seq[pipe] + 1) & 0xffff;
 }
@@ -9579,16 +9635,16 @@ static void isp_ae_write(IngenicIspState *s, unsigned pipe, hwaddr b,
         }
     }
     if (s->cut) {
-        isp_stats_dma(R(b + 0x2c + zbuf * 4), zone,
+        isp_stats_dma(s, R(b + 0x2c + zbuf * 4), zone,
                       isp_cut_rows(s, g->row, g->qh) * g->cols * 16);
         return;
     }
     if (R(b + 0x2c + zbuf * 4)) {
-        isp_stats_dma(R(b + 0x2c + zbuf * 4) + st->head, zone,
+        isp_stats_dma(s, R(b + 0x2c + zbuf * 4) + st->head, zone,
                       STATS_ZONES * 16);
     }
     if (R(b + 0x3c + hbuf * 4)) {
-        isp_stats_dma(R(b + 0x3c + hbuf * 4) + st->head, hist, hist_len);
+        isp_stats_dma(s, R(b + 0x3c + hbuf * 4) + st->head, hist, hist_len);
     }
     R(b + 0x50) = (st->older || st->tagged ? tag << 8 : 0) | zbuf << 4 | hbuf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, raise);
@@ -9642,8 +9698,8 @@ static void isp_ae_write_flat(IngenicIspState *s, unsigned pipe, hwaddr b,
         }
     }
     stw_le_p(zone + FLAT_AE_ZONES, frame);
-    isp_stats_dma(R(b + 0x2c + zbuf * 4), zone, sizeof(zone));
-    isp_stats_dma(R(b + 0x3c + hbuf * 4), hist, sizeof(hist));
+    isp_stats_dma(s, R(b + 0x2c + zbuf * 4), zone, sizeof(zone));
+    isp_stats_dma(s, R(b + 0x3c + hbuf * 4), hist, sizeof(hist));
     R(b + 0x50) = zbuf << 4 | hbuf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta,
               st->int_ae_zones | st->int_ae_hist);
@@ -9681,7 +9737,7 @@ static void isp_awb_write(IngenicIspState *s, unsigned pipe,
     for (unsigned i = 0; i < ARRAY_SIZE(zone); i++) {
         zone[i] = cpu_to_le32(zone[i]);
     }
-    isp_stats_dma(R(b + 0x3c + buf * 4), zone, sizeof(zone));
+    isp_stats_dma(s, R(b + 0x3c + buf * 4), zone, sizeof(zone));
     R(b + 0x50) = buf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, st->int_awb);
 }
@@ -9757,7 +9813,7 @@ static void isp_awb_write_t32(IngenicIspState *s, unsigned pipe,
         w[i] = cpu_to_le32(w[i]);
     }
     if (R(b + 0x3c + (g->fault ? 0 : buf) * 4)) {
-        isp_stats_dma(R(b + 0x3c + (g->fault ? 0 : buf) * 4), w, len);
+        isp_stats_dma(s, R(b + 0x3c + (g->fault ? 0 : buf) * 4), w, len);
     }
     s->awb_seq[pipe] = (s->awb_seq[pipe] + 1) & 0xffff;
     R(b + 0x50) = buf;
@@ -9798,7 +9854,7 @@ static void isp_awb_write_flat(IngenicIspState *s, unsigned pipe,
         }
     }
     stw_le_p(w + len - 2, frame);
-    isp_stats_dma(R(b + 0x3c + buf * 4), w, len);
+    isp_stats_dma(s, R(b + 0x3c + buf * 4), w, len);
     R(b + 0x50) = buf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, st->int_awb);
 }
@@ -9847,11 +9903,11 @@ static void isp_awb_write_pairs(IngenicIspState *s, unsigned pipe,
         w[i] = cpu_to_le32(w[i]);
     }
     if (s->cut) {
-        isp_stats_dma(R(b + 0x3c + buf * 4), w,
+        isp_stats_dma(s, R(b + 0x3c + buf * 4), w,
                       isp_cut_rows(s, g->row, g->qh) * g->cols * pairs * 32);
         return;
     }
-    isp_stats_dma(R(b + 0x3c + buf * 4), w, zones * pairs * 32);
+    isp_stats_dma(s, R(b + 0x3c + buf * 4), w, zones * pairs * 32);
     R(b + 0x50) = buf;
     isp_raise(s, isp_layout(s)->pipe[pipe].int_sta, st->int_awb);
 }
@@ -9955,12 +10011,13 @@ static void isp_t31_map(int8_t *map, uint32_t len, const uint32_t *edges,
     }
 }
 
-static void isp_t31_dma(hwaddr addr, uint32_t *w, unsigned n)
+static void isp_t31_dma(IngenicIspState *s, hwaddr addr, uint32_t *w,
+                        unsigned n)
 {
     for (unsigned i = 0; i < n; i++) {
         w[i] = cpu_to_le32(w[i]);
     }
-    isp_stats_dma(addr, w, n * 4);
+    isp_stats_dma(s, addr, w, n * 4);
 }
 
 /* The ADR's counts and sums over a quarter-size frame's rows, in bands */
@@ -10075,7 +10132,7 @@ static void isp_t31_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
     w[T31_ADR_WORDS - 1] = tag;
     addr = isp_t31_next(s, 0x4490, 0x4494, 0x44b0, false);
     if (addr) {
-        isp_t31_dma(addr, w, T31_ADR_WORDS);
+        isp_t31_dma(s, addr, w, T31_ADR_WORDS);
     }
 }
 
@@ -10282,7 +10339,7 @@ static void isp_t32_af_write(IngenicIspState *s, const IspT31Zone *af,
     R(a->frame) = frame & 0xffff;
     addr = isp_t31_next(s, a->count, a->bufs, a->last, true);
     if (addr) {
-        isp_t31_dma(addr, w, MIN(2 + rows * stride, ARRAY_SIZE(w)));
+        isp_t31_dma(s, addr, w, MIN(2 + rows * stride, ARRAY_SIZE(w)));
     }
 }
 
@@ -10358,7 +10415,7 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
     w[T31_DEFOG_WORDS - 1] = tag;
     addr = t31 ? isp_t31_next(s, 0x5b80, 0x5b84, 0x5ba4, false) : 0;
     if (addr) {
-        isp_t31_dma(addr, w, T31_DEFOG_WORDS);
+        isp_t31_dma(s, addr, w, T31_DEFOG_WORDS);
     }
 
     for (unsigned z = 0; z < af_rows * af_cols; z++) {
@@ -10377,7 +10434,7 @@ static void isp_t31_defog_af(IngenicIspState *s, const uint8_t *pic,
     }
     addr = isp_t31_next(s, a->count, a->bufs, a->last, true);
     if (addr) {
-        isp_t31_dma(addr, aw, af_rows * af_cols * 4);
+        isp_t31_dma(s, addr, aw, af_rows * af_cols * 4);
     }
 }
 
@@ -10533,7 +10590,7 @@ static void isp_t31_wdr_stats(IngenicIspState *s, ImageSensorState *sensor,
         uint32_t stride = R(0x2020) ?: T31_WDR_ROW_WORDS * 4;
 
         for (unsigned r = 0; r < 8; r++) {
-            isp_t31_dma(addr + r * stride, w + r * T31_WDR_ROW_WORDS,
+            isp_t31_dma(s, addr + r * stride, w + r * T31_WDR_ROW_WORDS,
                         T31_WDR_ROW_WORDS);
         }
     }
@@ -10816,7 +10873,7 @@ static void isp_t41_af_write(IngenicIspState *s, const IspT41Sums *sum,
         R(0x1a120) = frame & 0xffff;
     }
     if (addr) {
-        isp_t31_dma(addr, w, MIN(rows * stride, ARRAY_SIZE(w)));
+        isp_t31_dma(s, addr, w, MIN(rows * stride, ARRAY_SIZE(w)));
     }
 }
 
@@ -10899,7 +10956,7 @@ static void isp_t41_adr(IngenicIspState *s, const uint8_t *pic, uint32_t qw,
         R(0x9544) = tag;
     }
     if (addr) {
-        isp_t31_dma(addr, w, words);
+        isp_t31_dma(s, addr, w, words);
     }
 }
 
@@ -10938,7 +10995,8 @@ static void isp_t41_tmo_write(IngenicIspState *s, const IspT41Sums *sum)
     R(0x1e028) = i;
     R(0x1e02c) = R(0x1e010 + i * 4);
     if (R(0x1e02c)) {
-        isp_t31_dma(R(0x1e02c), w, T41_TMO_ROWS * T41_TMO_COLS * T41_TMO_BINS);
+        isp_t31_dma(s, R(0x1e02c), w,
+                    T41_TMO_ROWS * T41_TMO_COLS * T41_TMO_BINS);
     }
 }
 
@@ -10965,7 +11023,7 @@ static void isp_t41_defog_write(IngenicIspState *s, const IspT41Sums *sum,
         R(0xc2b0) = tag;
     }
     if (addr) {
-        isp_t31_dma(addr, w, words);
+        isp_t31_dma(s, addr, w, words);
     }
 }
 
@@ -11103,7 +11161,8 @@ static void isp_t41_wdr(IngenicIspState *s, ImageSensorState *sensor,
     R(0x6038) = i;
     R(0x603c) = R(0x6010 + i * 4);
     if (R(0x6010 + i * 4)) {
-        isp_t31_dma(R(0x6010 + i * 4), w, (rgb ? T41_WDR_BUF : 0x1ce * 4) / 4);
+        isp_t31_dma(s, R(0x6010 + i * 4), w,
+                    (rgb ? T41_WDR_BUF : 0x1ce * 4) / 4);
     }
     isp_raise(s, isp_layout(s)->pipe[0].int_sta, BIT(11));
 }
@@ -11943,7 +12002,7 @@ static void isp_stats_t33_defog(IngenicIspState *s, ImageSensorState *sensor,
     w[T41_DEFOG_WORDS - 1] = tag;
     addr = isp_t31_next(s, 0xa20c, 0xa210, 0xa230, false);
     if (addr) {
-        isp_t31_dma(addr, w, T41_DEFOG_WORDS);
+        isp_t31_dma(s, addr, w, T41_DEFOG_WORDS);
     }
     isp_raise(s, isp_layout(s)->pipe[0].int_sta, BIT(10));
 }
@@ -16183,8 +16242,7 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         if (l->vic_ctrl_level) {
             R(off) = v;
         }
-        if (v & VIC_RESET || (l->vic_stop && (v & VIC_STOP)) ||
-            (l->vic_ctrl_level && !(v & VIC_START))) {
+        if (isp_vic_ctrl_stops(l, v)) {
             isp_vic_stop(s, vic);
         }
         if (l->vic_stop && (v & VIC_STOP) && !vic && s->late_pending) {

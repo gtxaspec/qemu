@@ -260,6 +260,8 @@ void image_sensor_set_size(ImageSensorState *s, uint32_t w, uint32_t h);
 
 /* Out of standby: sending frames */
 bool image_sensor_streaming(ImageSensorState *s);
+/* Held (image_sensor_hold()) with a write waiting that puts it in standby */
+bool image_sensor_stopping(ImageSensorState *s);
 
 /*
  * Lines a second the sensor sends: the pixel clock over the line length, as

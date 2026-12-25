@@ -8,6 +8,9 @@
  * - T41: the idle request (0x200 bit 0) of a CPU that then takes the
  *   statistics' buffers back, as tx-isp does at each stop, is not answered
  *   at 0x204 while a frame that has yet to write them is in a pass;
+ * - T31: nor does a frame write them once the CPU has ended its data while
+ *   it was in a pass: the CSI receiver put in reset, the ISP's clock gated,
+ *   the VIC stopped or the sensor put in standby;
  * - T20: a frame's work is done without the BQL. The CPU writes a word of
  *   the core that a frame does not write, which reads back at once whether
  *   the frame holds it or not, reads another device and reads the
@@ -37,7 +40,9 @@
 #define MB_STATUS       0x1c            /* one of the ISP's */
 #define MB_MISS         0x20            /* what read back wrong */
 #define MB_WAITS        0x24            /* reads of the idle word */
-#define MB_DELAY        0x28            /* reads before the request */
+#define MB_DELAY        0x28            /* reads before the stop */
+#define MB_POLL         0x2c
+#define MB_LIST         0x40            /* of addresses and values */
 
 #define CPM_CLKGR0      0x10000020
 #define GPIO            0x10010000
@@ -84,43 +89,51 @@ static const uint32_t program[] = {
 };
 
 /*
- * Each time MB_GO changes: MB_DELAY reads of another device, the ISP asked to
- * go idle and waited for, the four buffers' first words poisoned, and the
- * reads that the wait took left in MB_WAITS
+ * Each time MB_GO changes: MB_DELAY reads of another device, the writes of
+ * the list at MB_LIST, a wait for bit 0 of the word at MB_POLL, if any, the
+ * reads that it took left in MB_WAITS, and the four buffers' first words
+ * poisoned
  */
-static const uint32_t idle_program[] = {
+static const uint32_t stop_program[] = {
     0x3c10a040,         /* 00: lui s0, 0xa040 */
     0x40806000,         /* 04: mtc0 zero, c0_status */
-    0x3c11b330,         /* 08: lui s1, 0xb330 */
-    0x3c13a100,         /* 0c: lui s3, 0xa100 */
-    0x3c14a5c3,         /* 10: lui s4, 0xa5c3 */
-    0x3c15b001,         /* 14: lui s5, 0xb001 */
-    0x00009025,         /* 18: or s2, zero, zero */
-    0x8e080014,         /* 1c: lw t0, 20(s0) */
-    0x1112fffe,         /* 20: beq t0, s2, 1c */
-    0x00004825,         /* 24: or t1, zero, zero */
-    0x01009025,         /* 28: or s2, t0, zero */
-    0x8e0b0028,         /* 2c: lw t3, 40(s0) */
-    0x8ea00000,         /* 30: lw zero, 0(s5) */
-    0x1560fffe,         /* 34: bnez t3, 30 */
-    0x256bffff,         /* 38: addiu t3, t3, -1 */
-    0x240a0001,         /* 3c: addiu t2, zero, 1 */
-    0xae2a0200,         /* 40: sw t2, 0x200(s1) */
-    0x8e280204,         /* 44: lw t0, 0x204(s1) */
-    0x31080001,         /* 48: andi t0, t0, 1 */
-    0x1100fffd,         /* 4c: beqz t0, 44 */
-    0x25290001,         /* 50: addiu t1, t1, 1 */
-    0xae740000,         /* 54: sw s4, 0(s3) */
-    0xae740800,         /* 58: sw s4, 0x800(s3) */
-    0xae741000,         /* 5c: sw s4, 0x1000(s3) */
-    0xae741800,         /* 60: sw s4, 0x1800(s3) */
-    0xae090024,         /* 64: sw t1, 36(s0) */
-    0xae120008,         /* 68: sw s2, 8(s0) */
-    0x1000ffeb,         /* 6c: b 1c */
-    0x00000000,         /* 70: nop */
+    0x3c13a100,         /* 08: lui s3, 0xa100 */
+    0x3c14a5c3,         /* 0c: lui s4, 0xa5c3 */
+    0x3c15b001,         /* 10: lui s5, 0xb001 */
+    0x00009025,         /* 14: or s2, zero, zero */
+    0x8e080014,         /* 18: lw t0, 20(s0) */
+    0x1112fffe,         /* 1c: beq t0, s2, 18 */
+    0x26110040,         /* 20: addiu s1, s0, 64 */
+    0x01009025,         /* 24: or s2, t0, zero */
+    0x8e0b0028,         /* 28: lw t3, 40(s0) */
+    0x8ea00000,         /* 2c: lw zero, 0(s5) */
+    0x1560fffe,         /* 30: bnez t3, 2c */
+    0x256bffff,         /* 34: addiu t3, t3, -1 */
+    0x8e290000,         /* 38: lw t1, 0(s1) */
+    0x8e2a0004,         /* 3c: lw t2, 4(s1) */
+    0x11200003,         /* 40: beqz t1, 50 */
+    0x26310008,         /* 44: addiu s1, s1, 8 */
+    0x1000fffb,         /* 48: b 38 */
+    0xad2a0000,         /* 4c: sw t2, 0(t1) */
+    0x8e0c002c,         /* 50: lw t4, 44(s0) */
+    0x11800005,         /* 54: beqz t4, 6c */
+    0x00004825,         /* 58: or t1, zero, zero */
+    0x8d880000,         /* 5c: lw t0, 0(t4) */
+    0x31080001,         /* 60: andi t0, t0, 1 */
+    0x1100fffd,         /* 64: beqz t0, 5c */
+    0x25290001,         /* 68: addiu t1, t1, 1 */
+    0xae740000,         /* 6c: sw s4, 0(s3) */
+    0xae741000,         /* 70: sw s4, 0x1000(s3) */
+    0xae742000,         /* 74: sw s4, 0x2000(s3) */
+    0xae743000,         /* 78: sw s4, 0x3000(s3) */
+    0xae090024,         /* 7c: sw t1, 36(s0) */
+    0xae120008,         /* 80: sw s2, 8(s0) */
+    0x1000ffe4,         /* 84: b 18 */
+    0x00000000,         /* 88: nop */
 };
-#define IDLE_BUFS       0x01000000
-#define IDLE_POISON     0xa5c30000
+#define STOP_BUFS       0x01000000
+#define STOP_STEP       0x1000
+#define STOP_POISON     0xa5c30000
 
 /* The general exception vector: to PROG_EXC */
 static const uint32_t vector[] = {
@@ -246,58 +259,130 @@ static void test_t41(void)
     qtest_quit(qts);
 }
 
-/*
- * 720p with the defog's statistics, each pass 15 ms. A frame's block begins
- * with its number, so that a poisoned word tells whether it was written
- */
-static void test_t41_idle(void)
+typedef struct Write {
+    uint32_t addr, val;
+} Write;
+
+#define I2C0            0x10050000
+#define T31_CSI         0x10023000
+
+/* How a guest ends a stream, and what has it begin again */
+typedef struct Stop {
+    const char *name;
+    bool t41;
+    Write stop[8], undo[8];
+    uint32_t poll;
+} Stop;
+
+static const Stop stops[] = {
+    { "t41-idle", true, { { ISP + 0x200, 1 } },
+      { { ISP + 0x24, 1u << 2 }, { ISP + 0x1000, 1 } }, ISP + 0x204 },
+    { "t31-csi", false, { { T31_CSI + 0x0c, 0 }, { T31_CSI + 0x10, 0 } },
+      { { T31_CSI + 0x0c, 1 }, { T31_CSI + 0x10, 1 } } },
+    { "t31-gate", false, { { CPM_CLKGR0, 1u << 23 } }, { { CPM_CLKGR0, 0 } } },
+    { "t31-vic", false, { { ISP + 0xe0000, 4 } }, { { ISP + 0xe0000, 1 } } },
+    /* an imx307's register 0x3000 through the I2C controller */
+    { "t31-standby", false,
+      { { I2C0 + 0x6c, 0 }, { I2C0 + 0x04, 0x1a }, { I2C0 + 0x6c, 1 },
+        { I2C0 + 0x10, 0x30 }, { I2C0 + 0x10, 0x00 }, { I2C0 + 0x10, 0x201 } },
+      { { I2C0 + 0x10, 0x30 }, { I2C0 + 0x10, 0x00 },
+        { I2C0 + 0x10, 0x200 } } },
+};
+
+/* The stop program's round @n, @delay reads before it */
+static void run_program(QTestState *qts, unsigned n, uint32_t delay)
 {
-    QTestState *qts = boot(idle_program, ARRAY_SIZE(idle_program),
+    unsigned t;
+
+    qtest_writel(qts, MB_PA + MB_DELAY, delay);
+    qtest_writel(qts, MB_PA + MB_GO, n);
+    for (t = 0; t < 10000 && qtest_readl(qts, MB_PA + MB_DONE) != n; t++) {
+        g_usleep(1000);
+    }
+    check(qts);
+    g_assert_cmpuint(t, <, 10000);
+}
+
+/*
+ * Frames with the defog's statistics, their passes 30 ms of the 33 or more
+ * from one to the next. A frame's block begins with its number, so that a
+ * poisoned word tells whether it was written. Rounds go on until an idle
+ * request has come with a frame in a pass, which the host's speed decides
+ */
+static void test_stop(const void *opaque)
+{
+    const Stop *st = opaque;
+    QTestState *qts = boot(stop_program, ARRAY_SIZE(stop_program), st->t41 ?
                            "-machine ingenic-t41 -m 128 "
                            "-device image-sensor,model=gc4023,bus=i2c0 "
-                           "-global ingenic-isp.x-pass-delay-ms=15");
-    unsigned waited = 0;
+                           "-global ingenic-isp.x-pass-delay-ms=30" :
+                           "-machine ingenic-t31 -m 128 -device "
+                           "image-sensor,model=imx307,bus=i2c0,mclk-gate=off "
+                           "-global ingenic-isp.x-pass-delay-ms=30");
+    uint32_t bufs = ISP + (st->t41 ? 0xc28c : 0x5b80);
+    uint32_t done = bufs + (st->t41 ? 0x28 : 0x24);
+    unsigned waited = 0, per_ms;
+    int64_t began;
 
-    qtest_writel(qts, ISP + 0x40, 1u << 20);
-    qtest_writel(qts, ISP + 0x1000, 1);
-    qtest_writel(qts, ISP + 0x80, 1280 << 16 | 720);
-    qtest_writel(qts, ISP + 0xc008, 72 << 16 | 70);
-    for (unsigned i = 0; i < 4; i++) {
-        qtest_writel(qts, ISP + 0xc290 + i * 4, IDLE_BUFS + i * 0x800);
+    if (st->t41) {
+        qtest_writel(qts, ISP + 0x40, 1u << 20);
+        qtest_writel(qts, ISP + 0x1000, 1);
+        qtest_writel(qts, ISP + 0x80, 1280 << 16 | 720);
+        qtest_writel(qts, ISP + 0xc008, 72 << 16 | 70);
+    } else {
+        qtest_writel(qts, ISP + 0x4, 1280 << 16 | 720);
+        for (int i = 0; i <= 10; i += 2) {
+            qtest_writel(qts, ISP + 0x5800 + i * 2,
+                         i * 72 | (i < 10 ? (i + 1) * 72 << 16 : 0));
+        }
+        for (int i = 0; i <= 18; i += 2) {
+            qtest_writel(qts, ISP + 0x5820 + i * 2,
+                         i * 70 | (i < 18 ? (i + 1) * 70 << 16 : 0));
+        }
+        for (int off = 0x08; off <= 0x10; off += 4) {
+            qtest_writel(qts, T31_CSI + off, 1);
+        }
+        qtest_writel(qts, ISP + 0xe000c, 2);        /* from the CSI */
     }
-    qtest_writel(qts, ISP + 0xc28c, 3);
-    qtest_writel(qts, ISP + 0x80000, 1);
-    for (unsigned n = 1; n <= 12; n++) {
-        uint32_t last = qtest_readl(qts, ISP + 0xc2b0);
+    for (unsigned i = 0; i < 4; i++) {
+        qtest_writel(qts, bufs + 4 + i * 4, STOP_BUFS + i * STOP_STEP);
+    }
+    qtest_writel(qts, bufs, 3);
+    qtest_writel(qts, ISP + (st->t41 ? 0x80000 : 0xe0000), 1);
+    /* with nothing to write yet: how fast the CPU reads on this host */
+    began = g_get_monotonic_time();
+    run_program(qts, 1, 1000000);
+    per_ms = 1000000 * 1000LL / (g_get_monotonic_time() - began);
+    for (unsigned i = 0; st->stop[i].addr; i++) {
+        qtest_writel(qts, MB_PA + MB_LIST + i * 8,
+                     st->stop[i].addr | 0xa0000000);
+        qtest_writel(qts, MB_PA + MB_LIST + i * 8 + 4, st->stop[i].val);
+    }
+    qtest_writel(qts, MB_PA + MB_POLL, st->poll ? st->poll | 0xa0000000 : 0);
+    for (unsigned n = 1; n <= 12 || (st->poll && !waited && n < 60); n++) {
+        uint32_t last = qtest_readl(qts, done);
         unsigned t;
 
-        for (t = 0; t < 1000 && qtest_readl(qts, ISP + 0xc2b0) == last; t++) {
+        for (t = 0; t < 1000 && qtest_readl(qts, done) == last; t++) {
             g_usleep(10 * 1000);
         }
         g_assert_cmpuint(t, <, 1000);
         /*
-         * A write from here lands between two frames: the CPU makes its
-         * request later, in most rounds in the next frame's passes
+         * A write from here lands between two frames: the CPU stops them
+         * 0 to 36 ms later, in most rounds in the next frame's passes
          */
-        qtest_writel(qts, MB_PA + MB_DELAY, 1500 * n);
-        qtest_writel(qts, MB_PA + MB_GO, n);
-        for (t = 0; t < 1000 && qtest_readl(qts, MB_PA + MB_DONE) != n; t++) {
-            g_usleep(10 * 1000);
-        }
-        check(qts);
-        g_assert_cmpuint(t, <, 1000);
+        run_program(qts, n + 1, per_ms * 3 * (n % 13));
         waited += qtest_readl(qts, MB_PA + MB_WAITS) > 1;
         g_usleep(200 * 1000);
         for (unsigned i = 0; i < 4; i++) {
-            g_assert_cmphex(qtest_readl(qts, IDLE_BUFS + i * 0x800), ==,
-                            IDLE_POISON);
+            g_assert_cmphex(qtest_readl(qts, STOP_BUFS + i * STOP_STEP), ==,
+                            STOP_POISON);
         }
-        /* and on again */
-        qtest_writel(qts, ISP + 0x24, 1u << 2);
-        qtest_writel(qts, ISP + 0x1000, 1);
+        for (unsigned i = 0; st->undo[i].addr; i++) {
+            qtest_writel(qts, st->undo[i].addr, st->undo[i].val);
+        }
     }
-    /* some of the requests came with a frame in a pass */
-    g_assert_cmpuint(waited, >, 0);
+    g_assert_true(!st->poll || waited);
     qtest_quit(qts);
 }
 
@@ -398,7 +483,12 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-isp-late/t41", test_t41);
-    qtest_add_func("ingenic-isp-late/t41-idle", test_t41_idle);
+    for (int i = 0; i < ARRAY_SIZE(stops); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic-isp-late/%s",
+                                                stops[i].name);
+
+        qtest_add_data_func(path, &stops[i], test_stop);
+    }
     qtest_add_func("ingenic-isp-late/t20", test_t20);
     return g_test_run();
 }

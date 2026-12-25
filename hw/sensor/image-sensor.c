@@ -1977,6 +1977,20 @@ bool image_sensor_streaming(ImageSensorState *s)
     return !(s->regs[m->stream_reg] & m->stream_mask) == m->stream_standby;
 }
 
+bool image_sensor_stopping(ImageSensorState *s)
+{
+    const ImageSensorModel *m = s->model;
+
+    for (unsigned i = s->hold && m->stream_mask ? s->held->len : 0; i--;) {
+        ImageSensorHeld *h = &g_array_index(s->held, ImageSensorHeld, i);
+
+        if (h->reg == m->stream_reg) {
+            return !(h->data & m->stream_mask) != m->stream_standby;
+        }
+    }
+    return false;
+}
+
 static uint32_t image_sensor_lines(ImageSensorState *s, const uint16_t *it)
 {
     return (s->regs[it[0]] & 0x3f) << 8 | s->regs[it[1]];
