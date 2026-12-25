@@ -268,6 +268,38 @@ static void test_t30(void)
     qtest_quit(qts);
 }
 
+/*
+ * Without "fps" the registers give the rate, above 30 too: an SC4336P's 45000
+ * lines a second, 1500 and 750 to a frame
+ */
+static void test_rate(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t20 -device image-sensor,"
+                                 "mclk-gate=off,id=sens,bus=i2c0,motion=off,"
+                                 "model=sc4336p,info=on");
+    g_autofree uint8_t *pic = g_malloc(SIZE);
+    unsigned n;
+    int y;
+
+    stream(qts, W, H);
+    sc_write(qts, 0x36e9, 0x53);
+    sc_write(qts, 0x320c, 2800 >> 8);
+    sc_write(qts, 0x320d, 2800 & 0xff);
+    for (int fps = 30; fps <= 60; fps += 30) {
+        g_autofree char *mode = g_strdup_printf("sc4336p 640x360 %d fps  ",
+                                                fps);
+        g_autofree char *rate = g_strdup_printf("measured %d.00 fps ", fps);
+
+        sc_write(qts, 0x320e, 45000 / fps >> 8);
+        sc_write(qts, 0x320f, 45000 / fps & 0xff);
+        qtest_clock_step(qts, 3ll * SECOND_NS);
+        qtest_memread(qts, BUF, pic, SIZE);
+        y = head_at(pic, BOX_Y, "T20X", mode, &n);
+        line(pic, &y, rate);
+    }
+    qtest_quit(qts);
+}
+
 /* @on is @off but in the box at (@x0, @y0), up to (@x1, @y1) */
 static void check_box(const uint8_t *on, const uint8_t *off, int w, int h,
                       int x0, int y0, int x1, int y1)
@@ -547,6 +579,7 @@ static void test_names(void)
     static const struct {
         const char *machine, *soc;
     } t[] = {
+        { "ingenic-t10", "t10" },
         { "ingenic-t20", "t20x" },
         { "ingenic-t20 -global ingenic-t31.soc-variant=T20L", "t20l" },
         { "ingenic-t31 -global ingenic-t31.soc-variant=t31zx", "t31zx" },
@@ -554,6 +587,11 @@ static void test_names(void)
         { "ingenic-t31 -global ingenic-t31.soc-variant=t23", "t31" },
         { "ingenic-t31", "t31" },
         { "ingenic-t31 -global ingenic-t31.soc-variant=qemu-t33", "t33" },
+        { "ingenic-t21", "t21n" },
+        { "ingenic-t23", "t23n" },
+        { "ingenic-t30", "t30x" },
+        { "ingenic-t32", "t32nq" },
+        { "ingenic-t33", "t33n" },
         { "ingenic-t40", "t40n" },
         { "ingenic-t41", "t41nq" },
         { "ingenic-t40 -global ingenic-t40.soc-variant=qemu", "t40" },
@@ -736,6 +774,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/ingenic-sensor-info/text", test_text);
     qtest_add_func("/ingenic-sensor-info/t30", test_t30);
+    qtest_add_func("/ingenic-sensor-info/rate", test_rate);
     qtest_add_func("/ingenic-sensor-info/toggle", test_toggle);
     qtest_add_func("/ingenic-sensor-info/over", test_over);
     qtest_add_func("/ingenic-sensor-info/still", test_still);
