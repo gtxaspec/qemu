@@ -10120,6 +10120,14 @@ static void isp_t31_row(const IspT31Sums *sm, const uint8_t *luma,
     }
 }
 
+/* Whether row @y of @l, @w x @h, is the one above it: so are those outside */
+static bool isp_t31_row_alike(const uint8_t *l, uint32_t w, uint32_t h,
+                              uint32_t y)
+{
+    return !y || y >= h || !memcmp(l + (size_t)y * w,
+                                   l + (size_t)(y - 1) * w, w);
+}
+
 static void isp_t31_band(void *arg, unsigned bi, unsigned n)
 {
     const IspT31Sums *sm = arg;
@@ -10132,8 +10140,14 @@ static void isp_t31_band(void *arg, unsigned bi, unsigned n)
     IspT31Row *r = &part->r;
     IspT31Zone *af = part->af, *df = part->df;
     uint32_t y0 = fh * bi / n, y1 = fh * (bi + 1) / n;
+    /* whether the rows from y - 1 to y + 2 are each as the one above */
+    bool same[4];
 
-    for (uint32_t y = fh * bi / n; y < y1; y++) {
+    for (unsigned k = 0; k < 3; k++) {
+        same[k + 1] = y0 + k < 1 ||
+                      isp_t31_row_alike(pic, fw, fh, y0 + k - 1);
+    }
+    for (uint32_t y = y0; y < y1; y++) {
         const uint8_t *l = pic + (size_t)y * fw;
         const uint8_t *uv = uvp + (size_t)(y / 2) * fw;
         const uint8_t *nb[4] = {
@@ -10144,8 +10158,10 @@ static void isp_t31_band(void *arg, unsigned bi, unsigned n)
         };
         int ar = afr[y], dr = dfr[y];
 
+        memmove(same, same + 1, 3 * sizeof(same[0]));
+        same[3] = isp_t31_row_alike(pic, fw, fh, y + 2);
         /* rows alike sum alike: most of a scene's are */
-        if (y == y0 || memcmp(l, l - fw, fw) ||
+        if (y == y0 || !same[1] ||
             memcmp(uv, uvp + (size_t)((y - 1) / 2) * fw, fw)) {
             isp_t31_row(sm, l, uv, r);
         }
@@ -10159,8 +10175,7 @@ static void isp_t31_band(void *arg, unsigned bi, unsigned n)
                 z[3] += r->af[c][3];
             }
             /* the vertical filters, where the rows around differ */
-            if (memcmp(nb[0], l, fw) || memcmp(nb[1], l, fw) ||
-                memcmp(nb[2], l, fw) || memcmp(nb[3], l, fw)) {
+            if (!same[0] || !same[1] || !same[2] || !same[3]) {
                 for (unsigned i = 0; i < naf; i++) {
                     ISP_KERNEL(af_vert, l, nb[0], nb[1], nb[2], nb[3],
                                afs[i].x0, afs[i].x1,
