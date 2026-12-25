@@ -448,8 +448,16 @@ typedef struct HevcImeEnt {
  * each call, and these run thousands of times a picture
  */
 typedef struct HevcScratch {
-    uint8_t blk[(32 + 7) * (32 + 7)];
+    uint8_t blk[(32 + 9) * (32 + 7)];
     int16_t tmp[(32 + 7) * 32];
+    /*
+     * The reference's rows filtered along, for the vectors a search tries
+     * round one place: those of the block's columns moved by mx, from row y
+     */
+    struct {
+        int x0, y0, n, mx, y;   /* n is 0 for none */
+        int16_t sum[(32 + 9) * 32];
+    } along[8];
     uint8_t pred[32 * 32];
     int16_t res[32 * 32];
     int16_t dct[3][32 * 32];
@@ -462,7 +470,7 @@ typedef struct HevcAn HevcAn;
  * of it, or its search's vector, with all that went into it but the pictures.
  * The coder takes it instead of finding it out again
  */
-enum { MEMO_RES = 1, MEMO_MERGE = 2, MEMO_SEARCH = 4 };
+enum { MEMO_RES = 1, MEMO_MERGE = 2, MEMO_SEARCH = 4, MEMO_STATIC = 8 };
 
 typedef struct HevcMemo {
     struct HevcMemo *next;
@@ -1072,7 +1080,6 @@ static void hevc_ref(const HevcAn *a, int cidx, int x0, int y0, int n,
 }
 
 typedef int16_t hevc_v8h __attribute__((vector_size(16)));
-typedef int32_t hevc_v8s __attribute__((vector_size(32)));
 typedef int16_t hevc_v8m __attribute__((vector_size(16), aligned(2),
                                         may_alias));
 typedef uint8_t hevc_v8b __attribute__((vector_size(8)));
@@ -1345,6 +1352,10 @@ typedef struct HevcKern {
                 uint32_t *ssd);
     uint32_t (*satd)(const uint8_t *src, int ss, const uint8_t *pred, int ps,
                      int n);
+    void (*mc_h)(const uint8_t *src, int ss, int n, int rows, int taps,
+                 const int8_t *t, int16_t *out);
+    void (*mc_v)(const int16_t *in, int n, int rows, int taps, const int8_t *t,
+                 uint8_t *dst, int ds);
 } HevcKern;
 
 /*
@@ -4677,7 +4688,7 @@ static const int8_t chroma_taps[8][4] = {
  * The samples of a bw x bh block of a plane at (x0, y0), displaced by (mx, my)
  * in 1/4 (luma, @shift 2) or 1/8 samples (chroma, 3), as 8.5.3.3.3 predicts
  * them with the default weights; the plane's edge samples repeat outwards.
- * The filters run eight columns at a time on a window of the plane.
+ * The filters run on a window of the plane.
  */
 static void hevc_mc_win(const uint8_t *src, int ss, int bw, int bh, int taps,
                         const int8_t *tx, const int8_t *ty, bool fx, bool fy,
@@ -4724,92 +4735,9 @@ static void hevc_mc_win(const uint8_t *src, int ss, int bw, int bh, int taps,
         }
         return;
     }
-    for (int c = 0; c < bw; c += 8) {
-        if (!fy) {
-            for (int r = 0; r < bh; r++) {
-                hevc_v8h acc = { 0 };
-                hevc_v8h v;
-                hevc_v8b o;
-
-                for (int k = 0; k < taps; k++) {
-                    acc += tx[k] * hevc_load8(src + r * ss + c + k - before);
-                }
-                v = (acc + 32) >> 6;
-                v = v & ~(v >> 15);
-                v = 255 + ((v - 255) & ((v - 255) >> 15));
-                o = __builtin_convertvector(v, hevc_v8b);
-                memcpy(dst + r * ds + c, &o, 8);
-            }
-        } else if (!fx) {
-            for (int r = 0; r < bh; r++) {
-                hevc_v8h acc = { 0 };
-                hevc_v8h v;
-                hevc_v8b o;
-
-                for (int k = 0; k < taps; k++) {
-                    acc += ty[k] * hevc_load8(src + (r + k - before) * ss + c);
-                }
-                v = (acc + 32) >> 6;
-                v = v & ~(v >> 15);
-                v = 255 + ((v - 255) & ((v - 255) >> 15));
-                o = __builtin_convertvector(v, hevc_v8b);
-                memcpy(dst + r * ds + c, &o, 8);
-            }
-        } else {
-            for (int r = 0; r < bh + taps - 1; r++) {
-                hevc_v8h acc = { 0 };
-
-                for (int k = 0; k < taps; k++) {
-                    acc += tx[k] * hevc_load8(src + (r - before) * ss + c + k -
-                                              before);
-                }
-                memcpy(tmp + r * 8, &acc, 16);
-            }
-            for (int r = 0; r < bh; r++) {
-#ifdef CONFIG_AVX2_OPT
-                __m128i lo = _mm_setzero_si128(), hi = lo;
-
-                for (int k = 0; k < taps; k += 2) {
-                    __m128i a, b, cf = _mm_set1_epi32((uint16_t)ty[k] |
-                                                     ty[k + 1] * 65536);
-
-                    a = _mm_loadu_si128((const __m128i *)(tmp + (r + k) * 8));
-                    b = _mm_loadu_si128((const __m128i *)
-                                        (tmp + (r + k + 1) * 8));
-                    lo = _mm_add_epi32(lo, _mm_madd_epi16(
-                                           _mm_unpacklo_epi16(a, b), cf));
-                    hi = _mm_add_epi32(hi, _mm_madd_epi16(
-                                           _mm_unpackhi_epi16(a, b), cf));
-                }
-                lo = _mm_srai_epi32(_mm_add_epi32(_mm_srai_epi32(lo, 6),
-                                                  _mm_set1_epi32(32)), 6);
-                hi = _mm_srai_epi32(_mm_add_epi32(_mm_srai_epi32(hi, 6),
-                                                  _mm_set1_epi32(32)), 6);
-                _mm_storel_epi64((__m128i *)(dst + r * ds + c),
-                                 _mm_packus_epi16(_mm_packs_epi32(lo, hi),
-                                                  _mm_setzero_si128()));
-#else
-                hevc_v8s acc = { 0 };
-                hevc_v8s v;
-                hevc_v8h h;
-                hevc_v8b o;
-
-                for (int k = 0; k < taps; k++) {
-                    hevc_v8h t;
-
-                    memcpy(&t, tmp + (r + k) * 8, 16);
-                    acc += ty[k] * __builtin_convertvector(t, hevc_v8s);
-                }
-                v = (((acc >> 6) + 32) >> 6);
-                v = v & ~(v >> 31);
-                v = 255 + ((v - 255) & ((v - 255) >> 31));
-                h = __builtin_convertvector(v, hevc_v8h);
-                o = __builtin_convertvector(h, hevc_v8b);
-                memcpy(dst + r * ds + c, &o, 8);
-#endif
-            }
-        }
-    }
+    hevc_kern->mc_h(src - before * ss - before, ss, bw, bh + taps - 1, taps, tx,
+                    tmp);
+    hevc_kern->mc_v(tmp, bw, bh, taps, ty, dst, ds);
 }
 
 static void hevc_mc(HevcScratch *sc, const uint8_t *ref, int w, int h, int x0,
@@ -5339,17 +5267,66 @@ static int64_t hevc_mv_cost(const HevcEnc *e, uint32_t sad, HevcMv mv,
                                        hevc_mvd_bits(mv.y - pred.y));
 }
 
+static uint32_t hevc_mv_sad_lim(const HevcEnc *e, int x0, int y0, int n,
+                                HevcMv mv, int64_t limit)
+{
+    const uint8_t *src = e->src[0] + y0 * e->src_stride[0] + x0;
+    int ix = x0 + (mv.x >> 2), iy = y0 + (mv.y >> 2), w = e->w, h = e->h;
+    HevcScratch *sc = e->sc;
+    int k = mv.x & 7, rows = n + 9;
+    uint32_t sad = 0;
+
+    if (!((mv.x | mv.y) & 3) && ix >= 0 && iy >= 0 && ix + n <= w &&
+        iy + n <= h) {
+        return hevc_sad_lim(src, e->src_stride[0],
+                            e->ref[0] + (size_t)iy * w + ix, w, n,
+                            CLAMP(limit, 0, UINT32_MAX));
+    }
+    iy -= 3;
+    if (sc->along[k].n != n || sc->along[k].x0 != x0 ||
+        sc->along[k].y0 != y0 || sc->along[k].mx != mv.x ||
+        iy < sc->along[k].y || iy + n + 7 > sc->along[k].y + rows) {
+        int y = iy - 1, x = ix - 3;
+        const uint8_t *from = sc->blk;
+        int st = n + 7;
+
+        if (x < 0 || y < 0 || x + n + 7 > w || y + rows > h) {
+            for (int r = 0; r < rows; r++) {
+                const uint8_t *row = e->ref[0] +
+                                     (size_t)MIN(MAX(y + r, 0), h - 1) * w;
+
+                for (int c = 0; c < n + 7; c++) {
+                    sc->blk[r * (n + 7) + c] = row[MIN(MAX(x + c, 0), w - 1)];
+                }
+            }
+        } else {
+            from = e->ref[0] + (size_t)y * w + x;
+            st = w;
+        }
+        sc->along[k].n = n;
+        sc->along[k].x0 = x0;
+        sc->along[k].y0 = y0;
+        sc->along[k].mx = mv.x;
+        sc->along[k].y = y;
+        hevc_kern->mc_h(from, st, n, rows, 8, luma_taps[mv.x & 3],
+                        sc->along[k].sum);
+    }
+    for (int y = 0; y < n && sad < limit; y += 8) {
+        hevc_kern->mc_v(sc->along[k].sum + (iy - sc->along[k].y + y) * n, n, 8,
+                        8, luma_taps[mv.y & 3], sc->pred, n);
+        sad += hevc_sad(src + y * e->src_stride[0], e->src_stride[0], sc->pred,
+                        n, n, 8);
+    }
+    return sad;
+}
+
 static uint32_t hevc_mv_sad(const HevcEnc *e, int x0, int y0, int n,
                             HevcMv mv)
 {
-    uint8_t *blk = e->sc->pred;
-
-    hevc_mc(e->sc, e->ref[0], e->w, e->h, x0, y0, n, n, mv.x, mv.y, 2, blk, n);
-    return hevc_sad(e->src[0] + y0 * e->src_stride[0] + x0,
-                    e->src_stride[0], blk, n, n, n);
+    return hevc_mv_sad_lim(e, x0, y0, n, mv, INT64_MAX);
 }
 
-/* Where what is known of the CTB at (x0, y0) hangs, if anything is kept */
+/* Where helpers leave memos of the CTB the block is in, or NULL */
 static HevcMemo **hevc_memo_head(const HevcEnc *e, int x0, int y0)
 {
     int lc = e->syn->log2_ctb;
@@ -5407,8 +5384,12 @@ static HevcMv hevc_search(const HevcEnc *e, int x0, int y0, int n, HevcMv m,
         if (hevc_mv_eq(seeds[i], m)) {
             continue;
         }
-        c = hevc_mv_cost(e, hevc_mv_sad(e, x0, y0, n, seeds[i]), seeds[i],
-                         pred);
+        /* the vector's bits alone may be too many */
+        c = hevc_mv_cost(e, 0, seeds[i], pred);
+        if (c >= best) {
+            continue;
+        }
+        c += hevc_mv_sad_lim(e, x0, y0, n, seeds[i], best - c);
         if (c < best) {
             best = c;
             m = seeds[i];
@@ -5424,7 +5405,11 @@ static HevcMv hevc_search(const HevcEnc *e, int x0, int y0, int n, HevcMv m,
             if (k == 4) {
                 continue;
             }
-            c = hevc_mv_cost(e, hevc_mv_sad(e, x0, y0, n, t), t, pred);
+            c = hevc_mv_cost(e, 0, t, pred);
+            if (c >= best) {
+                continue;
+            }
+            c += hevc_mv_sad_lim(e, x0, y0, n, t, best - c);
             if (c < best) {
                 best = c;
                 m = t;
@@ -5905,12 +5890,14 @@ static int64_t hevc_p_lam(const HevcEnc *e, int x0, int y0, int n)
            e->lambda * HEVC_STATIC_LAMBDA / 100 : e->lambda;
 }
 
+/* What the vector costs, if that is less than @best */
 static int64_t hevc_static_cost(const HevcEnc *e, int x0, int y0, int n,
-                                HevcMv m)
+                                HevcMv m, int64_t best)
 {
-    return hevc_mv_sad(e, x0, y0, n, m) +
-           (int64_t)HEVC_STATIC_ME_LAM * (hevc_mvd_bits(m.x) +
-                                          hevc_mvd_bits(m.y));
+    int64_t c = (int64_t)HEVC_STATIC_ME_LAM * (hevc_mvd_bits(m.x) +
+                                               hevc_mvd_bits(m.y));
+
+    return c >= best ? c : c + hevc_mv_sad_lim(e, x0, y0, n, m, best - c);
 }
 
 /*
@@ -5919,10 +5906,18 @@ static int64_t hevc_static_cost(const HevcEnc *e, int x0, int y0, int n,
  */
 static HevcMv hevc_static_search(const HevcEnc *e, int x0, int y0, int n)
 {
+    HevcMemo **head = hevc_memo_head(e, x0, y0), *memo;
     HevcMv m = { 0, 0 };
-    int64_t best = hevc_static_cost(e, x0, y0, n, m);
+    int64_t best;
     bool moved = true;
 
+    for (memo = head ? *head : NULL; memo; memo = memo->next) {
+        if (memo->x0 == x0 && memo->y0 == y0 && 1 << memo->log2 == n &&
+            memo->kind == MEMO_STATIC) {
+            return memo->found;
+        }
+    }
+    best = hevc_static_cost(e, x0, y0, n, m, INT64_MAX);
     for (int it = 0; moved && it < 2 * HEVC_STATIC_RANGE; it++) {
         HevcMv c0 = m;
 
@@ -5935,7 +5930,7 @@ static HevcMv hevc_static_search(const HevcEnc *e, int x0, int y0, int n)
                 abs(t.y) > 4 * HEVC_STATIC_RANGE) {
                 continue;
             }
-            c = hevc_static_cost(e, x0, y0, n, t);
+            c = hevc_static_cost(e, x0, y0, n, t, best);
             if (c < best) {
                 best = c;
                 m = t;
@@ -5953,12 +5948,20 @@ static HevcMv hevc_static_search(const HevcEnc *e, int x0, int y0, int n)
             if (k == 4) {
                 continue;
             }
-            c = hevc_static_cost(e, x0, y0, n, t);
+            c = hevc_static_cost(e, x0, y0, n, t, best);
             if (c < best) {
                 best = c;
                 m = t;
             }
         }
+    }
+    if (e->memo_put) {
+        memo = g_malloc(sizeof(*memo));
+        *memo = (HevcMemo){
+            .next = *head, .x0 = x0, .y0 = y0, .log2 = ctz32(n),
+            .kind = MEMO_STATIC, .found = m,
+        };
+        *head = memo;
     }
     return m;
 }
@@ -6780,7 +6783,7 @@ static void hevc_search_begin(HevcEnc *e, const HevcMvf *col)
     e->done = e->maps + 2 * e->w4 * e->h4;
     e->mvmap = g_new0(HevcMv, e->w4 * e->h4);
     e->ic = g_new(HevcInter, 4);
-    e->sc = g_new(HevcScratch, 1);
+    e->sc = g_new0(HevcScratch, 1);
     e->snap = g_new(HevcSnap, 3);
     e->col = col;
     e->w16 = DIV_ROUND_UP(w, 16);
@@ -6834,7 +6837,7 @@ static void hevc_spec_row(HevcWave *w, uint32_t row, bool lead)
 {
     g_autofree HevcEnc *sh = g_memdup2(w->spec, sizeof(*sh));
     g_autofree HevcInter *ic = g_new(HevcInter, 4);
-    g_autofree HevcScratch *sc = g_new(HevcScratch, 1);
+    g_autofree HevcScratch *sc = g_new0(HevcScratch, 1);
     g_autofree HevcSnap *snap = g_new(HevcSnap, 3);
     g_autoptr(GByteArray) none = g_byte_array_new();
     HevcArena arena = { NULL };

@@ -1044,6 +1044,68 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
     return sum;
 }
 
+/*
+ * The two passes of 8.5.3.3.3's filters over a block of @n columns (from 8):
+ * along @rows rows of samples from the first tap's, into rows of n sums, and
+ * down those, from the first tap's row, into @rows rows of samples. A whole
+ * sample is 64 times itself to either
+ */
+static HK_ATTR void HK(mc_h)(const uint8_t *src, int ss, int n, int rows,
+                             int taps, const int8_t *t, int16_t *out)
+{
+#ifdef HK_AVX2
+    if (n < 16) {
+        hevc_mc_h_base(src, ss, n, rows, taps, t, out);
+        return;
+    }
+#endif
+    for (int y = 0; y < rows; y++, src += ss) {
+        for (int x = 0; x < n; x += HK_LANES, out += HK_LANES) {
+            HK(vh) acc = { 0 };
+
+            for (int k = 0; k < taps; k++) {
+                if (t[k]) {
+                    acc += HK(bytes)(src + x + k) * (int16_t)t[k];
+                }
+            }
+            HK(store)(out, acc);
+        }
+    }
+}
+
+static HK_ATTR void HK(mc_v)(const int16_t *in, int n, int rows, int taps,
+                             const int8_t *t, uint8_t *dst, int ds)
+{
+    int32_t f[4];
+
+#ifdef HK_AVX2
+    if (n < 16) {
+        hevc_mc_v_base(in, n, rows, taps, t, dst, ds);
+        return;
+    }
+#endif
+    for (int k = 0; k < taps; k += 2) {
+        f[k / 2] = (t[k] & 0xffff) | t[k + 1] * 65536;
+    }
+    for (int y = 0; y < rows; y++, in += n, dst += ds) {
+        for (int x = 0; x < n; x += HK_LANES) {
+            HK(sum) s = { { 0 } };
+
+            for (int k = 0; k < taps; k += 2) {
+                if (f[k / 2]) {
+                    s = HK(mac)(s, HK(zip)(HK(load)(in + k * n + x),
+                                           HK(load)(in + (k + 1) * n + x)),
+                                f[k / 2]);
+                }
+            }
+            /* 8.5.3.3.4's rounding, of the first shift's result */
+            s.a = ((s.a >> 6) + 32) >> 6;
+            s.b = ((s.b >> 6) + 32) >> 6;
+            HK(put)(dst + x, HK(clip)(HK(narrow)(s)));
+        }
+    }
+}
+
 static const HevcKern HK(kern) = {
     .fdct = HK(fdct),
     .idct = HK(idct),
@@ -1053,6 +1115,8 @@ static const HevcKern HK(kern) = {
     .recon = HK(recon),
     .ssd = HK(ssd),
     .satd = HK(satd),
+    .mc_h = HK(mc_h),
+    .mc_v = HK(mc_v),
 };
 
 #undef HK_LANES
