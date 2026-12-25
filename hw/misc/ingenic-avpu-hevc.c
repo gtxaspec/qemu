@@ -938,57 +938,42 @@ static void hevc_ref(const HevcAn *a, int cidx, int x0, int y0, int n,
 {
     const HevcEnc *e = a->e;
     int sub = cidx ? 2 : 1, stride = e->w / sub, count = 4 * n + 1;
-    bool avail[4 * 32 + 1], any = false, last_avail = false;
-    const uint8_t *last_rec = NULL;
-    uint32_t last_blk = UINT32_MAX;
-    int first = -1;
+    int w = e->w / sub, h = e->h / sub, top = e->slice_y / sub;
+    int u = 4 / sub, len;       /* what a 4x4 luma block has of the side */
+    bool any = false;
 
-    for (int i = 0; i < count; i++) {
-        int x, y;
+    for (int i = 0; i < count; i += len) {
+        int x = i < 2 * n ? x0 - 1 : x0 + i - 2 * n - 1;
+        int y = i < 2 * n ? y0 + 2 * n - 1 - i : y0 - 1;
+        bool avail = false;
 
-        if (i < 2 * n) {
-            x = x0 - 1;
-            y = y0 + 2 * n - 1 - i;
-        } else {
-            x = x0 + i - 2 * n - 1;
-            y = y0 - 1;
-        }
+        len = i == 2 * n ? 1 : u;
         /* available: coded before the block, which is by coding order */
-        avail[i] = false;
-        if (x >= 0 && y >= 0 && x * sub < e->w && y * sub < e->h &&
-            y * sub >= e->slice_y) {
+        if (x >= 0 && y >= top && x < w && y < h) {
             uint32_t blk = ((y * sub) >> 2) * e->w4 + ((x * sub) >> 2);
 
-            if (blk != last_blk) {
-                last_blk = blk;
-                last_avail = e->order[blk] < a->cur;
-                last_rec = a->skipmap && a->skipmap[blk] ? a->refp[cidx] :
-                           a->intermap && a->intermap[blk] ? a->irecp[cidx] :
-                                                             a->nb[cidx];
-            }
-            avail[i] = last_avail;
-            if (avail[i]) {
-                ref[i] = last_rec[y * stride + x];
+            if (e->order[blk] < a->cur) {
+                const uint8_t *r = a->skipmap && a->skipmap[blk] ?
+                                   a->refp[cidx] :
+                                   a->intermap && a->intermap[blk] ?
+                                   a->irecp[cidx] : a->nb[cidx];
+
+                r += y * stride + x;
+                for (int k = 0; k < len; k++) {
+                    ref[i + k] = i < 2 * n ? r[-k * stride] : r[k];
+                }
+                if (!any) {
+                    memset(ref, ref[i], i);
+                }
+                any = avail = true;
             }
         }
-        if (avail[i]) {
-            any = true;
-            if (first < 0) {
-                first = i;
-            }
+        if (!avail && any) {
+            memset(ref + i, ref[i - 1], len);
         }
     }
     if (!any) {
         memset(ref, 128, count);
-        return;
-    }
-    if (!avail[0]) {
-        ref[0] = ref[first];
-    }
-    for (int i = 1; i < count; i++) {
-        if (!avail[i]) {
-            ref[i] = ref[i - 1];
-        }
     }
 }
 
@@ -1205,10 +1190,18 @@ static void hevc_predict(int mode, int cidx, int n, const uint8_t *ref,
     } else {
         QEMU_UNINITIALIZED uint8_t rows[32 * 32];
 
-        hevc_angular(mode, n, corner, rows);
-        if (mode >= 18) {
-            memcpy(pred, rows, n * n);
+        if (mode == MODE_VER) {
+            for (int y = 0; y < n; y++) {
+                memcpy(pred + y * n, corner + 1, n);
+            }
+        } else if (mode == MODE_HOR) {
+            for (int y = 0; y < n; y++) {
+                memset(pred + y * n, LEFT(y), n);
+            }
+        } else if (mode >= 18) {
+            hevc_angular(mode, n, corner, pred);
         } else {
+            hevc_angular(mode, n, corner, rows);
             for (int a = 0; a < n; a++) {
                 for (int b = 0; b < n; b++) {
                     pred[b * n + a] = rows[a * n + b];
@@ -1961,15 +1954,11 @@ static int hevc_pick_mode(const HevcAn *a, int x0, int y0, int log2,
         return MODE_DC;
     }
     for (int i = 0; i < ARRAY_SIZE(modes); i++) {
-        uint32_t sad = 0;
+        uint32_t sad;
 
         hevc_predict(modes[i], 0, n, ref, NULL, pred);
-        for (int y = 0; y < n; y++) {
-            for (int x = 0; x < n; x++) {
-                sad += abs(e->src[0][(y0 + y) * e->src_stride[0] + x0 + x] -
-                           pred[y * n + x]);
-            }
-        }
+        sad = hevc_sad(e->src[0] + y0 * e->src_stride[0] + x0,
+                       e->src_stride[0], pred, n, n, n);
         if (sad < best_cost) {
             best_cost = sad;
             best = modes[i];
