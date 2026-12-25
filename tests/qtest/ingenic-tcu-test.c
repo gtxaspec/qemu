@@ -1114,11 +1114,11 @@ static void test_wdt_stop(void)
 /*
  * A T32's WDTS stops nothing: the count runs on, and its vendor kernel's
  * restart (TCER off, a clear, TDR 0x100, RTC_EN/64, TCER on) resets the
- * chip with WDTS still set, as a T32LQ's does
+ * chip with WDTS still set, as a T32LQ's does. The T33's kernel is alike.
  */
-static void test_wdt_t32_wdts(void)
+static void test_wdt_t32_wdts(gconstpointer data)
 {
-    QTestState *qts = wdt_rtc_on("ingenic-t32", 468);
+    QTestState *qts = wdt_rtc_on(data, 468);
 
     qtest_writel(qts, TCU + TCU_TSSR, 1u << 16);
     g_assert_cmphex(qtest_readl(qts, TCU + TCU_TSR) & 1u << 16, ==, 1u << 16);
@@ -1248,6 +1248,9 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-tcu/wdt-rsr", test_wdt_rsr);
     qtest_add_func("ingenic-tcu/wdt-wdts", test_wdt_wdts);
     qtest_add_func("ingenic-tcu/wdt-wdts-held", test_wdt_wdts_held);
-    qtest_add_func("ingenic-tcu/wdt-t32-wdts", test_wdt_t32_wdts);
+    qtest_add_data_func("ingenic-tcu/wdt-t32-wdts", "ingenic-t32",
+                        test_wdt_t32_wdts);
+    qtest_add_data_func("ingenic-tcu/wdt-t33-wdts", "ingenic-t33",
+                        test_wdt_t32_wdts);
     return g_test_run();
 }

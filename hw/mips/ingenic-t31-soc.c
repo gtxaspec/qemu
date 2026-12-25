@@ -1974,6 +1974,11 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
          * only (devicetree and PWM), as the T32's does; TMR is unmeasured
          */
         qdev_prop_set_uint32(DEVICE(&s->tcu), "channels", 4);
+        /*
+         * WDTS taken to stop nothing, as on a T32LQ: the T33's vendor kernel
+         * has the same restart, which leaves it set
+         */
+        qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-wdts-runs", true);
         /* a T33L's at U-Boot: as a T32's, but its clear lands at once */
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-reset-above", true);
         qdev_prop_set_bit(DEVICE(&s->tcu), "wdt-tcnt-ro", true);

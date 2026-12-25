@@ -156,7 +156,8 @@ static uint32_t wdt_prescale(uint16_t tcsr)
  * A T32's ("wdt-wdts-runs") WDTS stops nothing: TSR shows the bit, and
  * the count runs on to TDR and resets the chip (a T32LQ, set both before
  * its vendor kernel's restart sequence and while counting). That restart
- * never clears WDTS, which its watchdog driver's stop sets
+ * never clears WDTS, which its watchdog driver's stop sets. The T33's kernel
+ * has the same code and the T33 is taken to do the same (not measured)
  */
 static bool wdt_running(IngenicTcuState *s)
 {
