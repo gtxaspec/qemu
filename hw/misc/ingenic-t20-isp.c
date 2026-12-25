@@ -2201,6 +2201,13 @@ static uint32_t t20_isp_setting_read(IngenicT20IspState *s, hwaddr off)
     return R(off);
 }
 
+/* The size of the frame the core takes, for the sensor's "info" text */
+static void t20_isp_tell_size(IngenicT20IspState *s, ImageSensorState *sensor)
+{
+    image_sensor_set_size(sensor, R(CORE_WIDTH) & 0xfffe,
+                          R(CORE_HEIGHT) & 0xfffe);
+}
+
 /* The rows of the core, a clock a pixel, from the VIC's done to an event */
 #define T30_ROWS_AE         15
 #define T30_ROWS_AWB        20
@@ -2246,6 +2253,7 @@ static void t30_isp_step(IngenicT20IspState *s, ImageSensorState *sensor,
             timer_mod(s->frame_timer, now + period);
             return;
         }
+        t20_isp_tell_size(s, sensor);
         trace_ingenic_t20_isp_frame(s->frame, "starts");
         qemu_irq_pulse(s->frame_start);
         t20_isp_event(s, EV_FRAME_START);
@@ -2335,8 +2343,7 @@ static void t20_isp_frame(IngenicT20IspState *s, bool unlock)
     }
     if (!s->mid_frame) {
         s->frame++;
-        image_sensor_set_size(sensor, R(CORE_WIDTH) & 0xfffe,
-                              R(CORE_HEIGHT) & 0xfffe);
+        t20_isp_tell_size(s, sensor);
         trace_ingenic_t20_isp_frame(s->frame, "starts");
         t20_isp_event(s, EV_FRAME_START);
     } else {

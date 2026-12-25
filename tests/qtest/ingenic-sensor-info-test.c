@@ -29,6 +29,8 @@
 #define T20_WR          (T20_CORE + 0xb00)
 #define T20_WR_UV       (T20_WR + 0x80)
 #define T20_HIST        (T20_CORE + 0x10000)
+#define T30_NCU         0x13090000
+#define T30_SCALER      0x130b0000
 #define T40_VIC(n)      (ISP + 0x80000 + (n) * 0x10000)
 #define T40_MDMA        0x300
 #define BUF             0x00400000
@@ -235,6 +237,35 @@ static void test_text(void)
     frame(qts, pic);
     y = head(pic, 3, &n1) + FONT_HEIGHT;
     text(pic, TAB, y, 1, "gain 2.00x ");
+    qtest_quit(qts);
+}
+
+/* A T30's core, which goes through a frame in steps, tells the size too */
+static void test_t30(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t30 -device image-sensor,"
+                                 "mclk-gate=off,id=sens,bus=i2c0,fps=25,"
+                                 "motion=off,model=sc2336,info=on");
+    g_autofree uint8_t *pic = g_malloc(SIZE);
+    unsigned n;
+
+    /* out through the noise reducer, off, and the multi-scaler's channel 0 */
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, T20_CORE + 0x10, W);
+    qtest_writel(qts, T20_CORE + 0x14, H);
+    qtest_writel(qts, T30_NCU + 0x02c, H << 16 | W);
+    qtest_writel(qts, T30_NCU + 0x00c, 5);
+    qtest_writel(qts, T30_NCU + 0x004, 2);
+    qtest_writel(qts, T30_SCALER + 0x100, W << 16 | H);
+    qtest_writel(qts, T30_SCALER + 0x180, W);
+    qtest_writel(qts, T30_SCALER + 0x198, W);
+    qtest_writel(qts, T30_SCALER + 0x004, 1);
+    qtest_writel(qts, T30_SCALER + 0x16c, BUF);
+    qtest_writel(qts, T30_SCALER + 0x184, BUF + W * H);
+    qtest_writel(qts, ISP, 1);                          /* VIC start */
+    frame(qts, pic);
+    head_at(pic, BOX_Y, "T30X", "sc2336 640x360 25 fps  ", &n);
+    g_assert_cmpuint(n, >, 0);
     qtest_quit(qts);
 }
 
@@ -731,6 +762,7 @@ int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/ingenic-sensor-info/text", test_text);
+    qtest_add_func("/ingenic-sensor-info/t30", test_t30);
     qtest_add_func("/ingenic-sensor-info/toggle", test_toggle);
     qtest_add_func("/ingenic-sensor-info/over", test_over);
     qtest_add_func("/ingenic-sensor-info/still", test_still);
