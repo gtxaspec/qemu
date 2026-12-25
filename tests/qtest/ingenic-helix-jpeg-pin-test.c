@@ -4,10 +4,14 @@
  * One JPEG job at each of several sizes up to 3840x2160, of two pictures
  * (LCG noise, and a smooth gradient with a little noise that has long
  * zero runs and ZRL codes), on the A1's engine (the EL200's DCT) and the
- * T41's and T23's (the T32's DCT), libimp's quality 75 quantizers. The
- * scan's length and CRC32 are what the model gave when the test was
- * written: a regression pin for speeding the encoder up, not a hardware
- * measurement. With HELIX_PIN_PRINT set, the table is printed instead.
+ * T10's, T20's, T23's, T30's and T41's (the T32's DCT), libimp's quality 75
+ * quantizers on all. The scan's length and CRC32 are what the model gave
+ * when the test was written: a regression pin for speeding the encoder up,
+ * not a hardware measurement. With HELIX_PIN_PRINT set, the table is
+ * printed instead.
+ *
+ * silicon/ is one: four 1280x720 pictures whose scans a T10L, T20X, T23N,
+ * T23DL and T30X all wrote alike.
  *
  * The core's picture is read during the job: mid-read/ stops, saves, resets
  * and takes the picture away at random moments of a job, and has a picture
@@ -40,6 +44,9 @@ static const Part parts[] = {
     { "ingenic-a1", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
     { "ingenic-t41", 0x13280000, 0x00084, 0x20000, 0x30000, 0x80000 },
     { "ingenic-t23", 0x13100000, 0x00084, 0x40000, 0xe0000, 0 },
+    { "ingenic-t30", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
+    { "ingenic-t20", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
+    { "ingenic-t10", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
 };
 
 #define JPGC_STAT_OFF   0x08
@@ -71,6 +78,12 @@ static const Case cases[] = {
     { 1, true, 3840, 2160, 433256, 0x8c516fea },
     { 2, false, 640, 368, 188150, 0x1093c3d7 },
     { 2, true, 640, 368, 12833, 0x1dd9d992 },
+    { 3, false, 640, 368, 188150, 0x1093c3d7 },
+    { 3, true, 640, 368, 12833, 0x1dd9d992 },
+    { 4, false, 640, 368, 188150, 0x1093c3d7 },
+    { 4, true, 640, 368, 12833, 0x1dd9d992 },
+    { 5, false, 640, 368, 188150, 0x1093c3d7 },
+    { 5, true, 640, 368, 12833, 0x1dd9d992 },
 };
 
 /* libimp's quantizers for quality 75, luma then chroma, zigzag */
@@ -386,6 +399,56 @@ static void test_mid_read(const void *data)
     qtest_quit(qts);
 }
 
+/* Noise: all of it, the luma's or the chroma's lower part, 16 columns */
+typedef struct {
+    const char *name;
+    uint32_t len, fnv;
+} SiliconCase;
+
+static const SiliconCase silicon[] = {
+    { "noise", 735715, 0x70e0148d }, { "luma", 292686, 0x97692a80 },
+    { "chroma", 136985, 0xe6ebb9a1 }, { "column", 23440, 0x93c4341e },
+};
+
+static void test_silicon(const void *data)
+{
+    const Case c = { .part = GPOINTER_TO_INT(data), .w = 1280, .h = 720 };
+    const uint32_t ny = c.w * c.h, n = ny * 3 / 2;
+    g_autofree uint32_t *pic = g_malloc(n);
+    QTestState *qts = qtest_initf("-machine %s", parts[c.part].machine);
+
+    for (int k = 0; k < ARRAY_SIZE(silicon); k++) {
+        g_autofree uint8_t *out = g_malloc(silicon[k].len);
+        uint32_t crc, seed = 12345, fnv = 2166136261u;
+
+        for (uint32_t i = 0; i < n; i += 4) {
+            uint32_t at = i < ny ? i : i - ny;
+            bool on[] = {
+                true, i < ny && at >= 320 * c.w, i >= ny && at >= 160 * c.w,
+                at % c.w < 16,
+            };
+
+            if (i == ny) {
+                seed = 12346;
+            }
+            seed = seed * 1103515245 + 12345;
+            pic[i / 4] = on[k] ? cpu_to_le32(seed ^ seed >> 15) : 0x80808080;
+        }
+        qtest_system_reset(qts);
+        qtest_memwrite(qts, SRC_Y, pic, ny);
+        qtest_memwrite(qts, SRC_C, pic + ny / 4, n - ny);
+        start(qts, &c, SRC_Y, SRC_C);
+        g_test_message("%s", silicon[k].name);
+        g_assert_cmpuint(finish(qts, &c, &crc), ==, silicon[k].len);
+        qtest_memread(qts, BS, out, silicon[k].len);
+        for (uint32_t i = 0; i < silicon[k].len; i++) {
+            fnv = (fnv ^ out[i]) * 16777619u;
+        }
+        g_assert_cmphex(fnv, ==, silicon[k].fnv);
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -406,6 +469,13 @@ int main(int argc, char **argv)
 
             qtest_add_data_func(mid, c, test_mid_read);
         }
+    }
+    for (int i = 2; i < ARRAY_SIZE(parts); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic/helix-jpeg-pin/"
+                                                "%s/silicon",
+                                                parts[i].machine);
+
+        qtest_add_data_func(path, GINT_TO_POINTER(i), test_silicon);
     }
     return g_test_run();
 }
