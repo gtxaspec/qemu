@@ -9,8 +9,7 @@
  * stands still while the numbers change. The text reads the same over a white
  * picture, from a mirrored and an upside-down input (a T40's second and third
  * sensor) and from a machine saved and loaded. A long pause is not in the
- * frame rate, a frame has the text or has it not from its start to its end,
- * and a machine that is no known part names the family it is of.
+ * frame rate, and a machine that is no known part names the family it is of.
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -422,32 +421,6 @@ static void test_pause(void)
     qtest_quit(qts);
 }
 
-/* Switched between a frame's start and its picture: from the next one on */
-static void test_whole(void)
-{
-    QTestState *qts = start("");
-    g_autofree uint8_t *off = g_malloc(SIZE);
-    g_autofree uint8_t *pic = g_malloc(SIZE);
-    unsigned n;
-
-    frame(qts, off);
-    qtest_clock_step(qts, FRAME_NS / 2);
-    set_info(qts, true);
-    qtest_clock_step(qts, FRAME_NS / 2);
-    qtest_memread(qts, BUF, pic, SIZE);
-    g_assert_cmpmem(pic, SIZE, off, SIZE);
-    frame(qts, pic);
-    head(pic, 1, &n);
-    qtest_clock_step(qts, FRAME_NS / 2);
-    set_info(qts, false);
-    qtest_clock_step(qts, FRAME_NS / 2);
-    qtest_memread(qts, BUF, pic, SIZE);
-    head(pic, 1, &n);
-    frame(qts, pic);
-    g_assert_cmpmem(pic, SIZE, off, SIZE);
-    qtest_quit(qts);
-}
-
 /* With all of its lines, centred on the bars' edge, at each size */
 static void test_sizes(void)
 {
@@ -767,7 +740,6 @@ int main(int argc, char **argv)
     qtest_add_func("/ingenic-sensor-info/over", test_over);
     qtest_add_func("/ingenic-sensor-info/still", test_still);
     qtest_add_func("/ingenic-sensor-info/pause", test_pause);
-    qtest_add_func("/ingenic-sensor-info/whole", test_whole);
     qtest_add_func("/ingenic-sensor-info/sizes", test_sizes);
     qtest_add_func("/ingenic-sensor-info/small", test_small);
     qtest_add_func("/ingenic-sensor-info/names", test_names);

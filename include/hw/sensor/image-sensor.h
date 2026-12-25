@@ -137,7 +137,6 @@ struct ImageSensorState {
     bool motion;                /* the stripe and the square move */
     bool stamp;                 /* the frame number in cells, top left */
     bool info;                  /* what it was taken from, in text */
-    bool info_now;              /* the same, as this frame has it */
     char *vendor;               /* the machine's, for the text */
     char *soc;
     uint32_t in_w, in_h;        /* what its video input takes, 0: not told */
@@ -255,13 +254,6 @@ void image_sensor_release(ImageSensorState *s);
  * video input that counts frames calls once for each
  */
 bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame);
-
-/*
- * Have the pictures drawn from here on with or without the text as "info" is
- * now. image_sensor_frame_start() does it, so that all the pictures of a frame
- * are alike; whoever draws without that calls this before each picture
- */
-void image_sensor_take_info(ImageSensorState *s);
 
 /* The size of the frames the video input takes, for the "info" text */
 void image_sensor_set_size(ImageSensorState *s, uint32_t w, uint32_t h);

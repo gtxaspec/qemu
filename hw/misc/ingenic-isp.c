@@ -11715,7 +11715,7 @@ static void isp_stats_ae_awb(IngenicIspState *s, ImageSensorState *sensor,
     nae = ae ? isp_t31_spans(ga.col, qw, aes) : 0;
     /* what the other passes keep, when pic is the plain draw of it */
     share = have_wf && !pipe && !stats_raw && isp_pic_plain(s) &&
-            sel == IMAGE_SENSOR_FUSED && !sensor->info_now;
+            sel == IMAGE_SENSOR_FUSED && !sensor->info;
     shared = share ? isp_pic_find(s, sensor, frame, qw, qh) : NULL;
     if (s->stats_cache && !st->t31 && !st->t41 && !shared) {
         kbuf = (IspStatsKey){ { 1, 2, 3, 4 } };

@@ -2260,15 +2260,9 @@ void image_sensor_set_size(ImageSensorState *s, uint32_t w, uint32_t h)
     s->in_h = h;
 }
 
-void image_sensor_take_info(ImageSensorState *s)
-{
-    s->info_now = s->info;
-}
-
 bool image_sensor_frame_start(ImageSensorState *s, uint64_t frame)
 {
     s->frame = frame;
-    image_sensor_take_info(s);
     image_sensor_latch(s, frame);
     if (!image_sensor_streaming(s)) {
         return true;
@@ -3793,7 +3787,7 @@ overlays:
     if (s->stamp) {
         image_sensor_stamp(s, frame, w, h, luma, uv);
     }
-    if (s->info_now && !s->measured) {
+    if (s->info && !s->measured) {
         image_sensor_info(s, frame, it, w, h, luma, uv);
     }
 }
