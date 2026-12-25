@@ -592,19 +592,7 @@ static void vc8000d_due_bh(void *opaque)
     vc8000d_advance(s);
 }
 
-/* The device is not unrealized: both threads run to the end */
-static void *vc8000d_due_thread(void *opaque)
-{
-    IngenicA1Vc8000dState *s = opaque;
-
-    rcu_register_thread();
-    qemu_set_current_aio_context(s->due_ctx);
-    for (;;) {
-        aio_poll(s->due_ctx, true);
-    }
-    return NULL;
-}
-
+/* The device is not unrealized: the thread runs to the end */
 static void *vc8000d_job_thread(void *opaque)
 {
     IngenicA1Vc8000dState *s = opaque;
@@ -757,7 +745,7 @@ static void vc8000d_realize(DeviceState *dev, Error **errp)
         s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vc8000d_time_up, s);
         return;
     }
-    s->due_ctx = aio_context_new(errp);
+    s->due_ctx = ingenic_hold_context(errp);
     if (!s->due_ctx) {
         return;
     }
@@ -766,8 +754,6 @@ static void vc8000d_realize(DeviceState *dev, Error **errp)
     s->due_bh = aio_bh_new(s->due_ctx, vc8000d_due_bh, s);
     qemu_sem_init(&s->job_wake, 0);
     qemu_event_init(&s->job_event, false);
-    qemu_thread_create(&s->due_thread, "a1-vdec-due", vc8000d_due_thread, s,
-                       QEMU_THREAD_DETACHED);
     qemu_thread_create(&s->job_thread, "a1-vdec-job", vc8000d_job_thread, s,
                        QEMU_THREAD_DETACHED);
     qdev_add_vm_change_state_handler(dev, vc8000d_vm_change, NULL, s);

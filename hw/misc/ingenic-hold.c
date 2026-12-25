@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio.h"
 #include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "qemu/thread.h"
@@ -66,6 +67,31 @@ void ingenic_hold_pause(void)
 void ingenic_hold_stopped(void)
 {
     paused = false;
+}
+
+static void *hold_context_thread(void *opaque)
+{
+    rcu_register_thread();
+    qemu_set_current_aio_context(opaque);
+    for (;;) {
+        aio_poll(opaque, true);
+    }
+    return NULL;
+}
+
+AioContext *ingenic_hold_context(Error **errp)
+{
+    static AioContext *ctx;
+    static QemuThread thread;
+
+    if (!ctx) {
+        ctx = aio_context_new(errp);
+        if (ctx) {
+            qemu_thread_create(&thread, "ingenic-due", hold_context_thread,
+                               ctx, QEMU_THREAD_DETACHED);
+        }
+    }
+    return ctx;
 }
 
 #ifdef CONFIG_LINUX

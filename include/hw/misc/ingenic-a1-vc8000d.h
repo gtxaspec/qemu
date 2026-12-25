@@ -55,8 +55,8 @@ struct IngenicA1Vc8000dState {
 
     /*
      * With silicon-time and a clock that runs with the host's: the job is
-     * decoded on job_thread, without the BQL, and due_thread watches its
-     * time, holds the guest's clock past it and completes it
+     * decoded on job_thread, without the BQL, and due_ctx's thread watches
+     * its time, holds the guest's clock past it and completes it
      */
     bool silicon_time;
     uint32_t host_delay_ms;     /* tests: the host decodes this slowly */
@@ -69,7 +69,6 @@ struct IngenicA1Vc8000dState {
     bool holding;               /* and the guest's clock waits */
     AioContext *due_ctx;        /* NULL: all in the caller, the main loop */
     QEMUBH *due_bh;
-    QemuThread due_thread;
     QemuThread job_thread;
     QemuSemaphore job_wake;
     QemuEvent job_event;        /* set with job_done */

@@ -28,6 +28,14 @@ void ingenic_hold_pause(void);
 void ingenic_hold_stopped(void);
 
 /*
+ * An AioContext with a light thread of its own, for the timers of jobs: the
+ * main loop's come as late as the main loop is busy. A timer's callback
+ * holds the clock and has a bottom half do the rest with the BQL, as
+ * pause_all_vcpus() waits with the BQL for the callbacks. With the BQL.
+ */
+AioContext *ingenic_hold_context(Error **errp);
+
+/*
  * For the next 200 ms the guest's clock leaves out the time its vCPUs wait
  * for a host CPU (on Linux hosts): for a device whose jobs the guest has to
  * answer in time. With the BQL, and not under qtest's clock or icount.

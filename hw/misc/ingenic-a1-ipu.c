@@ -40,8 +40,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/aio.h"
 #include "qemu/log.h"
 #include "qemu/bitops.h"
+#include "qemu/main-loop.h"
 #include "qemu/units.h"
 #include "exec/icount.h"
 #include "hw/core/irq.h"
@@ -51,6 +53,7 @@
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/qtest.h"
+#include "system/runstate.h"
 #include "trace.h"
 
 #define REG_VERSION     0x00
@@ -908,7 +911,7 @@ static uint32_t ipu_run_desc(IngenicA1IpuState *s, uint32_t addr)
     return next;
 }
 
-static void ipu_timer_cb(void *opaque)
+static void ipu_done(void *opaque)
 {
     IngenicA1IpuState *s = opaque;
 
@@ -916,6 +919,47 @@ static void ipu_timer_cb(void *opaque)
     s->status |= STATUS_DONE;
     s->iip_raw |= IIP_DONE;
     ipu_update_irq(s);
+}
+
+/*
+ * With the guest's clock on the host's, on the thread of the jobs' timers:
+ * the clock waits from the job's end until the guest has the interrupt
+ */
+static void ipu_due(void *opaque)
+{
+    IngenicA1IpuState *s = opaque;
+
+    s->held = true;
+    ingenic_hold();
+    qemu_bh_schedule(s->due_bh);
+}
+
+/* The timer has come, and not for a job that a reset dropped */
+static void ipu_due_done(IngenicA1IpuState *s)
+{
+    if (s->running && !timer_pending(s->timer)) {
+        ipu_done(s);
+    }
+}
+
+static void ipu_due_bh(void *opaque)
+{
+    IngenicA1IpuState *s = opaque;
+
+    BQL_LOCK_GUARD();
+    if (s->held) {
+        s->held = false;
+        ipu_due_done(s);
+        ingenic_hold_release();
+    }
+}
+
+static void ipu_vm_change(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        /* a snapshot has no timer that came */
+        ipu_due_done(opaque);
+    }
 }
 
 static void ipu_go(IngenicA1IpuState *s)
@@ -929,6 +973,7 @@ static void ipu_go(IngenicA1IpuState *s)
      * and the job its own from here
      */
     if (s->hold) {
+        ingenic_hold_cpu_waits();
         ingenic_hold();
     }
     s->busy_ns = 1000;
@@ -1081,9 +1126,20 @@ static void ipu_reset_hold(Object *obj, ResetType type)
 static void ipu_realize(DeviceState *dev, Error **errp)
 {
     IngenicA1IpuState *s = INGENIC_A1_IPU(dev);
+    AioContext *ctx;
 
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_timer_cb, s);
     s->hold = !qtest_enabled() && !icount_enabled();
+    if (!s->hold) {
+        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_done, s);
+        return;
+    }
+    ctx = ingenic_hold_context(errp);
+    if (!ctx) {
+        return;
+    }
+    s->timer = aio_timer_new(ctx, QEMU_CLOCK_VIRTUAL, SCALE_NS, ipu_due, s);
+    s->due_bh = aio_bh_new(ctx, ipu_due_bh, s);
+    qdev_add_vm_change_state_handler(dev, ipu_vm_change, NULL, s);
 }
 
 static void ipu_init(Object *obj)
