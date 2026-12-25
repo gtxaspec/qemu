@@ -64,6 +64,7 @@ struct IngenicPdmaState {
     bool busy, again;
     bool kicked;                /* the BH has work for the channels */
     bool reading;               /* a move is reading a fixed address ... */
+    bool writing;               /* ... or writing one ... */
     uint32_t read_pos, read_len;    /* ... at this byte of this many, */
     uint32_t read_port;             /* in accesses of this many bytes */
 };
@@ -74,6 +75,9 @@ struct IngenicPdmaState {
  */
 bool ingenic_pdma_burst_pos(IngenicPdmaState *s, uint32_t *pos,
                             uint32_t *len, uint32_t *port);
+
+/* The same for the access now writing a fixed address: its byte in the burst */
+bool ingenic_pdma_write_pos(IngenicPdmaState *s, uint32_t *pos);
 
 /*
  * Serve the requests raised since the channels last ran, now instead of

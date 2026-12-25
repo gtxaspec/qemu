@@ -8,6 +8,7 @@
 #define HW_MISC_INGENIC_AES_H
 
 #include "hw/core/sysbus.h"
+#include "hw/dma/ingenic-pdma.h"
 #include "qom/object.h"
 #include "crypto/aes.h"
 
@@ -19,10 +20,21 @@ struct IngenicAesState {
 
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq dreq[2];               /* T33: source, destination segment */
+    IngenicPdmaState *pdma;
 
     uint32_t ascr, assr, asintm;
     uint32_t sa, da, tc;            /* T33: tc is ASBNUM */
     uint32_t stc, dtc;              /* T33 only */
+
+    /* T33: the DMA under way, which the PDMA may feed segment by segment */
+    bool dma;
+    uint32_t blocks;                /* left to do */
+    uint32_t src, src_left;         /* where it reads, words left there */
+    uint32_t dst, dst_left;
+    uint8_t blk[16];                /* the block being gathered or put out */
+    uint32_t blk_in, blk_out;       /* bytes of it read, still to write */
+
     uint32_t key[8], iv[4], di[4], dout[4];
     uint32_t key_n, iv_n, di_n, do_rd, do_n, do_last;
     uint8_t chain[16];

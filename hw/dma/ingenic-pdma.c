@@ -208,6 +208,7 @@ static bool pdma_access(IngenicPdmaState *s, uint32_t *addr, bool inc,
         return r == MEMTX_OK;
     }
     s->reading = !write;
+    s->writing = write;
     s->read_len = len;
     s->read_port = port;
     for (uint32_t i = 0; i < len && r == MEMTX_OK; i += port) {
@@ -217,6 +218,7 @@ static bool pdma_access(IngenicPdmaState *s, uint32_t *addr, bool inc,
                              MIN(port, len - i), write);
     }
     s->reading = false;
+    s->writing = false;
     return r == MEMTX_OK;
 }
 
@@ -230,6 +232,12 @@ bool ingenic_pdma_burst_pos(IngenicPdmaState *s, uint32_t *pos,
     *len = s->read_len;
     *port = s->read_port;
     return true;
+}
+
+bool ingenic_pdma_write_pos(IngenicPdmaState *s, uint32_t *pos)
+{
+    *pos = s->read_pos;
+    return s->writing;
 }
 
 static bool pdma_move(IngenicPdmaState *s, int n, uint32_t len)

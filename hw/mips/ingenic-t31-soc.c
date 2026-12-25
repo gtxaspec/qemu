@@ -3120,6 +3120,8 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
         qdev_prop_set_bit(DEVICE(&s->aes), "edin", fam & (FAM_T32 | FAM_T33));
         qdev_prop_set_bit(DEVICE(&s->aes), "edout", fam & FAM_T33);
         qdev_prop_set_bit(DEVICE(&s->aes), "t33", fam & FAM_T33);
+        object_property_set_link(OBJECT(&s->aes), "pdma", OBJECT(&s->pdma),
+                                 &error_abort);
         sysbus_realize(SYS_BUS_DEVICE(&s->aes), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(&s->aes), 0,
                         s->memmap[INGENIC_T31_DEV_AES]);
@@ -3222,7 +3224,9 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
      * DMA requests as the PDMA numbers them: SSI0 TX/RX 0x16/0x17, SSI1
      * 0x18/0x19, I2Cn 0x24 + 2n/0x25 + 2n, DES 0x2e/0x2f. The PDMA tells
      * each SSI when a channel serves it. The SADC's 0x09 never rises on a
-     * T31X, single or repeated conversions alike.
+     * T31X, single or repeated conversions alike. The T33's AES asks for its
+     * source and destination segments on 0x20/0x21, by the vendor kernel's
+     * names for them.
      */
     for (i = 0; i < ARRAY_SIZE(s->i2c); i++) {
         for (int d = 0; d < INGENIC_I2C_NR_DREQ; d++) {
@@ -3244,6 +3248,10 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     for (int d = 0; d < 2; d++) {
         qdev_connect_gpio_out_named(DEVICE(&s->des), "dreq", d,
             qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq", 0x2e + d));
+        if (ingenic_t31_family_bit(s->harb0_cpuid) & FAM_T33) {
+            qdev_connect_gpio_out_named(DEVICE(&s->aes), "dreq", d,
+                qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq", 0x20 + d));
+        }
     }
 
     /* Unimplemented device stubs */

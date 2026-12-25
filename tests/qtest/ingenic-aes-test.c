@@ -27,6 +27,9 @@
 #define AES_BASE        0x13430000
 #define SRC             0x00100000
 #define DST             0x00200000
+#define SEG_SRC         0x00300000
+#define SEG_DST         0x00301000
+#define PDMA            0x13420000
 
 #define ASCR            0x00
 #define ASSR            0x04
@@ -365,6 +368,86 @@ static void t33_vendor_cbc(const AesPart *p)
     qtest_quit(a.qts);
 }
 
+/*
+ * The T33 SDK driver's scatter-gather path: two PDMA channels feed ASSA and
+ * ASDA from tables of segments, an address and a count of words each, on
+ * requests 0x20 and 0x21. The segments cut the blocks at different places.
+ */
+static void t33_segments(const AesPart *p)
+{
+    static const uint32_t src[][2] = {
+        { SRC, 5 }, { SRC + 0x1000, 3 }, { SRC + 0x2000, 0 },
+        { SRC + 0x3000, 8 },
+    };
+    static const uint32_t dst[][2] = {
+        { DST, 1 }, { DST + 0x1000, 14 }, { DST + 0x2000, 1 },
+    };
+    Aes a = { .p = p };
+    const AesVec *v = &vecs[6];
+    uint8_t pt[64], ct[64], buf[64];
+    size_t n = unhex(v->pt, pt), at = 0;
+
+    g_assert_cmpuint(n, ==, 64);
+    unhex(v->ct, ct);
+    a.qts = qtest_initf("-machine %s", p->machine);
+    aes_reg_init(&a);
+
+    /* A run by the count registers first: they must not serve the next */
+    wr(&a, ASCR, ASCR_CLR | ASCR_EN);
+    wr(&a, ASCR, ASCR_EN | ASCR_DMAE);
+    wr(&a, 0x10, 4);
+    wr(&a, 0x18, 4);
+    wr(&a, 0x1c, 1);
+    ascr_or(&a, ASCR_DMAS);
+    g_assert_cmphex(rd(&a, ASSR) & a.dmad, ==, a.dmad);
+    ssr_clear(&a, ~0u);
+
+    wr(&a, ASCR, ASCR_CLR | ASCR_EN);
+    wr(&a, ASCR, ASCR_EN | ASCR_DMAE | ASCR_CBC | keyl(v) | ASCR_EDIN |
+                 ASCR_EDOUT);
+    load_key_iv(&a, v);
+    for (int i = 0; i < ARRAY_SIZE(src); i++) {
+        qtest_memwrite(a.qts, src[i][0], pt + at, src[i][1] * 4);
+        qtest_writel(a.qts, SEG_SRC + 8 * i, src[i][0]);
+        qtest_writel(a.qts, SEG_SRC + 8 * i + 4, src[i][1]);
+        at += src[i][1] * 4;
+    }
+    for (int i = 0; i < ARRAY_SIZE(dst); i++) {
+        qtest_writel(a.qts, SEG_DST + 8 * i, dst[i][0]);
+        qtest_writel(a.qts, SEG_DST + 8 * i + 4, dst[i][1]);
+    }
+    qtest_memset(a.qts, DST, 0, 0x3000);
+    wr(&a, 0x1c, n / 16);
+    ascr_or(&a, ASCR_DMAS);
+    g_assert_cmphex(rd(&a, ASSR), ==, 0);
+
+    qtest_writel(a.qts, PDMA + 0x1000, 1);
+    for (int c = 0; c < 2; c++) {
+        uint32_t ch = PDMA + 0x20 * c;
+
+        qtest_writel(a.qts, ch + 0x00, c ? SEG_DST : SEG_SRC);
+        qtest_writel(a.qts, ch + 0x04, AES_BASE + (c ? a.asda : ASSA));
+        qtest_writel(a.qts, ch + 0x08, c ? sizeof(dst) : sizeof(src));
+        qtest_writel(a.qts, ch + 0x0c, 0x20 + c);
+        /* SAI, 8 bytes a request, 32-bit ports */
+        qtest_writel(a.qts, ch + 0x14, BIT(23) | 5 << 16 | 7 << 8);
+        qtest_writel(a.qts, ch + 0x10, BIT(31) | BIT(0));
+    }
+    for (int c = 0; c < 2; c++) {
+        g_assert_cmphex(qtest_readl(a.qts, PDMA + 0x20 * c + 0x10) & BIT(3),
+                        ==, BIT(3));
+    }
+    g_assert_cmphex(rd(&a, ASSR) & a.dmad, ==, a.dmad);
+    at = 0;
+    for (int i = 0; i < ARRAY_SIZE(dst); i++) {
+        qtest_memread(a.qts, dst[i][0], buf + at, dst[i][1] * 4);
+        g_assert_cmphex(qtest_readl(a.qts, dst[i][0] + dst[i][1] * 4), ==, 0);
+        at += dst[i][1] * 4;
+    }
+    expect(p, v, "segments", buf, ct, n);
+    qtest_quit(a.qts);
+}
+
 static void test_part(const void *data)
 {
     const AesPart *p = data;
@@ -409,6 +492,7 @@ static void test_part(const void *data)
     qtest_quit(a.qts);
     if (p->t33) {
         t33_vendor_cbc(p);
+        t33_segments(p);
     }
 }
 

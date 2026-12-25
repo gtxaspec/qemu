@@ -25,7 +25,12 @@
  * The T33 layout (the "t33" property) follows its vendor driver and U-Boot
  * and is not checked against silicon: the data registers move up and the
  * DMA count becomes ASBNUM blocks, ASSR/ASINTM lose KEYD (AESD is bit 0,
- * DMAD bit 1).
+ * DMAD bit 1). ASSTC and ASDTC count the words of a source and a
+ * destination segment. With blocks left and a segment used up the engine
+ * raises a DMA request, "dreq" 0 for the source and 1 for the destination.
+ * The driver's scatter-gather path answers each with an 8-byte PDMA burst
+ * to the fixed address of ASSA or ASDA: the segment's address, then its
+ * count, which lands in the register after it.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -205,6 +210,102 @@ static void aes_dma(IngenicAesState *s)
     s->assr |= aes_dmad(s) | aes_aesd(s);
 }
 
+static uint32_t aes_seg_bytes(uint32_t words, uint32_t max)
+{
+    return words < max / 4 ? words * 4 : max;
+}
+
+/* The T33's DMA: on until it is done or needs its next segment */
+static void aes_t33_dma(IngenicAesState *s)
+{
+    AddressSpace *as = &address_space_memory;
+
+    while (s->dma) {
+        uint32_t n;
+
+        if (s->blk_out) {
+            n = aes_seg_bytes(s->dst_left, s->blk_out);
+            if (!n) {
+                break;
+            }
+            address_space_write(as, s->dst, MEMTXATTRS_UNSPECIFIED,
+                                s->blk + 16 - s->blk_out, n);
+            s->dst += n;
+            s->dst_left -= n / 4;
+            s->blk_out -= n;
+        } else if (!s->blocks) {
+            s->dma = false;
+            s->assr |= aes_dmad(s) | aes_aesd(s);
+        } else {
+            n = aes_seg_bytes(s->src_left, 16 - s->blk_in);
+            if (!n) {
+                break;
+            }
+            address_space_read(as, s->src, MEMTXATTRS_UNSPECIFIED,
+                               s->blk + s->blk_in, n);
+            s->src += n;
+            s->src_left -= n / 4;
+            s->blk_in += n;
+            if (s->blk_in == 16) {
+                aes_swap_words(s->blk, !(s->ascr & ASCR_EDIN));
+                aes_block(s, s->blk, s->blk);
+                aes_swap_words(s->blk, !(s->ascr & ASCR_EDOUT));
+                s->blk_in = 0;
+                s->blk_out = 16;
+                s->blocks--;
+            }
+        }
+    }
+    qemu_set_irq(s->dreq[0], s->dma && !s->blk_out && !s->src_left);
+    qemu_set_irq(s->dreq[1], s->dma && s->blk_out && !s->dst_left);
+}
+
+static void aes_t33_dma_start(IngenicAesState *s)
+{
+    s->dma = true;
+    s->blocks = s->tc;
+    if (s->blocks > AES_DMA_MAX) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-aes: %u blocks cut to %u\n",
+                      s->blocks, AES_DMA_MAX);
+        s->blocks = AES_DMA_MAX;
+    }
+    s->src = s->sa;
+    s->dst = s->da;
+    s->blk_in = s->blk_out = 0;
+    aes_t33_dma(s);
+}
+
+static void aes_t33_dma_stop(IngenicAesState *s)
+{
+    s->dma = false;
+    s->src_left = s->dst_left = 0;
+    s->blk_in = s->blk_out = 0;
+    aes_t33_dma(s);
+}
+
+static void aes_write_stc(IngenicAesState *s, uint32_t v)
+{
+    s->stc = s->src_left = v;
+    s->src = s->sa;
+    aes_t33_dma(s);
+}
+
+static void aes_write_dtc(IngenicAesState *s, uint32_t v)
+{
+    s->dtc = s->dst_left = v;
+    s->dst = s->da;
+    aes_t33_dma(s);
+}
+
+/* The second word of a PDMA burst to a segment's address is its count */
+static bool aes_seg_count(IngenicAesState *s)
+{
+    uint32_t pos;
+
+    return s->t33 && s->pdma && ingenic_pdma_write_pos(s->pdma, &pos) &&
+           pos == 4;
+}
+
 static void aes_clear(IngenicAesState *s)
 {
     s->key_n = s->iv_n = s->di_n = 0;
@@ -233,6 +334,7 @@ static void aes_write_ascr(IngenicAesState *s, uint32_t v)
     s->ascr = v & mask;
     if (v & ASCR_CLR) {
         aes_clear(s);
+        aes_t33_dma_stop(s);
     }
     if (!(s->ascr & ASCR_EN)) {
         return;
@@ -250,7 +352,11 @@ static void aes_write_ascr(IngenicAesState *s, uint32_t v)
         aes_pio(s);
     }
     if ((v & ASCR_DMAS) && (s->ascr & ASCR_DMAE)) {
-        aes_dma(s);
+        if (s->t33) {
+            aes_t33_dma_start(s);
+        } else {
+            aes_dma(s);
+        }
     }
 }
 
@@ -309,19 +415,27 @@ static void ingenic_aes_write(void *opaque, hwaddr offset, uint64_t value,
         s->asintm = v & aes_sr_mask(s);
         break;
     case R_ASSA:
-        s->sa = v;
+        if (aes_seg_count(s)) {
+            aes_write_stc(s, v);
+        } else {
+            s->sa = v;
+        }
         break;
     case R_ASDA:
-        s->da = v;
+        if (aes_seg_count(s)) {
+            aes_write_dtc(s, v);
+        } else {
+            s->da = v;
+        }
         break;
     case R_ASTC:
         s->tc = v;
         break;
     case R_ASSTC:
-        s->stc = v;
+        aes_write_stc(s, v);
         break;
     case R_ASDTC:
-        s->dtc = v;
+        aes_write_dtc(s, v);
         break;
     case R_ASDI:
         s->di[s->di_n++ % 4] = v;
@@ -356,6 +470,9 @@ static void ingenic_aes_reset_hold(Object *obj, ResetType type)
     s->ascr = ASCR_RESET;
     s->assr = s->asintm = 0;
     s->sa = s->da = s->tc = s->stc = s->dtc = 0;
+    s->dma = false;
+    s->blocks = s->src = s->src_left = s->dst = s->dst_left = 0;
+    s->blk_in = s->blk_out = 0;
     memset(s->key, 0, sizeof(s->key));
     memset(s->di, 0, sizeof(s->di));
     memset(s->dout, 0, sizeof(s->dout));
@@ -368,7 +485,10 @@ static void ingenic_aes_reset_hold(Object *obj, ResetType type)
 
 static void ingenic_aes_reset_exit(Object *obj, ResetType type)
 {
-    aes_update(INGENIC_AES(obj));
+    IngenicAesState *s = INGENIC_AES(obj);
+
+    aes_update(s);
+    aes_t33_dma(s);
 }
 
 static void ingenic_aes_init(Object *obj)
@@ -379,6 +499,18 @@ static void ingenic_aes_init(Object *obj)
                           TYPE_INGENIC_AES, AES_IOSIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), s->dreq, "dreq", 2);
+}
+
+static int ingenic_aes_pre_load(void *opaque)
+{
+    IngenicAesState *s = opaque;
+
+    /* Without the subsection the counts, if unused yet, are the registers' */
+    s->dma = false;
+    s->src_left = s->dst_left = UINT32_MAX;
+    s->blk_in = s->blk_out = 0;
+    return 0;
 }
 
 static int ingenic_aes_post_load(void *opaque, int version_id)
@@ -390,13 +522,54 @@ static int ingenic_aes_post_load(void *opaque, int version_id)
     }
     AES_set_encrypt_key(s->ukey, s->ukey_bits, &s->ekey);
     AES_set_decrypt_key(s->ukey, s->ukey_bits, &s->dkey);
+    if (s->src_left == UINT32_MAX && s->dst_left == UINT32_MAX) {
+        s->src_left = s->stc;
+        s->dst_left = s->dtc;
+    }
     return 0;
 }
+
+static bool aes_t33_dma_needed(void *opaque)
+{
+    IngenicAesState *s = opaque;
+
+    return s->t33 && (s->dma || s->src_left != s->stc ||
+                      s->dst_left != s->dtc);
+}
+
+static int aes_t33_dma_post_load(void *opaque, int version_id)
+{
+    IngenicAesState *s = opaque;
+
+    return s->blk_in >= 16 || s->blk_out > 16 || s->blk_in % 4 ||
+           s->blk_out % 4 ? -EINVAL : 0;
+}
+
+static const VMStateDescription vmstate_aes_t33_dma = {
+    .name = TYPE_INGENIC_AES "/t33-dma",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = aes_t33_dma_needed,
+    .post_load = aes_t33_dma_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(dma, IngenicAesState),
+        VMSTATE_UINT32(blocks, IngenicAesState),
+        VMSTATE_UINT32(src, IngenicAesState),
+        VMSTATE_UINT32(src_left, IngenicAesState),
+        VMSTATE_UINT32(dst, IngenicAesState),
+        VMSTATE_UINT32(dst_left, IngenicAesState),
+        VMSTATE_UINT8_ARRAY(blk, IngenicAesState, 16),
+        VMSTATE_UINT32(blk_in, IngenicAesState),
+        VMSTATE_UINT32(blk_out, IngenicAesState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ingenic_aes = {
     .name = TYPE_INGENIC_AES,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = ingenic_aes_pre_load,
     .post_load = ingenic_aes_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ascr, IngenicAesState),
@@ -421,6 +594,10 @@ static const VMStateDescription vmstate_ingenic_aes = {
         VMSTATE_UINT8_ARRAY(ukey, IngenicAesState, 32),
         VMSTATE_UINT32(ukey_bits, IngenicAesState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_aes_t33_dma,
+        NULL
     }
 };
 
@@ -428,6 +605,8 @@ static const Property ingenic_aes_props[] = {
     DEFINE_PROP_BOOL("edin", IngenicAesState, edin, false),
     DEFINE_PROP_BOOL("edout", IngenicAesState, edout, false),
     DEFINE_PROP_BOOL("t33", IngenicAesState, t33, false),
+    DEFINE_PROP_LINK("pdma", IngenicAesState, pdma, TYPE_INGENIC_PDMA,
+                     IngenicPdmaState *),
 };
 
 static void ingenic_aes_class_init(ObjectClass *oc, const void *data)
