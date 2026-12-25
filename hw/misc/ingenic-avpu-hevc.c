@@ -4223,11 +4223,15 @@ static void hevc_code_ctb(HevcEnc *e, uint32_t i, uint32_t j)
 /* a row's count, a cache line to itself: its thread writes it as others read */
 typedef struct HevcProgress {
     int made;
-    char pad[60];
+    int want;                   /* what the first sleeper waits for, or 0 */
+    char pad[56];
 } HevcProgress;
 
 /* CTBs a row goes on for between looks at the row above */
 #define HEVC_WAVE_BATCH 2
+
+/* Sleepers wake with those of other rows a multiple of this apart */
+#define HEVC_WAVE_CONDS 8
 
 typedef struct HevcWave {
     HevcEnc *e;
@@ -4237,9 +4241,8 @@ typedef struct HevcWave {
     uint8_t (*state)[CTX_COUNT];    /* each row's contexts after its 2nd CTB */
     HevcArena *arena;           /* what each row's candidates leave */
     int next_row;               /* the next row for a thread to take */
-    int waiting;                /* threads in hevc_wave_wait() */
     QemuMutex lock;
-    QemuCond cond;
+    QemuCond cond[HEVC_WAVE_CONDS];
     int max_helpers, helpers;   /* helpers in, under hevc_pool.lock */
     uint32_t next_ctb;          /* the entropy coder's, by its thread alone */
     /* how the entropy coder takes a CTB */
@@ -4256,30 +4259,44 @@ static struct {
 
 static void hevc_wave_wait(HevcWave *w, uint32_t row, int need)
 {
-    /* a CTB takes a microsecond or two: most waits are over before a sleep */
+    HevcProgress *p = &w->progress[row];
+
+    /* most waits are over before a sleep */
     for (int spin = 0; spin < 2000; spin++) {
-        if (qatomic_load_acquire(&w->progress[row].made) >= need) {
+        if (qatomic_load_acquire(&p->made) >= need) {
             return;
         }
         cpu_relax();
     }
-    qatomic_inc(&w->waiting);
     qemu_mutex_lock(&w->lock);
-    while (qatomic_load_acquire(&w->progress[row].made) < need) {
-        qemu_cond_wait(&w->cond, &w->lock);
+    for (;;) {
+        int want = p->want;
+
+        if (!want || want > need) {
+            qatomic_set(&p->want, need);
+        }
+        /* pairs with hevc_wave_publish()'s: no wakeup is lost */
+        smp_mb();
+        if (qatomic_load_acquire(&p->made) >= need) {
+            break;
+        }
+        qemu_cond_wait(&w->cond[row % HEVC_WAVE_CONDS], &w->lock);
     }
     qemu_mutex_unlock(&w->lock);
-    qatomic_dec(&w->waiting);
 }
 
 static void hevc_wave_publish(HevcWave *w, uint32_t row, int made)
 {
-    qatomic_store_release(&w->progress[row].made, made);
-    /* pairs with the increment in hevc_wave_wait(): no wakeup is lost */
+    HevcProgress *p = &w->progress[row];
+    int want;
+
+    qatomic_store_release(&p->made, made);
     smp_mb();
-    if (qatomic_read(&w->waiting)) {
+    want = qatomic_read(&p->want);
+    if (want && want <= made) {
         qemu_mutex_lock(&w->lock);
-        qemu_cond_broadcast(&w->cond);
+        qatomic_set(&p->want, 0);
+        qemu_cond_broadcast(&w->cond[row % HEVC_WAVE_CONDS]);
         qemu_mutex_unlock(&w->lock);
     }
 }
@@ -4512,7 +4529,9 @@ static void hevc_pool_join(HevcWave *w)
         g_once_init_leave(&once, 1);
     }
     qemu_mutex_init(&w->lock);
-    qemu_cond_init(&w->cond);
+    for (int i = 0; i < HEVC_WAVE_CONDS; i++) {
+        qemu_cond_init(&w->cond[i]);
+    }
 
     qemu_mutex_lock(&hevc_pool.lock);
     while (hevc_pool.threads < w->max_helpers) {
@@ -4537,7 +4556,9 @@ static void hevc_pool_leave(HevcWave *w)
         qemu_cond_wait(&hevc_pool.cond, &hevc_pool.lock);
     }
     qemu_mutex_unlock(&hevc_pool.lock);
-    qemu_cond_destroy(&w->cond);
+    for (int i = 0; i < HEVC_WAVE_CONDS; i++) {
+        qemu_cond_destroy(&w->cond[i]);
+    }
     qemu_mutex_destroy(&w->lock);
 }
 
