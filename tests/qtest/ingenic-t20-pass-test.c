@@ -8,6 +8,10 @@
  * the test takes back before the next frame. Pictures, statistics and
  * Temper's frame are the same to the byte, and the poked settings read back.
  *
+ * And no frame with the ISP's clock gated, which is all tx-isp does as it
+ * closes, nor after the CPM reset it until its VIC is started again: Temper's
+ * store may be another's by then.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -18,6 +22,9 @@
 #include "qobject/qdict.h"
 
 #define CPM_CLKGR0      0x10000020
+#define CPM_SRBC        0x100000c4
+#define ISP_GATE        (1u << 23)
+#define ISP_RESET       (1u << 22)
 #define CORE            0x13380000
 #define FR              (CORE + 0xb00)
 #define DS1             (CORE + 0xc00)
@@ -304,6 +311,84 @@ static void test_pass(const void *data)
     }
 }
 
+/* Whether Temper writes its store in three frames' time */
+static bool temper_writes(QTestState *qts)
+{
+    qtest_memset(qts, TEMPER, 0xa5, W * H * 4);
+    for (unsigned i = 0; i < 30; i++) {
+        qtest_clock_step(qts, FRAME_NS / 10);
+    }
+    for (unsigned y = 0; y < H; y += 8) {
+        if (qtest_readl(qts, TEMPER + y * W * 4) != 0xa5a5a5a5) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Saved, and loaded by another QEMU */
+static QTestState *moved(QTestState *qts, const char *args)
+{
+    g_autofree char *path = g_strdup_printf("%s/t20-XXXXXX", g_get_tmp_dir());
+    g_autofree char *uri = NULL, *in = NULL;
+    int64_t now = qtest_clock_step(qts, 1);
+    int fd = g_mkstemp(path);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    in = g_strdup_printf("%s -incoming defer", args);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    qtest_qmp_eventwait(qts, "STOP");
+    qtest_quit(qts);
+    qts = qtest_init(in);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming', "
+                             "'arguments': { 'uri': %s } }", uri);
+    qtest_qmp_eventwait(qts, "RESUME");
+    qtest_clock_set(qts, now);
+    unlink(path);
+    return qts;
+}
+
+static void test_stop(const void *data)
+{
+    const Part *p = data;
+    g_autofree char *args = g_strdup_printf("-machine %s -device image-sensor,"
+                                            "model=jxf23,bus=i2c0,fps=30",
+                                            p->machine);
+    QTestState *qts = qtest_init(args);
+
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    qtest_writel(qts, CORE + 0x10, W);
+    qtest_writel(qts, CORE + 0x14, H);
+    qtest_writel(qts, CORE + 0xa18, TEMPER);
+    qtest_writel(qts, CORE + 0xa1c, TEMPER);
+    qtest_writel(qts, CORE + 0xa24, W * 4);
+    qtest_writel(qts, CORE + 0xa28, 1);
+    qtest_writel(qts, CORE + 0x2cc, 2);
+    qtest_writel(qts, CORE + 0x2c0, 0x83);
+    qtest_writel(qts, CORE + 0x2c4, 100);
+    qtest_writel(qts, CORE + 0x40, 0x137cf3fe);
+    g_assert_false(temper_writes(qts));
+    qtest_writel(qts, p->vic, 1);
+    g_assert_true(temper_writes(qts));
+    qts = moved(qts, args);
+    g_assert_true(temper_writes(qts));
+    qtest_writel(qts, CPM_CLKGR0, ISP_GATE);
+    g_assert_false(temper_writes(qts));
+    qts = moved(qts, args);
+    g_assert_false(temper_writes(qts));
+    qtest_writel(qts, CPM_CLKGR0, 0);
+    g_assert_true(temper_writes(qts));
+    qtest_writel(qts, CPM_SRBC, ISP_RESET);
+    qtest_writel(qts, CPM_SRBC, 0);
+    g_assert_false(temper_writes(qts));
+    qtest_writel(qts, p->vic, 1);
+    g_assert_true(temper_writes(qts));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -311,7 +396,11 @@ int main(int argc, char **argv)
         g_autofree char *path = g_strdup_printf("ingenic-t20-pass/%s",
                                                 parts[i].name);
 
+        g_autofree char *stop = g_strdup_printf("ingenic-t20-pass/%s-stop",
+                                                parts[i].name);
+
         qtest_add_data_func(path, &parts[i], test_pass);
+        qtest_add_data_func(stop, &parts[i], test_stop);
     }
     return g_test_run();
 }

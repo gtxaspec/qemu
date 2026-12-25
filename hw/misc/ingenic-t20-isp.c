@@ -2319,7 +2319,7 @@ static void t20_isp_frame(IngenicT20IspState *s, bool unlock)
     ImageSensorState *sensor = image_sensor_find(0);
     int64_t half, began, now, next;
 
-    if (!s->running || !sensor) {
+    if (!s->running || s->gated || !sensor) {
         return;
     }
     if (INGENIC_T20_ISP_GET_CLASS(s)->line_buffer) {
@@ -2482,11 +2482,52 @@ static bool t20_isp_clock_over(IngenicT20IspState *s, hwaddr off, bool write)
     return false;
 }
 
+/* No frame is under way or due any more */
+static void t20_isp_frames_end(IngenicT20IspState *s)
+{
+    s->mid_frame = false;
+    s->step = 0;
+    s->keep_acc = 0;
+    s->frame_due = false;
+    timer_del(s->frame_timer);
+}
+
+/*
+ * The ISP's clock, which tx-isp gates at the last close and with nothing
+ * else: a T30's Temper would go on writing its frame store, given back since.
+ * That the gate stands the frames still is as measured on the T21 to T40
+ * (ingenic-isp.c), not on these parts. A frame at its work ends first.
+ */
 static void t20_isp_clock(void *opaque, int n, int level)
 {
     IngenicT20IspState *s = opaque;
 
+    if (s->gated == !level) {
+        return;
+    }
+    t20_isp_wait(s);
     s->gated = !level;
+    trace_ingenic_t20_isp_vic(level ? "clock on" : "clock off");
+    if (s->gated) {
+        t20_isp_frames_end(s);
+    } else if (s->running) {
+        timer_mod(s->frame_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
+/*
+ * The CPM's reset of the ISP, before tx-isp sets it up anew: the VIC stops.
+ * What the registers read after it is not known, and they stay
+ */
+static void t20_isp_soft_reset(void *opaque, int n, int level)
+{
+    IngenicT20IspState *s = opaque;
+
+    if (level) {
+        t20_isp_wait(s);
+        s->running = false;
+        t20_isp_frames_end(s);
+    }
 }
 
 static uint64_t ingenic_t20_isp_read(void *opaque, hwaddr off, unsigned size)
@@ -2563,16 +2604,15 @@ static void ingenic_t20_isp_write(void *opaque, hwaddr off, uint64_t value,
                 trace_ingenic_t20_isp_vic("stop");
             }
             s->running = false;
-            s->mid_frame = false;
-            s->step = 0;
-            s->keep_acc = 0;
-            s->frame_due = false;
-            timer_del(s->frame_timer);
+            t20_isp_frames_end(s);
         } else if (v & VIC_START && !s->running) {
             trace_ingenic_t20_isp_vic(image_sensor_find(0) ? "start"
                                       : "start, no sensor");
             s->running = true;
-            timer_mod(s->frame_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            if (!s->gated) {
+                timer_mod(s->frame_timer,
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
         }
         return;
     }
@@ -2658,6 +2698,7 @@ static void ingenic_t20_isp_init(Object *obj)
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), t20_isp_clock, "clock", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), t20_isp_soft_reset, "reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_start, "frame-start", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame-out", 1);
     s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, t20_isp_frame_due, s);
@@ -2709,8 +2750,28 @@ static int t20_isp_pre_load(void *opaque)
     s->step = 0;
     s->frame_at = 0;
     s->end_at = 0;
+    /* the CPM does not set its line again; the older releases ran on, gated */
+    s->gated = false;
     return 0;
 }
+
+static bool t20_isp_gated_needed(void *opaque)
+{
+    IngenicT20IspState *s = opaque;
+
+    return s->gated;
+}
+
+static const VMStateDescription vmstate_t20_isp_gated = {
+    .name = TYPE_INGENIC_T20_ISP "/gated",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = t20_isp_gated_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(gated, IngenicT20IspState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 /* An older release's T30 in mid-frame had all of its end to come */
 static int t20_isp_post_load(void *opaque, int version_id)
@@ -2752,6 +2813,7 @@ static const VMStateDescription vmstate_ingenic_t20_isp = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_t30_isp_step,
+        &vmstate_t20_isp_gated,
         NULL
     }
 };
