@@ -6,7 +6,8 @@
  * GPIO masks, the OS timer's enables and compare must read back the same
  * there. qtest's virtual clock starts at 0 in each QEMU, so the counts are
  * left to the boots of the regression's snap suite. A program run under TCG
- * is moved the same way, too, to find the CPU's state whole.
+ * is moved the same way, too, to find the CPU's state whole, and a T33 with
+ * jobs under way in its AES engine, SPI slave and ISP's LDC.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -175,10 +176,93 @@ static void test_delay_slot(void)
     unlink(img);
 }
 
+#define T33_AES         0x13430000
+#define T33_SSLV        0x10044000
+#define T33_ISP_LDC     0x13327000
+#define T33_SRC         0x00100000
+#define T33_DST         0x00200000
+
+/*
+ * An AES DMA that waits for its next source segment, words in the slave's
+ * TX FIFO and an LDC rotation not yet done all end right once moved
+ */
+static void test_t33_jobs(void)
+{
+    static const uint8_t want[16] = {       /* AES-128 of zeros, key 0 */
+        0x66, 0xe9, 0x4b, 0xd4, 0xef, 0x8a, 0x2c, 0x3b,
+        0x88, 0x4c, 0xfa, 0x59, 0xca, 0x34, 0x2b, 0x2e,
+    };
+    g_autofree char *path = g_strdup_printf("%s/ingenic-migrate-%d.state",
+                                            g_get_tmp_dir(), getpid());
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    QTestState *src = qtest_init("-machine ingenic-t33"), *dst;
+    uint8_t out[32];
+
+    qtest_writel(src, 0x10000020, 0);                   /* CLKGR0 */
+    qtest_memset(src, T33_SRC, 0, 0x2000);
+    qtest_writel(src, T33_AES + 0x00, 1 << 10 | 1);     /* CLR */
+    qtest_writel(src, T33_AES + 0x00, 3 << 12 | 1 << 8 | 1);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(src, T33_AES + 0x28, 0);
+    }
+    qtest_writel(src, T33_AES + 0x00, 3 << 12 | 1 << 8 | 1 << 2 | 1);
+    qtest_writel(src, T33_AES + 0x0c, T33_SRC);
+    qtest_writel(src, T33_AES + 0x10, 6);
+    qtest_writel(src, T33_AES + 0x14, T33_DST);
+    qtest_writel(src, T33_AES + 0x18, 8);
+    qtest_writel(src, T33_AES + 0x1c, 2);
+    qtest_writel(src, T33_AES + 0x00, 3 << 12 | 1 << 9 | 1 << 8 | 1);
+    g_assert_cmphex(qtest_readl(src, T33_AES + 0x04), ==, 0);
+
+    qtest_writel(src, T33_SSLV + 0x00, 10 << 7);        /* reset */
+    qtest_writel(src, T33_SSLV + 0x18, 5);
+    qtest_writel(src, T33_SSLV + 0x10, 0x1234);
+    qtest_writel(src, T33_SSLV + 0x10, 0x5678);
+
+    qtest_writel(src, T33_ISP_LDC + 0x40, 2);           /* rotation, by 0 */
+    qtest_writel(src, T33_ISP_LDC + 0x44, 32 << 16 | 32);
+    qtest_writel(src, T33_ISP_LDC + 0x48, 32 << 16 | 32);
+    for (int i = 0; i < 4; i++) {
+        qtest_writel(src, T33_ISP_LDC + 0x4c + 8 * i,
+                     T33_SRC + 0x4000 + 0x1000 * i);
+        qtest_writel(src, T33_ISP_LDC + 0x50 + 8 * i, 32);
+    }
+    qtest_writel(src, T33_ISP_LDC + 0x24, 1);
+    g_assert_cmphex(qtest_readl(src, T33_ISP_LDC + 0x80), ==, 0);
+
+    qtest_qmp_assert_success(src, "{ 'execute': 'stop' }");
+    qtest_qmp_assert_success(src, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': %s } }", uri);
+    wait_status(src, "query-migrate", "active");
+    dst = qtest_initf("-machine ingenic-t33 -incoming %s", uri);
+    wait_status(dst, "query-status", "inmigrate");
+    qtest_qmp_assert_success(dst, "{ 'execute': 'cont' }");
+
+    g_assert_cmphex(qtest_readl(dst, T33_AES + 0x04), ==, 0);
+    qtest_writel(dst, T33_AES + 0x0c, T33_SRC + 0x1000);
+    qtest_writel(dst, T33_AES + 0x10, 2);
+    g_assert_cmphex(qtest_readl(dst, T33_AES + 0x04), ==, 3);
+    qtest_memread(dst, T33_DST, out, sizeof(out));
+    g_assert_cmpmem(out, 16, want, 16);
+    g_assert_cmpmem(out + 16, 16, want, 16);
+
+    g_assert_cmphex(qtest_readl(dst, T33_SSLV + 0x1c), ==, 0x027e0080);
+    g_assert_cmphex(qtest_readl(dst, T33_SSLV + 0x18), ==, 3);
+
+    g_assert_cmphex(qtest_readl(dst, T33_ISP_LDC + 0x80), ==, 0);
+    qtest_clock_step(dst, 1000000);
+    g_assert_cmphex(qtest_readl(dst, T33_ISP_LDC + 0x80), ==, 1);
+
+    qtest_quit(dst);
+    qtest_quit(src);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic/migrate/delay-slot", test_delay_slot);
+    qtest_add_func("ingenic/migrate/t33-jobs", test_t33_jobs);
     for (int i = 0; i < ARRAY_SIZE(cases); i++) {
         g_autofree char *name = g_strdup_printf("ingenic/migrate/%s",
                                                 cases[i].machine + 8);
