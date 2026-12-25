@@ -1057,63 +1057,32 @@ gc4653); `bayer=rggb`, `grbg`, `gbrg` or `bggr` sets another. A real
 sensor's order moves with its own mirror and flip, which the model does
 not follow.
 
-### Still shots that say what they show
+### Text over the picture
 
-`info=on` writes over the sensor's picture, in large text on a dark box,
-what it was taken from: the vendor and the SoC of the machine, the sensor's
-model, the size the video input takes and the frame rate (`fps=`, or less
-where the registers the guest wrote to the sensor give a longer frame), the
-frame's number, the rate measured in guest time over about the last second,
-and the integration time in lines and milliseconds and the gain of that
-frame as the guest's driver set them (in WDR, the long exposure's). What is
-not known is left out: the exposure and gain of a sensor whose registers are
-not modelled, or before the guest writes them, and the measured rate for the
-first second. A pause of more than a second in the frames (or of four frame
-periods, if that is longer) is left out of that rate, which then starts
-anew; a shorter one counts. A machine whose `soc-variant` names no part
-gives its family, T31 say. The text grows with the picture, so that it can
-still be read when a 3840x2160 one is scaled to 640x360, and stays upright
-on an input whose picture is mirrored or flipped.
-
-The box is centred on the edge where the colour bars meet the grey ramp. It
-covers the middle of the lower part of the bars and of the upper part of the
-ramp, and the rest of both stays in view. With all of its lines it lies half
-over each, on rows 564 to 876 of 1080, and it starts at the same place over a
-`scene=` and whichever of its lines are there. On an input whose picture is
-upside down that edge is a third of the way down, and the box with it. The
-side of the `object=on` square towards the bars can pass behind it.
-
-A picture of 154 rows or more has room for the box there (upside down, 154
-and three times the height of the stamp, which is a 64th of the width). In a
-smaller one it moves, to stay inside the picture and below the stamp, and
-with fewer rows than the stamp's height and 104 its last ones are cut off.
-Under 368 columns the box is as wide as the picture, and its longest lines
-are cut off.
+`info=on` writes over the sensor's picture what it was taken from: the SoC,
+the sensor's model, the size the video input takes, the frame rate the
+sensor is set to (by the guest's registers, or `fps=`) and the one measured
+in guest time over the last second, the frame's number, and the integration
+time and gain the guest set for that frame (in WDR, the long exposure's).
+What is not known is left out, such as the exposure of a sensor whose
+registers are not modelled. The text grows with the picture and stands on the
+edge between the bars and the ramp, upright on a mirrored input too; in a
+picture under 368 columns or 154 rows it is moved or cut off.
 
 ```bash
 -device image-sensor,id=cam,model=gc2053,bus=i2c0,info=on
-ffmpeg -rtsp_transport tcp -i rtsp://user:pass@camera/ch0 -frames:v 1 still.png
 ```
 
-It switches while the machine runs, in the monitor:
+In the monitor `qom-set /machine/peripheral/cam info on` (or `off`) switches
+it while the machine runs. `vendor=` and `soc=` replace the names the machine
+gives; an empty one is left out.
 
-```text
-qom-set /machine/peripheral/cam info on
-qom-set /machine/peripheral/cam info off
-```
-
-The AE and AWB statistics are measured on the picture without the text, so
-the guest's exposure and white balance do not move with it. Nor do the ISP's
-AF and motion statistics on the T10, T20 and T30, and the WDR statistics on
-the T31 and T41. The other blocks that look at the picture see the text
-(elsewhere AF, and the tone mapping's and defog's statistics), and so does
-what the guest works out from its pictures, motion detection say, and
-everything that takes a raw frame, the statistics of a raw frame that the
-guest feeds back to the ISP included. A `usb-uvc-camera` with `sensor=` has
-the text in its picture, without the size, the set rate and the measured
-rate, except when the SoC's own video input takes frames from the same sensor
-device: then that input's figures are shown there too. `vendor=` and `soc=`
-give other names than the machine's; an empty one leaves the name out.
+AE and AWB measure the picture without the text, and so do the AF and motion
+statistics of the T10, T20 and T30 and the WDR statistics of the T31 and T41.
+The other statistics (AF, tone mapping, defog), raw frames and the guest's
+own motion detection see it. A `usb-uvc-camera` with `sensor=` shows it
+without the size and the rates, unless the SoC's video input takes the same
+sensor.
 
 ### Lens correction
 
