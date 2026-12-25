@@ -1,12 +1,12 @@
 /*
- * QTest testcase for the Ingenic LZMA decompressor's interrupt (T32)
+ * QTest testcase for the Ingenic LZMA decompressor's interrupt (T32, T33)
  *
  * A 227-byte payload (a repeating 16-byte pattern then a ramp, both
  * generated in the test) packed in the engine's own bit-packed format.
  * The T32's driver starts a run, sees CTRL bit 0 clear, then waits for
  * the interrupt: CTRL bit 3, acknowledged by writing CTRL with it clear
- * and kept from setting by bit 2, as on a T32LQ. A second stream reaches
- * past the engine's 32 KiB window.
+ * and kept from setting by bit 2, as on a T32LQ. The T33's lines are its
+ * driver's. A second stream reaches past the engine's 32 KiB window.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -99,9 +99,9 @@ static void run_engine(QTestState *qts, uint32_t base, int irq)
     qtest_writel(qts, base + CTRL, 0);
 }
 
-static void test_irq(void)
+static void test_irq(gconstpointer data)
 {
-    QTestState *qts = qtest_init("-machine ingenic-t32");
+    QTestState *qts = qtest_initf("-machine %s", (const char *)data);
 
     qtest_irq_intercept_in(qts, "/machine/soc/intc");
     run_engine(qts, 0x131f0000, 58);
@@ -194,7 +194,8 @@ static void test_window(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
-    qtest_add_func("ingenic/lzma-irq/t32", test_irq);
+    qtest_add_data_func("ingenic/lzma-irq/t32", "ingenic-t32", test_irq);
+    qtest_add_data_func("ingenic/lzma-irq/t33", "ingenic-t33", test_irq);
     qtest_add_func("ingenic/lzma-irq/t32-window", test_window);
     return g_test_run();
 }
