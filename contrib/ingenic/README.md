@@ -1173,11 +1173,14 @@ full queue then takes the guest 100 ms, and libimp logs `decode error!
 rv=-99` and drops frames when a stream's next picture comes before its last
 job is back.
 
-The guest's own code still runs at the host's speed, in guest time. On a
-host whose CPUs are all busy its vCPUs wait for one with the clock running,
-libimp's threads can come 40 ms late, and the -99 comes back now and then.
-With `-icount shift=1,sleep=on` as well guest time follows the guest's
-instructions, and it does not.
+The guest's own code runs at the host's speed. On a host whose CPUs are all
+busy its vCPUs wait for one, and libimp's threads would come late by the
+guest's clock. So while the decoder is in use the clock also leaves out what
+the vCPUs waited for a host CPU (from `/proc`, so on Linux hosts only): the
+guest gets slower, not late. With eight busy loops on four CPUs the 16
+windows run at a third of real time. On other hosts, or for a guest that
+does not depend on the host's load at all, `-icount shift=1,sleep=on` makes
+guest time follow the guest's instructions.
 
 The release builds have it: they link a static libavcodec and libavutil
 from FFmpeg 7.1.5, unmodified, with only the H.264 and HEVC decoders

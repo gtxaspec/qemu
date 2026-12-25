@@ -27,4 +27,11 @@ void ingenic_hold_pause(void);
 /* The machine stopped: the stop has the vCPUs now */
 void ingenic_hold_stopped(void);
 
+/*
+ * For the next 200 ms the guest's clock leaves out the time its vCPUs wait
+ * for a host CPU (on Linux hosts): for a device whose jobs the guest has to
+ * answer in time. With the BQL, and not under qtest's clock or icount.
+ */
+void ingenic_hold_cpu_waits(void);
+
 #endif

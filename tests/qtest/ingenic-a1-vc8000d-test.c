@@ -15,6 +15,8 @@
  */
 
 #include "qemu/osdep.h"
+#include <pthread.h>
+#include <sched.h>
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
@@ -725,6 +727,84 @@ static void test_thread_late(void)
     unlink(img);
 }
 
+#ifdef CONFIG_LINUX
+#define BUSY_THREADS    8
+
+static void *busy_main(void *opaque)
+{
+    bool *stop = opaque;
+
+    while (!qatomic_read(stop)) {
+    }
+    return NULL;
+}
+
+/*
+ * One host CPU for QEMU's threads and eight busy ones: the guest's clock
+ * leaves out what its cores wait for the CPU. A round takes 16 to 21 ms, and
+ * 51 to 60 with the waits counted (measured on a 2.1 GHz x86 host).
+ */
+static uint32_t busy_host_us(void)
+{
+    const unsigned rounds = 200;
+    g_autofree char *img = NULL;
+    pthread_t busy[BUSY_THREADS];
+    uint32_t cause = 0, done = 0, time;
+    cpu_set_t all, one;
+    bool stop = false;
+    QTestState *qts;
+    int cpu = 0;
+
+    g_assert(!sched_getaffinity(0, sizeof(all), &all));
+    while (!CPU_ISSET(cpu, &all)) {
+        cpu++;
+    }
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    g_assert(!sched_setaffinity(0, sizeof(one), &one));
+    qts = thread_init("x-host-delay-ms", 0, &img);
+    job_start(qts, 0x0f, PIC(640, 368, 1), 7000);
+    thread_wait(qts);
+    job_check(qts);
+    for (int i = 0; i < BUSY_THREADS; i++) {
+        g_assert(!pthread_create(&busy[i], NULL, busy_main, &stop));
+    }
+    g_assert(!sched_setaffinity(0, sizeof(all), &all));
+
+    qtest_writel(qts, MB_PA + MB_ROUNDS, rounds);
+    qtest_writel(qts, MB_PA + MB_GO, 1);
+    for (int t = 0; t < 6000 && !cause && done != rounds; t++) {
+        g_usleep(10 * 1000);
+        done = qtest_readl(qts, MB_PA + MB_DONE);
+        cause = qtest_readl(qts, MB_PA + MB_CAUSE);
+    }
+    qatomic_set(&stop, true);
+    for (int i = 0; i < BUSY_THREADS; i++) {
+        pthread_join(busy[i], NULL);
+    }
+    time = qtest_readl(qts, MB_PA + MB_TIME);
+    g_test_message("cause 0x%x, %u rounds, %u us each", cause, done,
+                   time / 24 / rounds);
+    g_assert_cmphex(cause, ==, 0);
+    g_assert_cmpuint(done, ==, rounds);
+    g_assert_cmpuint(time / 24 / rounds, >=, 497);
+    qtest_quit(qts);
+    unlink(img);
+    return time / 24 / rounds;
+}
+
+/* The best of three: other tests may have that CPU as well */
+static void test_thread_busy_host(void)
+{
+    uint32_t us = UINT32_MAX;
+
+    for (int i = 0; i < 3 && us >= 35000; i++) {
+        us = MIN(us, busy_host_us());
+    }
+    g_assert_cmpuint(us, <, 35000);
+}
+#endif
+
 /*
  * A stop with a job in flight has it done, in RAM, and the chain goes on
  * after cont; the clock runs again for the next job
@@ -791,6 +871,10 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-vc8000d/cache-stall", test_cache_stall);
     qtest_add_func("ingenic-a1-vc8000d/thread/smp", test_thread_smp);
     qtest_add_func("ingenic-a1-vc8000d/thread/late", test_thread_late);
+#ifdef CONFIG_LINUX
+    qtest_add_func("ingenic-a1-vc8000d/thread/busy-host",
+                   test_thread_busy_host);
+#endif
     qtest_add_func("ingenic-a1-vc8000d/thread/stop", test_thread_stop);
     qtest_add_func("ingenic-a1-vc8000d/thread/reset", test_thread_reset);
     return g_test_run();

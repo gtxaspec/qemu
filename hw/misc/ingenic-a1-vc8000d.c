@@ -246,6 +246,7 @@ static void vc8000d_job_start(IngenicA1Vc8000dState *s)
     }
     j = vc8000d_job_new(s);
     if (j && s->due_ctx) {
+        ingenic_hold_cpu_waits();
         s->job = j;
         qatomic_set(&s->job_done, false);
         qemu_event_reset(&s->job_event);
