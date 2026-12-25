@@ -1,5 +1,5 @@
 /*
- * Ingenic AudioSystem DMIC capture, the T32, T33 and T41's digital
+ * Ingenic AudioSystem DMIC capture, the T32, T32 Pro and T41's digital
  * microphone path to memory
  *
  * Five blocks in one 64 KiB window: a descriptor DMA (0x0000) with a FIFO

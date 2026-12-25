@@ -2709,8 +2709,10 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
      * The DMIC: the T10's at 0x10022000 (INTC source 0, no DMA request; no
      * kernel drives it, and a T10L reads its resets there, where a T20X
      * reads 0), the T30's at 0x10023000 (INTC source 40, DMA request
-     * 0x21), the T31's at 0x10034000 (12, 0x0d); the T32 and T33 have the
-     * AudioSystem's (INTC source 33).
+     * 0x21), the T31's at 0x10034000 (12, 0x0d); the T32 and T32 Pro have
+     * the AudioSystem's (INTC source 33). The T33 has none: Ingenic's list
+     * of its differences from the T32 says so, and its audio driver has no
+     * DMIC part.
      */
     {
         const T31Variant *v = (const T31Variant *)s->variant;
@@ -2736,7 +2738,7 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
                 qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq",
                                        t30 ? 0x21 : 0x0d));
         }
-        if (fam & (FAM_T32 | FAM_T33)) {
+        if (extract32(s->harb0_cpuid, 12, 16) == 0x0032) {
             sysbus_mmio_map(as_dmic, 0, 0x134d0000);
             sysbus_connect_irq(as_dmic, 0,
                                qdev_get_gpio_in(DEVICE(&s->intc), 33));

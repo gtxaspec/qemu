@@ -2058,7 +2058,7 @@ program uses the DMA calls, which the driver as shipped is built without.
 
 Every T-series SoC's audio controller (AIC) and internal codec are
 emulated, as are the A1's AIC0 and codec, and the digital microphone (DMIC)
-of the T30, T31, T32, T33, T40 and T41, so the SDK's `audio.ko` and
+of the T30, T31, T32, T32 Pro, T40 and T41 (the T33 has none), so the SDK's `audio.ko` and
 `libimp` record and play at the rate the driver sets: the codec's rate on
 the T series, 1/256 of the CPM's I2S0 clocks on the A1, whose AIC is the
 I2S master. The A1's AIC1 feeds HDMI (`hdmi_audio.ko` enables it with no
@@ -2075,8 +2075,8 @@ crossing.
 A microphone hears the audiodev's input unless its device's `mic` sets a
 test tone (`tone[:<Hz>[:<dBFS>]]`, 1 kHz at -20 dBFS by default) or a
 16-bit PCM WAV file to loop: `ingenic-aic` for the codec, `ingenic-dmic`
-for the T30, T31 and T40 DMIC, `ingenic-as-dmic` for the T32, T33 and T41
-one.
+for the T30, T31 and T40 DMIC, `ingenic-as-dmic` for the T32, T32 Pro and
+T41 one.
 
 ```bash
 qemu-system-mipsel -M ingenic-t31 ... \

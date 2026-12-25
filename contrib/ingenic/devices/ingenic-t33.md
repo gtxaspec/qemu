@@ -73,7 +73,7 @@ Memory map of the `ingenic-t33` machine, SoC type `ingenic-t31`, with the `defau
 | 0x13490000 | 8 KiB | ingenic-t31-sfc #1 | `ingenic-t31-sfc` | modelled |  |
 | 0x134b0000 | 8 KiB | ingenic-gmac | `ingenic-gmac` | modelled |  |
 | 0x134c0000 | 4 KiB | ingenic-rsa | `ingenic-rsa` | modelled |  |
-| 0x134d0000 | 64 KiB | ingenic-as-dmic | `ingenic-as-dmic` | modelled |  |
+| 0x134d0000 | 64 KiB | ingenic-t32-dmic | `unimplemented-device` | stub |  |
 | 0x134f0000 | 4 KiB | ingenic-ddrc window 0 | `ingenic-ddrc` | modelled |  |
 | 0x13500000 | 68 KiB | dwc2-usb | `dwc2-usb` | modelled |  |
 | 0x13511000 | 188 KiB | ingenic-t32-otg-rest | `unimplemented-device` | stub |  |
@@ -83,6 +83,7 @@ Memory map of the `ingenic-t33` machine, SoC type `ingenic-t31`, with the `defau
 | 0x20000000 | 256 MiB | ingenic-t31.sdram #1 | `memory region (ram)` | helper region |  |
 | 0xffffffffffffffff | 1 MiB | ingenic-helix | `ingenic-helix` | modelled |  |
 | 0xffffffffffffffff | 128 KiB | ingenic-tnna window 4 | `ingenic-tnna` | modelled |  |
+| 0xffffffffffffffff | 64 KiB | ingenic-as-dmic | `ingenic-as-dmic` | modelled |  |
 | 0xffffffffffffffff | 64 KiB | ingenic-avpu | `ingenic-avpu` | modelled |  |
 | 0xffffffffffffffff | 64 KiB | ingenic-sysost #1 | `ingenic-sysost` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-ddrc window 2 | `ingenic-ddrc` | modelled |  |
@@ -99,7 +100,7 @@ Memory map of the `ingenic-t33` machine, SoC type `ingenic-t31`, with the `defau
 | 0xffffffffffffffff | 4 KiB | ingenic-uart #1 | `ingenic-uart` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-uart #2 | `ingenic-uart` | modelled |  |
 
-90 blocks: 4 helper region, 68 modelled, 6 register-accurate, 12 stub.
+91 blocks: 4 helper region, 68 modelled, 6 register-accurate, 13 stub.
 
 A block is listed with the span its device maps. A stub wholly covered by a model is not listed. A stub or a helper region has the lowest priority, so any block inside its span answers in its place. A census register counts for the smallest block that holds it; the Census column gives, per census part, how many registers of the table are in the block.
 
