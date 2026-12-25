@@ -278,6 +278,11 @@ typedef struct HevcTables {
     uint16_t cost[256];
     /* four neighbours of a 4x4 mask, a bit a raster place, in scan order */
     uint16_t scan_mask[3][2][256];
+    /*
+     * sigCtx of a group's places from the last to the first, times 2, by
+     * scan and by which of the groups beside it have levels, 4 for a 4x4 block
+     */
+    uint16_t sig[3][5][16];
 } HevcTables;
 
 static HevcTables tables;
@@ -321,6 +326,17 @@ typedef struct HevcBinBuf {
     /* how many of ctx, then of raw, take turns */
     uint16_t run[HEVC_BINS_RUN];
 } HevcBinBuf;
+
+/* Where a thread keeps the bins it finds, until they are all done with */
+typedef struct HevcChunk {
+    struct HevcChunk *next;
+    size_t used;
+    uint32_t data[16 * 1024 - 8];
+} HevcChunk;
+
+typedef struct HevcArena {
+    HevcChunk *top;
+} HevcArena;
 
 /* A motion vector in quarter samples */
 typedef struct HevcMv {
@@ -528,6 +544,7 @@ typedef struct HevcEnc {
     uint8_t (*row_ctx)[CTX_COUNT];      /* the last picture's, or NULL */
     uint8_t (*row_ctx_new)[CTX_COUNT];  /* this one's, or NULL */
     HevcScratch *sc;
+    HevcArena *arena;           /* for the bins of the block at hand */
     struct HevcSnap *snap;
     Cabac c;
     IngenicAvpuStats *st;
@@ -550,6 +567,7 @@ struct HevcAn {
     bool luma_only;             /* and only the luma is made */
     bool pick_fast;             /* only the 2Nx2N mode takes a few */
     int16_t *level;             /* HEVC_CAND_LEVELS for the candidates */
+    HevcArena *arena;           /* and what they leave: the row's */
 };
 
 static void hevc_tables_init(void)
@@ -623,6 +641,20 @@ static void hevc_tables_init(void)
                 bin == mps ? (st < 62 ? st + 1 : st) << 1 | mps :
                 st ? lps_next[st] << 1 | mps : !mps;
         }
+    }
+    for (int i = 0; i < 3 * 5 * 16; i++) {
+        /* 9.3.4.2.5's by place in the group */
+        static const uint8_t beside[4][16] = {
+            { 2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+            { 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
+            { 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0 },
+            { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        };
+        int scan = i / 80, kind = i / 16 % 5;
+        const uint8_t *p = tables.scan[scan][2][15 - i % 16];
+
+        tables.sig[scan][kind][i % 16] =
+            (kind == 4 ? sig_ctx_4x4 : beside[kind])[p[1] * 4 + p[0]] * 2;
     }
     for (int i = 0; i < 3 * 2 * 256; i++) {
         int scan = i >> 9, hi = i >> 8 & 1;
@@ -1371,8 +1403,21 @@ static inline uint32_t hevc_row_mask(const int16_t *lv)
 }
 
 /* Those of the 4x4 group at @g, rows @n apart, by their place in the scan */
-static uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
+static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
 {
+    uint32_t m;
+
+#ifdef CONFIG_AVX2_OPT
+    __m128i a = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i *)g),
+        _mm_loadl_epi64((const __m128i *)(g + n)));
+    __m128i b = _mm_unpacklo_epi64(
+        _mm_loadl_epi64((const __m128i *)(g + 2 * n)),
+        _mm_loadl_epi64((const __m128i *)(g + 3 * n)));
+
+    m = 0xffff ^ _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(a, b),
+                                                  _mm_setzero_si128()));
+#else
     uint64_t r[4];
 
     for (int y = 0; y < 4; y++) {
@@ -1381,10 +1426,11 @@ static uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
     if (!(r[0] | r[1] | r[2] | r[3])) {
         return 0;
     }
-    return tables.scan_mask[scan_idx][0][hevc_row_mask(g) |
-                                         hevc_row_mask(g + n) << 4] |
-           tables.scan_mask[scan_idx][1][hevc_row_mask(g + 2 * n) |
-                                         hevc_row_mask(g + 3 * n) << 4];
+    m = hevc_row_mask(g) | hevc_row_mask(g + n) << 4 |
+        hevc_row_mask(g + 2 * n) << 8 | hevc_row_mask(g + 3 * n) << 12;
+#endif
+    return tables.scan_mask[scan_idx][0][m & 255] |
+           tables.scan_mask[scan_idx][1][m >> 8];
 }
 
 /*
@@ -1767,8 +1813,21 @@ static bool hevc_block(const HevcAn *a, int cidx, int x0, int y0, int log2,
 static void hevc_set_map(const HevcEnc *e, uint8_t *map, int x0, int y0, int n,
                          int v)
 {
-    for (int y = y0 >> 2; y < (y0 + n) >> 2; y++) {
-        memset(map + y * e->w4 + (x0 >> 2), v, n >> 2);
+    uint8_t *m = map + (y0 >> 2) * e->w4 + (x0 >> 2);
+
+    /* lengths the compiler knows */
+    if (n == 32) {
+        for (int y = 0; y < 8; y++) {
+            memset(m + y * e->w4, v, 8);
+        }
+    } else if (n == 16) {
+        for (int y = 0; y < 4; y++) {
+            memset(m + y * e->w4, v, 4);
+        }
+    } else {
+        for (int y = 0; y < n >> 2; y++) {
+            memset(m + y * e->w4, v, n >> 2);
+        }
     }
 }
 
@@ -2095,12 +2154,9 @@ static void hevc_remaining(HevcBinBuf *o, uint32_t v, int rice)
 static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
                           int cidx, int scan_idx, int ts, bool sign_hiding)
 {
-    /* the places of 9.3.4.2.5's sigCtx in a group by the groups beside it */
-    static const uint8_t sig_near[4][16] = {
-        { 2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
-        { 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
-        { 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0 },
-        { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+    static const uint16_t place[16] = {
+        0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x400, 0x200, 0x100,
+        0x80, 0x40, 0x20, 0x10, 8, 4, 2, 1,
     };
     int n = 1 << log2, log2sb = log2 - 2, nsb = 1 << log2sb;
     const uint8_t (*sb_scan)[2] = tables.scan[scan_idx][log2sb];
@@ -2139,8 +2195,10 @@ static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
     for (int i = last_sb; i >= 0; i--) {
         int xs = sb_scan[i][0], ys = sb_scan[i][1];
         const int16_t *g = level + (ys * n + xs) * 4;
-        int abs_level[16], nsig, first_g1 = -1, ctx_set, p = 15, base;
-        const uint8_t *sig;
+        int abs_level[16], nsig, first_g1 = -1, ctx_set, base;
+        int from = i == last_sb ? 16 - last_pos : 0;
+        const uint16_t *sig;
+        uint16_t *out;
         uint32_t signs = 0, todo;
         bool infer_dc = false, escape = false, hidden;
 
@@ -2159,9 +2217,10 @@ static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
 
         base = CTX_SIG + (cidx ? 27 : 0);
         if (log2 == 2) {
-            sig = sig_ctx_4x4;
+            sig = tables.sig[scan_idx][4];
         } else {
-            sig = sig_near[csbf[xs + 1][ys] | csbf[xs][ys + 1] << 1];
+            sig = tables.sig[scan_idx][csbf[xs + 1][ys] |
+                                       csbf[xs][ys + 1] << 1];
             if (!cidx) {
                 base += (i ? 3 : 0) +
                         (log2 == 3 ? (scan_idx ? 15 : 9) : 21);
@@ -2169,16 +2228,25 @@ static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
                 base += log2 == 3 ? 9 : 12;
             }
         }
-        if (i == last_sb) {
-            p = last_pos - 1;
+        /* from the place before the last level's, or all, to the first */
+        out = o->ctx + o->b.nctx;
+        if (!from) {
+            for (int k = 0; k < 16; k++) {
+                out[k] = 2 * base + sig[k] + ((mask & place[k]) != 0);
+            }
+        } else {
+            for (int k = from; k < 16; k++) {
+                *out++ = 2 * base + sig[k] + ((mask & place[k]) != 0);
+            }
+            out -= 16;
         }
-        for (; p > 0; p--) {
-            bins_ctx(o, base + sig[scan[p][1] * 4 + scan[p][0]], mask >> p & 1);
-        }
-        /* the first place: not coded where it must hold a level */
-        if (!p && !(infer_dc && mask == 1)) {
-            bins_ctx(o, i ? base + sig[0] : CTX_SIG + (cidx ? 27 : 0),
-                     mask & 1);
+        if (from < 16) {
+            if (!i) {
+                /* the block's first place has a context to itself */
+                out[15] = 2 * (CTX_SIG + (cidx ? 27 : 0)) + (mask & 1);
+            }
+            /* a group's first is not coded where it must hold a level */
+            o->b.nctx += 16 - from - (infer_dc && mask == 1);
         }
         if (!mask) {
             continue;
@@ -2227,10 +2295,10 @@ static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
             int rice = 0, first2 = 1;
 
             for (int k = 0; k < nsig; k++) {
-                int from = k < 8 ? 2 + first2 : 1;
+                int least = k < 8 ? 2 + first2 : 1;
 
-                if (abs_level[k] >= from) {
-                    hevc_remaining(o, abs_level[k] - from, rice);
+                if (abs_level[k] >= least) {
+                    hevc_remaining(o, abs_level[k] - least, rice);
                     if (abs_level[k] > 3 * (1 << rice)) {
                         rice = MIN(rice + 1, 4);
                     }
@@ -2252,9 +2320,41 @@ static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
     o->b.nrun = nrun;
 }
 
-/* The same as one piece of memory */
-static HevcBins *hevc_bins_new(const HevcEnc *e, const int16_t *level,
-                               int log2, int cidx, int scan_idx, bool ts)
+static void *hevc_arena_get(HevcArena *a, size_t n)
+{
+    HevcChunk *c = a->top;
+    void *p;
+
+    n = DIV_ROUND_UP(n, 4);
+    if (!c || c->used + n > ARRAY_SIZE(c->data)) {
+        c = g_malloc(sizeof(*c));
+        c->next = a->top;
+        c->used = 0;
+        a->top = c;
+    }
+    p = c->data + c->used;
+    c->used += n;
+    return p;
+}
+
+/* Everything in the arena is done with; it keeps one chunk if @keep */
+static void hevc_arena_reset(HevcArena *a, bool keep)
+{
+    while (a->top && (!keep || a->top->next)) {
+        HevcChunk *c = a->top;
+
+        a->top = c->next;
+        g_free(c);
+    }
+    if (a->top) {
+        a->top->used = 0;
+    }
+}
+
+/* The bins of a block's levels, in @a */
+static HevcBins *hevc_bins_new(const HevcEnc *e, HevcArena *a,
+                               const int16_t *level, int log2, int cidx,
+                               int scan_idx, bool ts)
 {
     QEMU_UNINITIALIZED HevcBinBuf o;
     HevcBins *b;
@@ -2263,21 +2363,14 @@ static HevcBins *hevc_bins_new(const HevcEnc *e, const int16_t *level,
     hevc_binarize(&o, level, log2, cidx, scan_idx,
                   log2 == 2 && e->syn->transform_skip ? ts : -1,
                   e->syn->sign_hiding);
-    b = g_malloc(sizeof(*b) + o.b.nraw * 4 + (o.b.nctx + o.b.nrun) * 2);
+    b = hevc_arena_get(a, sizeof(*b) + o.b.nraw * 4 +
+                          (o.b.nctx + o.b.nrun) * 2);
     *b = o.b;
     memcpy(b->data, o.raw, o.b.nraw * 4);
     p = (uint16_t *)(b->data + o.b.nraw);
     memcpy(p, o.ctx, o.b.nctx * 2);
     memcpy(p + o.b.nctx, o.run, o.b.nrun * 2);
     return b;
-}
-
-static void hevc_bins_free(HevcBins **b, int n)
-{
-    for (int i = 0; i < n; i++) {
-        g_free(b[i]);
-        b[i] = NULL;
-    }
 }
 
 /* residual_coding() */
@@ -2749,15 +2842,16 @@ static void hevc_cand_levels(HevcCand *cd, int16_t *buf)
 }
 
 /* The bins of a candidate's levels, if it has not got them */
-static const HevcBins *hevc_cand_bins(const HevcEnc *e, HevcCand *cd, int k)
+static const HevcBins *hevc_cand_bins(const HevcEnc *e, HevcArena *a,
+                                      HevcCand *cd, int k)
 {
     if (!cd->bins[k]) {
         int log2 = cd->nxn ? 2 : k < 4 ? cd->log2 : cd->log2 - 1;
         int cidx = MAX(k - 3, 0);
         int mode = cidx ? cd->cpred : cd->nxn ? cd->nmode[k] : cd->mode;
 
-        cd->bins[k] = hevc_bins_new(e, cd->level[cidx] + (cidx ? 0 : k * 16),
-                                    log2, cidx, hevc_scan_idx(mode, log2, cidx),
+        cd->bins[k] = hevc_bins_new(e, a,
+                                    cd->level[cidx] + (cidx ? 0 : k * 16), log2, cidx, hevc_scan_idx(mode, log2, cidx),
                                     cd->nxn && !cidx && (cd->nts >> k & 1));
     }
     return cd->bins[k];
@@ -2814,12 +2908,12 @@ static void hevc_intra_emit(HevcEnc *e, HevcCand *cd)
                 e->qp_delta_coded = true;
             }
             if (lc) {
-                hevc_residual(e, hevc_cand_bins(e, cd, q));
+                hevc_residual(e, hevc_cand_bins(e, e->arena, cd, q));
             }
             if (q == 3) {
                 for (int i = 1; i < 3; i++) {
                     if (cbf[i]) {
-                        hevc_residual(e, hevc_cand_bins(e, cd, 3 + i));
+                        hevc_residual(e, hevc_cand_bins(e, e->arena, cd, 3 + i));
                     }
                 }
             }
@@ -2842,7 +2936,7 @@ static void hevc_intra_emit(HevcEnc *e, HevcCand *cd)
     }
     for (int i = 0; i < 3; i++) {
         if (cbf[i]) {
-            hevc_residual(e, hevc_cand_bins(e, cd, i ? 3 + i : 0));
+            hevc_residual(e, hevc_cand_bins(e, e->arena, cd, i ? 3 + i : 0));
         }
     }
     e->st->cus[log2 - LOG2_MIN_CB]++;
@@ -2891,8 +2985,8 @@ static void hevc_inter_tu(HevcEnc *e, int log2, int cbf_bits,
     for (int i = 0; i < 3; i++) {
         if (cbf[i]) {
             if (!bins[i]) {
-                bins[i] = hevc_bins_new(e, level[i], i ? log2 - 1 : log2, i, 0,
-                                        false);
+                bins[i] = hevc_bins_new(e, e->arena, level[i],
+                                        i ? log2 - 1 : log2, i, 0, false);
             }
             hevc_residual(e, bins[i]);
         }
@@ -3223,7 +3317,7 @@ static void hevc_ensure_cand(HevcEnc *e, HevcCand *cd)
         return;
     }
     hevc_an_init(&a, e, nb, e->rec, e->qp);
-    hevc_bins_free(cd->bins, 6);
+    memset(cd->bins, 0, sizeof(cd->bins));
     hevc_cand_levels(cd, e->scratch_level);
     hevc_analyze(&a, cd);
 }
@@ -3266,21 +3360,21 @@ static int hevc_z8(const HevcEnc *e, int x0, int y0)
  * The bins of all the levels of a block whose turn will come, in memory that
  * is another's by then
  */
-static void hevc_cand_all_bins(const HevcEnc *e, HevcCand *cd)
+static void hevc_cand_all_bins(const HevcEnc *e, HevcArena *a, HevcCand *cd)
 {
     for (int k = 0; k < 4; k++) {
         if (cd->nxn ? cd->ncbf >> k & 1 : !k && (cd->cbf & 1)) {
-            hevc_cand_bins(e, cd, k);
+            hevc_cand_bins(e, a, cd, k);
         }
     }
     for (int i = 1; i < 3; i++) {
         if (cd->cbf >> i & 1) {
-            hevc_cand_bins(e, cd, 3 + i);
+            hevc_cand_bins(e, a, cd, 3 + i);
         }
     }
     for (int i = 0; i < 3 && cd->iready; i++) {
         if ((cd->icbf >> i & 1) && !cd->ibins[i]) {
-            cd->ibins[i] = hevc_bins_new(e, cd->ilevel[i],
+            cd->ibins[i] = hevc_bins_new(e, a, cd->ilevel[i],
                                          i ? cd->log2 - 1 : cd->log2, i, 0,
                                          false);
         }
@@ -3308,6 +3402,8 @@ static HevcCand *hevc_cand_slot(HevcEnc *e, int x0, int y0, int log2)
     cd->iready = false;
     cd->in_rec = false;
     cd->guess = -1;
+    memset(cd->bins, 0, sizeof(cd->bins));
+    memset(cd->ibins, 0, sizeof(cd->ibins));
     if (e->ref[0]) {
         cd->ssd_skip = hevc_ssd(e, x0, y0, 1 << log2, e->ref);
     }
@@ -3319,6 +3415,7 @@ static void hevc_coding_unit(HevcEnc *e, int x0, int y0, int log2)
     int n = 1 << log2;
     HevcCand *cd = hevc_cand_slot(e, x0, y0, log2);
 
+    hevc_arena_reset(e->arena, true);
     if (x0 > 0) {
         for (int y = y0 >> 2; y < (y0 + n) >> 2; y++) {
             e->vedge[y * (e->w / 8) + (x0 >> 3)] = 1;
@@ -3334,8 +3431,6 @@ static void hevc_coding_unit(HevcEnc *e, int x0, int y0, int log2)
         hevc_inter_cu(e, cd);
     }
     hevc_set_map(e, e->qpy, x0, y0, n, hevc_cu_qpy(e));
-    hevc_bins_free(cd->bins, 6);
-    hevc_bins_free(cd->ibins, 3);
 }
 
 typedef struct HevcSplit {
@@ -3431,7 +3526,7 @@ static void hevc_split_node(HevcSplit *s, int x0, int y0, int log2, int hint)
                                     hevc_z8(e, x0, y0)];
             uint8_t *rf = f->refs;
 
-            hevc_cand_all_bins(e, cd);
+            hevc_cand_all_bins(e, s->a->arena, cd);
             *f = *cd;
             f->refs = rf;
             memcpy(rf, cd->refs, 8 * n + 3);
@@ -3630,7 +3725,7 @@ static void hevc_rd_commit(HevcSplit *s, int x0, int y0, int log2,
         HevcCand *f = &e->cands[s->ctb * hevc_slots(e) + hevc_z8(e, x0, y0)];
         uint8_t *rf = f->refs;
 
-        hevc_cand_all_bins(e, cd);
+        hevc_cand_all_bins(e, s->a->arena, cd);
         *f = *cd;
         f->refs = rf;
         memcpy(rf, cd->refs, 8 * n + 3);
@@ -3981,7 +4076,6 @@ static void hevc_slice_close(HevcEnc *e, int s)
     }
     g_byte_array_free(e->rbsp, true);
     e->rbsp = NULL;
-    hevc_bins_free(e->scratch.bins, 6);
 }
 
 static void hevc_code_ctb(HevcEnc *e, uint32_t i, uint32_t j)
@@ -4023,6 +4117,7 @@ typedef struct HevcWave {
     void (*run)(struct HevcWave *w, uint32_t item, bool lead);
     HevcProgress *progress;     /* CTBs of each row made */
     uint8_t (*state)[CTX_COUNT];    /* each row's contexts after its 2nd CTB */
+    HevcArena *arena;           /* what each row's candidates leave */
     int next_row;               /* the next row for a thread to take */
     int waiting;                /* threads in hevc_wave_wait() */
     QemuMutex lock;
@@ -4129,7 +4224,7 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
         hevc_cand_levels(cd, a->level);
         if (e->exact) {
             hevc_analyze(a, cd);
-            hevc_cand_all_bins(e, cd);
+            hevc_cand_all_bins(e, a->arena, cd);
             continue;
         }
         cd->ssd_skip = hevc_ssd(e, cd->x, cd->y, 1 << cd->log2, e->ref);
@@ -4141,7 +4236,7 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
         sh->qp_delta_coded = false;
         hevc_inter_cu(sh, cd);
         if (cd->ready) {
-            hevc_cand_all_bins(e, cd);
+            hevc_cand_all_bins(e, a->arena, cd);
         }
     }
 }
@@ -4160,6 +4255,7 @@ static void hevc_wave_code(HevcWave *w)
         w->code(e, col, row);
         w->next_ctb++;
         if (col == e->ctbs_w - 1) {
+            hevc_arena_reset(&w->arena[row], false);
             /* rows coded: hevc_spec_row() keeps near to it */
             hevc_wave_publish(w, e->ctbs_h, row + 1);
         }
@@ -4190,6 +4286,7 @@ static void hevc_wave_row(HevcWave *w, uint32_t row, bool lead)
 
     hevc_an_init(&a, e, nb, e->cand, 0);
     a.level = level;
+    a.arena = sh.arena = &w->arena[row];
     if (!e->exact) {
         a.skipmap = e->spec_skip;
         a.intermap = e->spec_inter;
@@ -4344,6 +4441,7 @@ static void hevc_run_wave(HevcEnc *e, int threads, const HevcEnc *spec,
 
     w.progress = g_new0(HevcProgress, e->ctbs_h + 1);
     w.state = g_malloc(e->ctbs_h * CTX_COUNT);
+    w.arena = g_new0(HevcArena, e->ctbs_h);
     hevc_pool_join(&w);
 
     while (w.next_ctb < total) {
@@ -4363,6 +4461,7 @@ static void hevc_run_wave(HevcEnc *e, int threads, const HevcEnc *spec,
     }
 
     hevc_pool_leave(&w);
+    g_free(w.arena);
     g_free(w.progress);
     g_free(w.state);
 }
@@ -5180,6 +5279,7 @@ struct HevcInter {
     int mvp;                    /* mvp_l0_flag */
     uint8_t cbf;                /* luma, Cb, Cr */
     uint64_t ssd;
+    HevcBins *bins[3];          /* the levels', once an emit has made them */
     int16_t level[3][32 * 32];
     uint8_t rec[3][32 * 32];    /* the planes' blocks, each n / sub wide */
 };
@@ -5258,6 +5358,7 @@ static void hevc_inter_make(const HevcEnc *e, int x0, int y0, int log2,
     int16_t *level;
     uint8_t *rec;
 
+    memset(ic->bins, 0, sizeof(ic->bins));
     for (m = head ? *head : NULL; m; m = m->next) {
         if (m->x0 == x0 && m->y0 == y0 && m->log2 == log2 && m->kind == kind &&
             hevc_mv_eq(m->mv, mv)) {
@@ -5402,7 +5503,7 @@ static void hevc_pskip_emit(HevcEnc *e, int x0, int y0, int log2, int ctx,
 
 /* An inter block that is not skipped */
 static void hevc_pinter_emit(HevcEnc *e, int x0, int y0, int log2, int ctx,
-                             const HevcInter *ic)
+                             HevcInter *ic)
 {
     Cabac *c = &e->c;
     int n = 1 << log2;
@@ -5425,10 +5526,7 @@ static void hevc_pinter_emit(HevcEnc *e, int x0, int y0, int log2, int ctx,
         const int16_t *const level[3] = { ic->level[0], ic->level[1],
                                           ic->level[2] };
 
-        HevcBins *bins[3] = { NULL };
-
-        hevc_inter_tu(e, log2, ic->cbf, level, bins);
-        hevc_bins_free(bins, 3);
+        hevc_inter_tu(e, log2, ic->cbf, level, ic->bins);
     }
     hevc_set_map(e, e->mode, x0, y0, n, MODE_DC);
     hevc_mark(e, x0, y0, n, true, ic->mv, cbf[0]);
@@ -5877,6 +5975,7 @@ static int hevc_pcu(HevcEnc *e, int x0, int y0, int log2)
     int stat;
     uint64_t t0;
 
+    hevc_arena_reset(e->arena, true);
     hevc_set_order(e, x0, y0, n, seq);
     if (x0 > 0) {
         for (int y = y0 >> 2; y < (y0 + n) >> 2; y++) {
@@ -6080,6 +6179,7 @@ static int hevc_pcu_el200(HevcEnc *e, int x0, int y0, int log2)
     int best_k = -1, nz = -1;
     uint64_t best_ssd = 0, t0;
 
+    hevc_arena_reset(e->arena, true);
     hevc_set_order(e, x0, y0, n, seq);
     if (x0 > 0) {
         for (int y = y0 >> 2; y < (y0 + n) >> 2; y++) {
@@ -6565,6 +6665,7 @@ static void hevc_spec_row(HevcWave *w, uint32_t row, bool lead)
     g_autofree HevcScratch *sc = g_new(HevcScratch, 1);
     g_autofree HevcSnap *snap = g_new(HevcSnap, 3);
     g_autoptr(GByteArray) none = g_byte_array_new();
+    HevcArena arena = { NULL };
     IngenicAvpuStats st = { 0 };
     int behind = row - 2 * (w->max_helpers + 1);
 
@@ -6573,6 +6674,7 @@ static void hevc_spec_row(HevcWave *w, uint32_t row, bool lead)
     sh->sc = sc;
     sh->snap = snap;
     sh->st = &st;
+    sh->arena = &arena;
     cabac_init(&sh->c, sh->pic->cabac_init_idc ? 2 : 1, sh->pic->qp, none);
     sh->c.count = true;
     if (row) {
@@ -6604,7 +6706,7 @@ static void hevc_spec_row(HevcWave *w, uint32_t row, bool lead)
             hevc_wave_code(w);
         }
     }
-    hevc_bins_free(sh->scratch.bins, 6);
+    hevc_arena_reset(&arena, false);
 }
 
 static void hevc_search_wave(HevcEnc *e, int threads)
@@ -6965,6 +7067,7 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
     IngenicAvpuHevcSyntax avpu = avpu_syntax;
     HevcEnc e = { .pic = pic, .syn = pic->syntax ?: &avpu, .sl = sl,
                   .nsl = nsl };
+    HevcArena arena = { NULL };
     HevcBands bands = { .e = &e };
     uint32_t *order;
     uint32_t seq = 0;
@@ -7078,6 +7181,7 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
         }
     }
     hevc_scratch_init(&e);
+    e.arena = &arena;
     e.log2_qg = e.syn->log2_ctb - MAX(e.syn->qp_delta_depth, 0);
 
     if (hevc_searches(&e)) {
@@ -7198,5 +7302,6 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
         }
     }
     g_free(e.csize);
+    hevc_arena_reset(&arena, false);
     return true;
 }
