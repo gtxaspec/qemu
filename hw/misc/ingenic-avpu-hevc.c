@@ -273,15 +273,21 @@ typedef struct HevcTables {
      * 2i + 1, and at i those of the 4 << lv points' 4j + 1 and 4j + 3
      */
     int32_t fwd[32][8], inv[4][16][8];
+    /* by pStateIdx << 2 | valMps << 1 | bin: the next state, and the bits */
+    uint8_t next[256];
+    uint16_t cost[256];
+    /* four neighbours of a 4x4 mask, a bit a raster place, in scan order */
+    uint16_t scan_mask[3][2][256];
 } HevcTables;
 
 static HevcTables tables;
 
 typedef struct Cabac {
-    uint32_t low, range;
-    int bits_left;
-    int buffered;               /* bytes held back for a carry */
-    uint32_t buffered_byte;
+    uint64_t low;               /* 10 bits and the @pend shifted in since */
+    uint32_t range;
+    int pend;
+    int buffered;               /* words of 32 bits held back for a carry */
+    uint32_t buffered_word;
     uint32_t bits, nbits;       /* the bit writer's partial byte */
     uint8_t state[CTX_COUNT];   /* pStateIdx << 1 | valMps */
     uint32_t bins;
@@ -290,6 +296,31 @@ typedef struct Cabac {
     bool count;
     uint64_t cost;              /* 1/256 bit */
 } Cabac;
+
+/*
+ * A block's residual_coding() as bins: which they are, and of which contexts,
+ * is the levels' alone, so a thread can find them out before the coder knows
+ * its contexts, and the coder counts them or writes them as often as it needs
+ */
+typedef struct HevcBins {
+    uint32_t bypass;            /* bypass bins, all in all */
+    uint16_t groups;            /* 4x4 groups with levels */
+    uint16_t nctx, nraw, nrun;
+    uint32_t data[];            /* raw[nraw], then ctx[nctx], run[nrun] */
+} HevcBins;
+
+/* The most a 32x32 block has */
+#define HEVC_BINS_CTX   (1024 + 64 + 64 * 9 + 24)
+#define HEVC_BINS_RAW   (64 + 2 * 1024 + 2)
+#define HEVC_BINS_RUN   (2 * 65)
+
+typedef struct HevcBinBuf {
+    HevcBins b;
+    uint32_t raw[HEVC_BINS_RAW];    /* bypass bins: how many << 24, them */
+    uint16_t ctx[HEVC_BINS_CTX];    /* context << 1 | bin */
+    /* how many of ctx, then of raw, take turns */
+    uint16_t run[HEVC_BINS_RUN];
+} HevcBinBuf;
 
 /* A motion vector in quarter samples */
 typedef struct HevcMv {
@@ -352,6 +383,11 @@ typedef struct HevcCand {
     uint8_t icbf;
     int16_t *ilevel[3];
     uint64_t ssd_inter;
+    /*
+     * The bins of the levels: luma (four of an NxN block), Cb, Cr, then the
+     * inter coding's. NULL where nobody made them
+     */
+    HevcBins *bins[6], *ibins[3];
 } HevcCand;
 
 typedef struct HevcInter HevcInter;
@@ -567,6 +603,25 @@ static void hevc_tables_init(void)
 
         tables.bitcost[st][0] = lround(-log2(1 - lps) * 256);
         tables.bitcost[st][1] = lround(-log2(lps) * 256);
+        for (int i = 0; i < 4; i++) {
+            int mps = i >> 1, bin = i & 1;
+
+            tables.cost[st << 2 | i] = tables.bitcost[st][bin != mps];
+            tables.next[st << 2 | i] =
+                bin == mps ? (st < 62 ? st + 1 : st) << 1 | mps :
+                st ? lps_next[st] << 1 | mps : !mps;
+        }
+    }
+    for (int i = 0; i < 3 * 2 * 256; i++) {
+        int scan = i >> 9, hi = i >> 8 & 1;
+
+        for (int p = 0; p < 16; p++) {
+            int r = tables.scan[scan][2][p][1] * 4 + tables.scan[scan][2][p][0];
+
+            if (r >> 3 == hi && i >> (r & 7) & 1) {
+                tables.scan_mask[scan][hi][i & 255] |= 1 << p;
+            }
+        }
     }
     memset(tables.scale, 16, sizeof(tables.scale));
     for (int log2 = 3; log2 <= 5; log2++) {
@@ -629,7 +684,7 @@ static void cabac_put_byte(Cabac *c, uint8_t b)
     g_byte_array_append(c->rbsp, &b, 1);
 }
 
-static void cabac_put_bits(Cabac *c, uint32_t v, int n)
+static void cabac_put_bits(Cabac *c, uint64_t v, int n)
 {
     while (n--) {
         c->bits = c->bits << 1 | (v >> n & 1);
@@ -640,26 +695,34 @@ static void cabac_put_bits(Cabac *c, uint32_t v, int n)
     }
 }
 
+static void cabac_put_word(Cabac *c, uint32_t w)
+{
+    uint8_t b[4] = { w >> 24, w >> 16, w >> 8, w };
+
+    g_byte_array_append(c->rbsp, b, 4);
+}
+
+/* 32 bits out of the register, all but the ones a carry can still reach */
 static void cabac_out(Cabac *c)
 {
-    uint32_t lead = c->low >> (24 - c->bits_left);
+    uint64_t lead = c->low >> (c->pend - 23);
 
-    c->bits_left += 8;
-    c->low &= 0xffffffffu >> c->bits_left;
-    if (lead == 0xff) {
+    c->pend -= 32;
+    c->low &= (1ull << (c->pend + 9)) - 1;
+    if (lead == 0xffffffff) {
         c->buffered++;
     } else if (c->buffered) {
-        uint32_t carry = lead >> 8;
+        uint32_t carry = lead >> 32;
 
-        cabac_put_byte(c, c->buffered_byte + carry);
-        c->buffered_byte = lead & 0xff;
+        cabac_put_word(c, c->buffered_word + carry);
+        c->buffered_word = lead;
         while (c->buffered > 1) {
-            cabac_put_byte(c, 0xff + carry);
+            cabac_put_word(c, 0xffffffff + carry);
             c->buffered--;
         }
     } else {
         c->buffered = 1;
-        c->buffered_byte = lead;
+        c->buffered_word = lead;
     }
 }
 
@@ -667,8 +730,7 @@ static void cabac_init(Cabac *c, int init_type, int qp, GByteArray *rbsp)
 {
     memset(c, 0, sizeof(*c));
     c->range = 510;
-    c->bits_left = 23;
-    c->buffered_byte = 0xff;
+    c->buffered_word = 0xffffffff;
     c->rbsp = rbsp;
     for (int i = 0; i < CTX_COUNT; i++) {
         int v = ctx_init[init_type][i];
@@ -679,50 +741,41 @@ static void cabac_init(Cabac *c, int init_type, int qp, GByteArray *rbsp)
     }
 }
 
+/* A bin of the context @st; the register may be due a cabac_out() after */
+static inline QEMU_ALWAYS_INLINE void cabac_code(uint64_t *low,
+                                                 uint32_t *range, int *pend,
+                                                 uint8_t *st, uint32_t bin)
+{
+    uint32_t s = *st, lps = lps_table[s >> 1][(*range >> 6) & 3];
+    uint32_t mps = *range - lps, less = -((s ^ bin) & 1);
+    int n;
+
+    *st = tables.next[s << 1 | bin];
+    *low += mps & less;
+    mps ^= (mps ^ lps) & less;
+    n = clz32(mps) - 23;
+    *range = mps << n;
+    *low <<= n;
+    *pend += n;
+}
+
 static void cabac_bin(Cabac *c, int ctx, int bin)
 {
-    uint8_t *s = &c->state[ctx];
-    uint32_t lps;
-
     if (c->count) {
-        c->cost += tables.bitcost[*s >> 1][bin != (*s & 1)];
-        if (bin != (*s & 1)) {
-            *s = (*s >> 1) ? lps_next[*s >> 1] << 1 | (*s & 1) : (*s ^ 1);
-        } else if ((*s >> 1) < 62) {
-            *s += 2;
-        }
+        uint32_t i = c->state[ctx] << 1 | bin;
+
+        c->cost += tables.cost[i];
+        c->state[ctx] = tables.next[i];
         return;
     }
-    lps = lps_table[*s >> 1][(c->range >> 6) & 3];
     c->bins++;
-    c->range -= lps;
-    if (bin != (*s & 1)) {
-        int n = 0;
-
-        while ((lps << n) < 256) {
-            n++;
-        }
-        c->low = (c->low + c->range) << n;
-        c->range = lps << n;
-        c->bits_left -= n;
-        *s = (*s >> 1) ? lps_next[*s >> 1] << 1 | (*s & 1)
-                       : (*s ^ 1);
-    } else {
-        if ((*s >> 1) < 62) {
-            *s += 2;
-        }
-        if (c->range >= 256) {
-            return;
-        }
-        c->low <<= 1;
-        c->range <<= 1;
-        c->bits_left--;
-    }
-    if (c->bits_left < 12) {
+    cabac_code(&c->low, &c->range, &c->pend, &c->state[ctx], bin);
+    if (c->pend >= 32) {
         cabac_out(c);
     }
 }
 
+/* Up to 22 bins at once: the register has room for them */
 static void cabac_bypass(Cabac *c, uint32_t bins, int n)
 {
     if (c->count) {
@@ -730,14 +783,11 @@ static void cabac_bypass(Cabac *c, uint32_t bins, int n)
         return;
     }
     c->bins += n;
-    while (n--) {
-        c->low <<= 1;
-        if (bins >> n & 1) {
-            c->low += c->range;
-        }
-        if (--c->bits_left < 12) {
-            cabac_out(c);
-        }
+    c->low = (c->low << n) + 
+             (uint64_t)c->range * (bins & ((1u << n) - 1));
+    c->pend += n;
+    if (c->pend >= 32) {
+        cabac_out(c);
     }
 }
 
@@ -749,26 +799,80 @@ static void cabac_terminate(Cabac *c, int bin)
         c->low += c->range;
         c->low <<= 7;
         c->range = 2 << 7;
-        c->bits_left -= 7;
-    } else if (c->range >= 256) {
-        return;
-    } else {
+        c->pend += 7;
+    } else if (c->range < 256) {
         c->low <<= 1;
         c->range <<= 1;
-        c->bits_left--;
+        c->pend++;
     }
-    if (c->bits_left < 12) {
+    if (c->pend >= 32) {
         cabac_out(c);
     }
 }
 
-/* Bits written so far, as HM counts them: held-back bytes and the register */
+/* All the bins of a block */
+static void cabac_play(Cabac *c, const HevcBins *b)
+{
+    const uint32_t *raw = b->data;
+    const uint16_t *ctx = (const uint16_t *)(raw + b->nraw);
+    const uint16_t *run = ctx + b->nctx, *end = run + b->nrun;
+    uint64_t low;
+    uint32_t range;
+    int pend;
+
+    if (c->count) {
+        uint64_t cost = 0;
+
+        for (int i = 0; i < b->nctx; i++) {
+            uint8_t *s = &c->state[ctx[i] >> 1];
+            uint32_t k = *s << 1 | (ctx[i] & 1);
+
+            cost += tables.cost[k];
+            *s = tables.next[k];
+        }
+        c->cost += cost + 256ull * b->bypass;
+        return;
+    }
+    /* out of c, whose contexts the compiler takes for any of it */
+    low = c->low;
+    range = c->range;
+    pend = c->pend;
+    for (; run < end; run += 2) {
+        for (int i = 0; i < run[0]; i++, ctx++) {
+            cabac_code(&low, &range, &pend, &c->state[*ctx >> 1], *ctx & 1);
+            if (pend >= 32) {
+                c->low = low;
+                c->pend = pend;
+                cabac_out(c);
+                low = c->low;
+                pend = c->pend;
+            }
+        }
+        for (int i = 0; i < run[1]; i++, raw++) {
+            low = (low << (*raw >> 24)) + (uint64_t)range * (*raw & 0xffffff);
+            pend += *raw >> 24;
+            if (pend >= 32) {
+                c->low = low;
+                c->pend = pend;
+                cabac_out(c);
+                low = c->low;
+                pend = c->pend;
+            }
+        }
+    }
+    c->low = low;
+    c->range = range;
+    c->pend = pend;
+    c->bins += b->nctx + b->bypass;
+}
+
+/* Bits written so far: the words held back and the register's count */
 static uint64_t cabac_tell(const Cabac *c)
 {
     if (c->count) {
         return c->cost >> 8;
     }
-    return 8 * ((uint64_t)c->rbsp->len + c->buffered) + 23 - c->bits_left;
+    return 8 * (uint64_t)c->rbsp->len + 32 * (uint64_t)c->buffered + c->pend;
 }
 
 /* What coding @bin with context @ctx would cost now, in 1/256 bits */
@@ -798,23 +902,23 @@ static int cabac_shifts(const Cabac *c, int ctx, int bin)
 /* Flush, then rbsp_slice_segment_trailing_bits */
 static void cabac_finish(Cabac *c)
 {
-    if (c->low >> (32 - c->bits_left)) {
-        cabac_put_byte(c, c->buffered_byte + 1);
+    if (c->low >> (c->pend + 9)) {
+        cabac_put_word(c, c->buffered_word + 1);
         while (c->buffered > 1) {
-            cabac_put_byte(c, 0);
+            cabac_put_word(c, 0);
             c->buffered--;
         }
-        c->low -= 1 << (32 - c->bits_left);
+        c->low -= 1ull << (c->pend + 9);
     } else {
         if (c->buffered) {
-            cabac_put_byte(c, c->buffered_byte);
+            cabac_put_word(c, c->buffered_word);
         }
         while (c->buffered > 1) {
-            cabac_put_byte(c, 0xff);
+            cabac_put_word(c, 0xffffffff);
             c->buffered--;
         }
     }
-    cabac_put_bits(c, c->low >> 8, 24 - c->bits_left);
+    cabac_put_bits(c, c->low >> 8, c->pend + 1);
     cabac_put_bits(c, 1, 1);
     if (c->nbits) {
         cabac_put_bits(c, 0, 8 - c->nbits);
@@ -1879,7 +1983,18 @@ static int hevc_pick_mode(const HevcAn *a, int x0, int y0, int log2,
 
 /* Syntax */
 
-static void hevc_last(Cabac *c, int x, int y, int log2, int cidx)
+static inline void bins_ctx(HevcBinBuf *o, int ctx, int bin)
+{
+    o->ctx[o->b.nctx++] = ctx << 1 | bin;
+}
+
+static inline void bins_raw(HevcBinBuf *o, uint32_t v, int n)
+{
+    o->raw[o->b.nraw++] = (uint32_t)n << 24 | v;
+    o->b.bypass += n;
+}
+
+static void hevc_last(HevcBinBuf *o, int x, int y, int log2, int cidx)
 {
     int offset = cidx ? 15 : 3 * (log2 - 2) + ((log2 - 1) >> 2);
     int shift = cidx ? log2 - 2 : (log2 + 1) >> 2;
@@ -1887,32 +2002,32 @@ static void hevc_last(Cabac *c, int x, int y, int log2, int cidx)
     int gx = last_group[x], gy = last_group[y];
 
     for (int i = 0; i < gx; i++) {
-        cabac_bin(c, CTX_LAST_X + offset + (i >> shift), 1);
+        bins_ctx(o, CTX_LAST_X + offset + (i >> shift), 1);
     }
     if (gx < max) {
-        cabac_bin(c, CTX_LAST_X + offset + (gx >> shift), 0);
+        bins_ctx(o, CTX_LAST_X + offset + (gx >> shift), 0);
     }
     for (int i = 0; i < gy; i++) {
-        cabac_bin(c, CTX_LAST_Y + offset + (i >> shift), 1);
+        bins_ctx(o, CTX_LAST_Y + offset + (i >> shift), 1);
     }
     if (gy < max) {
-        cabac_bin(c, CTX_LAST_Y + offset + (gy >> shift), 0);
+        bins_ctx(o, CTX_LAST_Y + offset + (gy >> shift), 0);
     }
     if (gx > 3) {
-        cabac_bypass(c, x - last_group_min[gx], (gx >> 1) - 1);
+        bins_raw(o, x - last_group_min[gx], (gx >> 1) - 1);
     }
     if (gy > 3) {
-        cabac_bypass(c, y - last_group_min[gy], (gy >> 1) - 1);
+        bins_raw(o, y - last_group_min[gy], (gy >> 1) - 1);
     }
 }
 
-static void hevc_remaining(Cabac *c, uint32_t v, int rice)
+static void hevc_remaining(HevcBinBuf *o, uint32_t v, int rice)
 {
     if (v < (4u << rice)) {
         int q = v >> rice;
 
-        cabac_bypass(c, (1 << (q + 1)) - 2, q + 1);
-        cabac_bypass(c, v & ((1 << rice) - 1), rice);
+        bins_raw(o, ((1 << (q + 1)) - 2) << rice | (v & ((1 << rice) - 1)),
+                 q + 1 + rice);
     } else {
         int k = rice + 1, ones = 4;
 
@@ -1922,130 +2037,133 @@ static void hevc_remaining(Cabac *c, uint32_t v, int rice)
             k++;
             ones++;
         }
-        cabac_bypass(c, (1u << (ones + 1)) - 2, ones + 1);
-        cabac_bypass(c, v, k);
+        bins_raw(o, (1u << (ones + 1)) - 2, ones + 1);
+        bins_raw(o, v, k);
     }
 }
 
-/* residual_coding() */
-static void hevc_residual(HevcEnc *e, const int16_t *level, int log2,
-                          int cidx, int scan_idx, bool ts)
+/* The levels of a row of four that are not 0, from bit 0 */
+static inline uint32_t hevc_row_mask(const int16_t *lv)
 {
-    Cabac *c = &e->c;
+    return (lv[0] != 0) | (lv[1] != 0) << 1 | (lv[2] != 0) << 2 |
+           (lv[3] != 0) << 3;
+}
+
+/*
+ * residual_coding() of a block with a level, as bins; @ts is
+ * transform_skip_flag, -1 where there is none
+ */
+static void hevc_binarize(HevcBinBuf *o, const int16_t *level, int log2,
+                          int cidx, int scan_idx, int ts, bool sign_hiding)
+{
+    /* the places of 9.3.4.2.5's sigCtx in a group by the groups beside it */
+    static const uint8_t sig_near[4][16] = {
+        { 2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0 },
+        { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+    };
     int n = 1 << log2, log2sb = log2 - 2, nsb = 1 << log2sb;
     const uint8_t (*sb_scan)[2] = tables.scan[scan_idx][log2sb];
     const uint8_t (*scan)[2] = tables.scan[scan_idx][2];
-    uint8_t csbf[8][8] = { { 0 } };
-    int last_sb = -1, last_pos = 0, c1 = 1;
+    uint8_t csbf[9][9] = { { 0 } };
+    int last_sb = nsb * nsb, last_pos, c1 = 1, nrun = 0;
+    int ctx_at = 0, raw_at = 0;
+    uint32_t mask = 0;
 
-    for (int i = nsb * nsb - 1; i >= 0 && last_sb < 0; i--) {
-        for (int p = 15; p >= 0; p--) {
-            int x = sb_scan[i][0] * 4 + scan[p][0];
-            int y = sb_scan[i][1] * 4 + scan[p][1];
+    o->b.bypass = 0;
+    o->b.groups = o->b.nctx = o->b.nraw = 0;
+    while (!mask) {
+        const int16_t *g;
 
-            if (level[y * n + x]) {
-                last_sb = i;
-                last_pos = p;
-                break;
-            }
-        }
+        last_sb--;
+        g = level + (sb_scan[last_sb][1] * n + sb_scan[last_sb][0]) * 4;
+        mask = tables.scan_mask[scan_idx][0][hevc_row_mask(g) |
+                                             hevc_row_mask(g + n) << 4] |
+               tables.scan_mask[scan_idx][1][hevc_row_mask(g + 2 * n) |
+                                             hevc_row_mask(g + 3 * n) << 4];
     }
-    if (log2 == 2 && e->syn->transform_skip) {
-        cabac_bin(c, CTX_TRANSFORM_SKIP + !!cidx, ts);
+    last_pos = 31 - clz32(mask);
+    if (ts >= 0) {
+        bins_ctx(o, CTX_TRANSFORM_SKIP + !!cidx, ts);
     }
     {
         int lx = sb_scan[last_sb][0] * 4 + scan[last_pos][0];
         int ly = sb_scan[last_sb][1] * 4 + scan[last_pos][1];
 
         /* a vertical scan codes the position transposed */
-        hevc_last(c, scan_idx == 2 ? ly : lx, scan_idx == 2 ? lx : ly,
+        hevc_last(o, scan_idx == 2 ? ly : lx, scan_idx == 2 ? lx : ly,
                   log2, cidx);
+    }
+    if (o->b.nraw) {
+        ctx_at = o->run[nrun++] = o->b.nctx;
+        raw_at = o->run[nrun++] = o->b.nraw;
     }
 
     for (int i = last_sb; i >= 0; i--) {
         int xs = sb_scan[i][0], ys = sb_scan[i][1];
-        int abs_level[16], nsig = 0, first_g1 = -1, ctx_set;
-        int first_p = -1, last_p = -1;
-        uint32_t signs = 0;
+        const int16_t *g = level + (ys * n + xs) * 4;
+        int abs_level[16], nsig, first_g1 = -1, ctx_set, p = 15, base;
+        const uint8_t *sig;
+        uint32_t signs = 0, todo;
         bool infer_dc = false, escape = false, hidden;
 
+        if (i < last_sb) {
+            mask = tables.scan_mask[scan_idx][0][hevc_row_mask(g) |
+                                                 hevc_row_mask(g + n) << 4] |
+                   tables.scan_mask[scan_idx][1][hevc_row_mask(g + 2 * n) |
+                                                 hevc_row_mask(g + 3 * n)
+                                                 << 4];
+        }
         if (i < last_sb && i > 0) {
-            int right = xs + 1 < nsb ? csbf[xs + 1][ys] : 0;
-            int below = ys + 1 < nsb ? csbf[xs][ys + 1] : 0;
-            bool any = false;
-
-            for (int p = 0; p < 16 && !any; p++) {
-                any = level[(ys * 4 + scan[p][1]) * n +
-                            xs * 4 + scan[p][0]] != 0;
-            }
-            cabac_bin(c, CTX_CSBF + MIN(right + below, 1) + (cidx ? 2 : 0),
-                      any);
-            csbf[xs][ys] = any;
-            if (!any) {
+            bins_ctx(o, CTX_CSBF + (csbf[xs + 1][ys] | csbf[xs][ys + 1]) +
+                        (cidx ? 2 : 0), mask != 0);
+            if (!mask) {
                 continue;
             }
             infer_dc = true;
+        }
+        csbf[xs][ys] = 1;
+
+        base = CTX_SIG + (cidx ? 27 : 0);
+        if (log2 == 2) {
+            sig = sig_ctx_4x4;
         } else {
-            csbf[xs][ys] = 1;
-        }
-
-        for (int p = i == last_sb ? last_pos : 15; p >= 0; p--) {
-            int x = xs * 4 + scan[p][0], y = ys * 4 + scan[p][1];
-            int32_t v = level[y * n + x];
-
-            if (!(i == last_sb && p == last_pos) && !(p == 0 && infer_dc)) {
-                int sig;
-
-                if (log2 == 2) {
-                    sig = sig_ctx_4x4[(y << 2) + x];
-                } else if (x + y == 0) {
-                    sig = 0;
-                } else {
-                    int prev = (xs + 1 < nsb ? csbf[xs + 1][ys] : 0) |
-                               (ys + 1 < nsb ? csbf[xs][ys + 1] : 0) << 1;
-                    int xp = x & 3, yp = y & 3;
-
-                    switch (prev) {
-                    case 0:
-                        sig = xp + yp == 0 ? 2 : xp + yp < 3 ? 1 : 0;
-                        break;
-                    case 1:
-                        sig = yp == 0 ? 2 : yp == 1 ? 1 : 0;
-                        break;
-                    case 2:
-                        sig = xp == 0 ? 2 : xp == 1 ? 1 : 0;
-                        break;
-                    default:
-                        sig = 2;
-                        break;
-                    }
-                    if (!cidx) {
-                        sig += (xs || ys) ? 3 : 0;
-                        sig += log2 == 3 ? (scan_idx ? 15 : 9) : 21;
-                    } else {
-                        sig += log2 == 3 ? 9 : 12;
-                    }
-                }
-                cabac_bin(c, CTX_SIG + (cidx ? 27 : 0) + sig, v != 0);
-                if (v) {
-                    infer_dc = false;
-                }
-            }
-            if (v) {
-                abs_level[nsig] = abs(v);
-                signs = signs << 1 | (v < 0);
-                nsig++;
-                last_p = last_p < 0 ? p : last_p;
-                first_p = p;
+            sig = sig_near[csbf[xs + 1][ys] | csbf[xs][ys + 1] << 1];
+            if (!cidx) {
+                base += (i ? 3 : 0) +
+                        (log2 == 3 ? (scan_idx ? 15 : 9) : 21);
+            } else {
+                base += log2 == 3 ? 9 : 12;
             }
         }
-        if (!nsig) {
+        if (i == last_sb) {
+            p = last_pos - 1;
+        }
+        for (; p > 0; p--) {
+            bins_ctx(o, base + sig[scan[p][1] * 4 + scan[p][0]], mask >> p & 1);
+        }
+        /* the first place: not coded where it must hold a level */
+        if (!p && !(infer_dc && mask == 1)) {
+            bins_ctx(o, i ? base + sig[0] : CTX_SIG + (cidx ? 27 : 0),
+                     mask & 1);
+        }
+        if (!mask) {
             continue;
         }
-        /* the first one's sign in the parity, hevc_hide_signs() */
-        hidden = e->syn->sign_hiding && last_p - first_p > 3;
+        nsig = 0;
+        for (todo = mask; todo; nsig++) {
+            int k = 31 - clz32(todo);
+            int v = g[scan[k][1] * n + scan[k][0]];
 
-        e->st->coded_4x4++;
+            abs_level[nsig] = abs(v);
+            signs = signs << 1 | (v < 0);
+            todo ^= 1u << k;
+        }
+        /* the first one's sign in the parity, hevc_hide_signs() */
+        hidden = sign_hiding && 31 - clz32(mask) - ctz32(mask) > 3;
+
+        o->b.groups++;
         ctx_set = (i > 0 && !cidx) ? 2 : 0;
         if (c1 == 0) {
             ctx_set++;
@@ -2054,7 +2172,7 @@ static void hevc_residual(HevcEnc *e, const int16_t *level, int log2,
         for (int k = 0; k < MIN(nsig, 8); k++) {
             int g1 = abs_level[k] > 1;
 
-            cabac_bin(c, CTX_GT1 + (cidx ? 16 : 0) + ctx_set * 4 + c1, g1);
+            bins_ctx(o, CTX_GT1 + (cidx ? 16 : 0) + ctx_set * 4 + c1, g1);
             if (g1) {
                 c1 = 0;
                 if (first_g1 < 0) {
@@ -2069,18 +2187,18 @@ static void hevc_residual(HevcEnc *e, const int16_t *level, int log2,
         if (first_g1 >= 0) {
             int g2 = abs_level[first_g1] > 2;
 
-            cabac_bin(c, CTX_GT2 + (cidx ? 4 : 0) + ctx_set, g2);
+            bins_ctx(o, CTX_GT2 + (cidx ? 4 : 0) + ctx_set, g2);
             escape |= g2;
         }
-        cabac_bypass(c, signs >> hidden, nsig - hidden);
+        bins_raw(o, signs >> hidden, nsig - hidden);
         if (escape || nsig > 8) {
             int rice = 0, first2 = 1;
 
             for (int k = 0; k < nsig; k++) {
-                int base = k < 8 ? 2 + first2 : 1;
+                int from = k < 8 ? 2 + first2 : 1;
 
-                if (abs_level[k] >= base) {
-                    hevc_remaining(c, abs_level[k] - base, rice);
+                if (abs_level[k] >= from) {
+                    hevc_remaining(o, abs_level[k] - from, rice);
                     if (abs_level[k] > 3 * (1 << rice)) {
                         rice = MIN(rice + 1, 4);
                     }
@@ -2090,7 +2208,51 @@ static void hevc_residual(HevcEnc *e, const int16_t *level, int log2,
                 }
             }
         }
+        o->run[nrun++] = o->b.nctx - ctx_at;
+        o->run[nrun++] = o->b.nraw - raw_at;
+        ctx_at = o->b.nctx;
+        raw_at = o->b.nraw;
     }
+    if (o->b.nctx > ctx_at) {
+        o->run[nrun++] = o->b.nctx - ctx_at;
+        o->run[nrun++] = 0;
+    }
+    o->b.nrun = nrun;
+}
+
+/* The same as one piece of memory */
+static HevcBins *hevc_bins_new(const HevcEnc *e, const int16_t *level,
+                               int log2, int cidx, int scan_idx, bool ts)
+{
+    QEMU_UNINITIALIZED HevcBinBuf o;
+    HevcBins *b;
+    uint16_t *p;
+
+    hevc_binarize(&o, level, log2, cidx, scan_idx,
+                  log2 == 2 && e->syn->transform_skip ? ts : -1,
+                  e->syn->sign_hiding);
+    b = g_malloc(sizeof(*b) + o.b.nraw * 4 + (o.b.nctx + o.b.nrun) * 2);
+    *b = o.b;
+    memcpy(b->data, o.raw, o.b.nraw * 4);
+    p = (uint16_t *)(b->data + o.b.nraw);
+    memcpy(p, o.ctx, o.b.nctx * 2);
+    memcpy(p + o.b.nctx, o.run, o.b.nrun * 2);
+    return b;
+}
+
+static void hevc_bins_free(HevcBins **b, int n)
+{
+    for (int i = 0; i < n; i++) {
+        g_free(b[i]);
+        b[i] = NULL;
+    }
+}
+
+/* residual_coding() */
+static void hevc_residual(HevcEnc *e, const HevcBins *bins)
+{
+    cabac_play(&e->c, bins);
+    e->st->coded_4x4 += bins->groups;
 }
 
 /*
@@ -2536,7 +2698,22 @@ static int hevc_mpm_idx(const int *cand, int mode)
     return -1;
 }
 
-static void hevc_intra_emit(HevcEnc *e, const HevcCand *cd)
+/* The bins of a candidate's levels, if it has not got them */
+static const HevcBins *hevc_cand_bins(const HevcEnc *e, HevcCand *cd, int k)
+{
+    if (!cd->bins[k]) {
+        int log2 = cd->nxn ? 2 : k < 4 ? cd->log2 : cd->log2 - 1;
+        int cidx = MAX(k - 3, 0);
+        int mode = cidx ? cd->cpred : cd->nxn ? cd->nmode[k] : cd->mode;
+
+        cd->bins[k] = hevc_bins_new(e, cd->level[cidx] + (cidx ? 0 : k * 16),
+                                    log2, cidx, hevc_scan_idx(mode, log2, cidx),
+                                    cd->nxn && !cidx && (cd->nts >> k & 1));
+    }
+    return cd->bins[k];
+}
+
+static void hevc_intra_emit(HevcEnc *e, HevcCand *cd)
 {
     Cabac *c = &e->c;
     int x0 = cd->x, y0 = cd->y, log2 = cd->log2, n = 1 << log2;
@@ -2587,15 +2764,12 @@ static void hevc_intra_emit(HevcEnc *e, const HevcCand *cd)
                 e->qp_delta_coded = true;
             }
             if (lc) {
-                hevc_residual(e, cd->level[0] + q * 16, 2, 0,
-                              hevc_scan_idx(cd->nmode[q], 2, 0),
-                              cd->nts >> q & 1);
+                hevc_residual(e, hevc_cand_bins(e, cd, q));
             }
             if (q == 3) {
                 for (int i = 1; i < 3; i++) {
                     if (cbf[i]) {
-                        hevc_residual(e, cd->level[i], 2, i,
-                                      hevc_scan_idx(cd->cpred, 2, i), false);
+                        hevc_residual(e, hevc_cand_bins(e, cd, 3 + i));
                     }
                 }
             }
@@ -2618,10 +2792,7 @@ static void hevc_intra_emit(HevcEnc *e, const HevcCand *cd)
     }
     for (int i = 0; i < 3; i++) {
         if (cbf[i]) {
-            hevc_residual(e, cd->level[i], i ? log2 - 1 : log2, i,
-                          hevc_scan_idx(i ? cd->cpred : mode,
-                                        i ? log2 - 1 : log2, i),
-                          false);
+            hevc_residual(e, hevc_cand_bins(e, cd, i ? 3 + i : 0));
         }
     }
     e->st->cus[log2 - LOG2_MIN_CB]++;
@@ -2646,10 +2817,11 @@ static void hevc_kind(HevcEnc *e, int x0, int y0, int n, int kind)
 
 /*
  * The transform tree of an inter block with a residual: one transform block,
- * inter with the intra's depth as nothing else is known of it
+ * inter with the intra's depth as nothing else is known of it. @bins are its
+ * levels' where they have been made, and keep them
  */
 static void hevc_inter_tu(HevcEnc *e, int log2, int cbf_bits,
-                          const int16_t *const level[3])
+                          const int16_t *const level[3], HevcBins **bins)
 {
     Cabac *c = &e->c;
     bool cbf[3] = { cbf_bits & 1, cbf_bits >> 1 & 1, cbf_bits >> 2 };
@@ -2668,7 +2840,11 @@ static void hevc_inter_tu(HevcEnc *e, int log2, int cbf_bits,
     }
     for (int i = 0; i < 3; i++) {
         if (cbf[i]) {
-            hevc_residual(e, level[i], i ? log2 - 1 : log2, i, 0, false);
+            if (!bins[i]) {
+                bins[i] = hevc_bins_new(e, level[i], i ? log2 - 1 : log2, i, 0,
+                                        false);
+            }
+            hevc_residual(e, bins[i]);
         }
     }
 }
@@ -2776,7 +2952,7 @@ static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd)
 }
 
 /* A block of a P picture merged with candidate 0, with a residual */
-static void hevc_zinter_emit(HevcEnc *e, const HevcCand *cd, int ctx)
+static void hevc_zinter_emit(HevcEnc *e, HevcCand *cd, int ctx)
 {
     Cabac *c = &e->c;
     int n = 1 << cd->log2;
@@ -2790,7 +2966,7 @@ static void hevc_zinter_emit(HevcEnc *e, const HevcCand *cd, int ctx)
     if (e->syn->merge_cands > 1) {
         cabac_bin(c, CTX_MERGE_IDX, 0);
     }
-    hevc_inter_tu(e, cd->log2, cd->icbf, level);
+    hevc_inter_tu(e, cd->log2, cd->icbf, level, cd->ibins);
     hevc_set_map(e, e->mode, cd->x, cd->y, n, MODE_DC);
     hevc_kind(e, cd->x, cd->y, n, cd->icbf & 1 ? 3 : 2);
     e->st->cus[cd->log2 - LOG2_MIN_CB]++;
@@ -2956,6 +3132,7 @@ static void hevc_ensure_cand(HevcEnc *e, HevcCand *cd)
         return;
     }
     hevc_an_init(&a, e, nb, e->rec, e->qp);
+    hevc_bins_free(cd->bins, 6);
     hevc_analyze(&a, cd);
 }
 
@@ -2991,6 +3168,21 @@ static int hevc_z8(const HevcEnc *e, int x0, int y0)
         z |= ((x >> b) & 1) << (2 * b) | ((y >> b) & 1) << (2 * b + 1);
     }
     return z;
+}
+
+/* The bins of all the levels of an I picture's block, whose turn will come */
+static void hevc_cand_all_bins(const HevcEnc *e, HevcCand *cd)
+{
+    for (int k = 0; k < 4; k++) {
+        if (cd->nxn ? cd->ncbf >> k & 1 : !k && (cd->cbf & 1)) {
+            hevc_cand_bins(e, cd, k);
+        }
+    }
+    for (int i = 1; i < 3; i++) {
+        if (cd->cbf >> i & 1) {
+            hevc_cand_bins(e, cd, 3 + i);
+        }
+    }
 }
 
 /* The next coding block: a thread's, or this one's to make */
@@ -3038,6 +3230,8 @@ static void hevc_coding_unit(HevcEnc *e, int x0, int y0, int log2)
         hevc_inter_cu(e, cd);
     }
     hevc_set_map(e, e->qpy, x0, y0, n, hevc_cu_qpy(e));
+    hevc_bins_free(cd->bins, 6);
+    hevc_bins_free(cd->ibins, 3);
 }
 
 typedef struct HevcSplit {
@@ -3146,6 +3340,7 @@ static void hevc_split_node(HevcSplit *s, int x0, int y0, int log2, int hint)
                 }
             }
             memcpy(rf, cd->refs, 8 * n + 3);
+            hevc_cand_all_bins(e, f);
         }
         return;
     }
@@ -3354,6 +3549,7 @@ static void hevc_rd_commit(HevcSplit *s, int x0, int y0, int log2,
             }
         }
         memcpy(rf, cd->refs, 8 * n + 3);
+        hevc_cand_all_bins(e, f);
     }
 }
 
@@ -3716,6 +3912,7 @@ static void hevc_slice_close(HevcEnc *e, int s)
     }
     g_byte_array_free(e->rbsp, true);
     e->rbsp = NULL;
+    hevc_bins_free(e->scratch.bins, 6);
 }
 
 static void hevc_code_ctb(HevcEnc *e, uint32_t i, uint32_t j)
@@ -3861,6 +4058,7 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
         cd->iready = false;
         if (e->exact) {
             hevc_analyze(a, cd);
+            hevc_cand_all_bins(e, cd);
             continue;
         }
         cd->ssd_skip = hevc_ssd(e, cd->x, cd->y, 1 << cd->log2, e->ref);
@@ -5114,7 +5312,10 @@ static void hevc_pinter_emit(HevcEnc *e, int x0, int y0, int log2, int ctx,
         const int16_t *const level[3] = { ic->level[0], ic->level[1],
                                           ic->level[2] };
 
-        hevc_inter_tu(e, log2, ic->cbf, level);
+        HevcBins *bins[3] = { NULL };
+
+        hevc_inter_tu(e, log2, ic->cbf, level, bins);
+        hevc_bins_free(bins, 3);
     }
     hevc_set_map(e, e->mode, x0, y0, n, MODE_DC);
     hevc_mark(e, x0, y0, n, true, ic->mv, cbf[0]);
@@ -6290,6 +6491,7 @@ static void hevc_spec_row(HevcWave *w, uint32_t row, bool lead)
             hevc_wave_code(w);
         }
     }
+    hevc_bins_free(sh->scratch.bins, 6);
 }
 
 static void hevc_search_wave(HevcEnc *e, int threads)
