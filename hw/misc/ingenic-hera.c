@@ -425,33 +425,78 @@ static void hera_interleave(uint8_t *uv, const uint8_t *u, const uint8_t *v,
     }
 }
 
-typedef uint8_t hera_v16b __attribute__((vector_size(16)));
-typedef uint16_t hera_v16h __attribute__((vector_size(32)));
+/* The sixteen bytes at @p, and sums of their differences from others */
+#if defined(CONFIG_AVX2_OPT)
+typedef __m128i HeraV;
 
-static inline hera_v16b hera_load(const uint8_t *p)
+#define hera_load(p)        _mm_loadu_si128((const __m128i *)(p))
+#define hera_and(a, b)      _mm_and_si128(a, b)
+#define hera_min(a, b)      _mm_min_epu8(a, b)
+#define hera_max(a, b)      _mm_max_epu8(a, b)
+#define hera_sad(s, a, b)   _mm_add_epi64(s, _mm_sad_epu8(a, b))
+
+static inline uint32_t hera_total(HeraV s)
 {
-    hera_v16b v;
+    return _mm_cvtsi128_si32(s) + _mm_cvtsi128_si32(_mm_srli_si128(s, 8));
+}
+#elif defined(__ARM_NEON)
+typedef uint8x16_t HeraV;
+
+#define hera_load(p)        vld1q_u8(p)
+#define hera_and(a, b)      vandq_u8(a, b)
+#define hera_min(a, b)      vminq_u8(a, b)
+#define hera_max(a, b)      vmaxq_u8(a, b)
+#define hera_sad(s, a, b)                                                   \
+    vreinterpretq_u8_u16(vpadalq_u8(vreinterpretq_u16_u8(s), vabdq_u8(a, b)))
+
+static inline uint32_t hera_total(HeraV s)
+{
+    return vaddlvq_u16(vreinterpretq_u16_u8(s));
+}
+#else
+typedef struct HeraV {
+    union {
+        uint8_t b[16];
+        uint32_t sum;
+    };
+} HeraV;
+
+static inline HeraV hera_load(const uint8_t *p)
+{
+    HeraV v;
 
     memcpy(&v, p, sizeof(v));
     return v;
 }
 
-static inline hera_v16b hera_absdiff(hera_v16b a, hera_v16b b)
-{
-    hera_v16b m = (hera_v16b)(a > b);
-
-    return ((a - b) & m) | ((b - a) & ~m);
-}
-
-static inline uint32_t hera_hsum(const hera_v16h *v)
-{
-    uint32_t sum = 0;
-
-    for (int i = 0; i < 16; i++) {
-        sum += (*v)[i];
+#define HERA_EACH(name, expr)                                               \
+    static inline HeraV name(HeraV x, HeraV y)                              \
+    {                                                                       \
+        for (int i = 0; i < 16; i++) {                                      \
+            uint8_t a = x.b[i], b = y.b[i];                                 \
+                                                                            \
+            x.b[i] = (expr);                                                \
+        }                                                                   \
+        return x;                                                           \
     }
-    return sum;
+
+HERA_EACH(hera_and, a & b)
+HERA_EACH(hera_min, MIN(a, b))
+HERA_EACH(hera_max, MAX(a, b))
+
+static inline HeraV hera_sad(HeraV s, HeraV a, HeraV b)
+{
+    for (int i = 0; i < 16; i++) {
+        s.sum += abs(a.b[i] - b.b[i]);
+    }
+    return s;
 }
+
+static inline uint32_t hera_total(HeraV s)
+{
+    return s.sum;
+}
+#endif
 
 /*
  * The statistics libimp's H.265 rate control reads back after a picture,
@@ -469,49 +514,55 @@ static void hera_h265_stats(const IngenicHeraJob *j, const uint8_t *rec,
                             uint32_t u0, uint32_t u1, HeraStats *hs)
 {
     uint32_t w = j->w, h = j->h, uw = w / 16;
-    const hera_v16b keep = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                             -1, -1, -1, 0 };
+    static const uint8_t left[16] = {
+        255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 0,
+    };
+    static const uint8_t none[16];
+    const HeraV keep = hera_load(left), zero = hera_load(none);
 
     hs->units = uw * (u1 - u0);
     for (uint32_t uy = u0; uy < u1; uy++) {
         for (uint32_t ux = 0; ux < uw; ux++) {
-            hera_v16h gacc = { 0 }, sacc = { 0 }, ssacc = { 0 };
-            hera_v16b hi = { 0 }, lo = { -1, -1, -1, -1, -1, -1, -1, -1, -1,
-                                         -1, -1, -1, -1, -1, -1, -1 };
-            uint32_t g, sad = 0, range = 0;
+            size_t at = (size_t)uy * 16 * w + ux * 16;
+            HeraV a = hera_load(rec + at), hi = a, lo = a;
+            HeraV grad = zero, sad = zero, ssad = zero;
+            uint8_t h16[16], l16[16];
+            uint32_t g, range = 0;
 
             for (uint32_t y = 0; y < 16; y++) {
-                size_t off = (size_t)(uy * 16 + y) * w + ux * 16;
-                hera_v16b a = hera_load(rec + off), nx = a;
-                hera_v16b mh = (hera_v16b)(a > hi), ml = (hera_v16b)(a < lo);
+                size_t off = at + y * w;
+                uint8_t end[16];
+                HeraV nx, below;
 
-                hi = (a & mh) | (hi & ~mh);
-                lo = (a & ml) | (lo & ~ml);
+                hi = hera_max(hi, a);
+                lo = hera_min(lo, a);
                 /* the 16th sample has no right neighbour in its unit */
                 if (off + 17 <= (size_t)w * h) {
                     nx = hera_load(rec + off + 1);
                 } else {
-                    memcpy(&nx, rec + off + 1, 15);
+                    memcpy(end, rec + off + 1, 15);
+                    end[15] = 0;
+                    nx = hera_load(end);
                 }
-                gacc += __builtin_convertvector(hera_absdiff(a, nx) & keep,
-                                                hera_v16h);
-                if (y < 15) {
-                    gacc += __builtin_convertvector(
-                        hera_absdiff(a, hera_load(rec + off + w)),
-                        hera_v16h);
-                }
+                grad = hera_sad(grad, hera_and(a, keep), hera_and(nx, keep));
                 if (j->ref_y) {
-                    sacc += __builtin_convertvector(
-                        hera_absdiff(a, hera_load(j->ref_y + off)),
-                        hera_v16h);
-                    ssacc += __builtin_convertvector(
-                        hera_absdiff(hera_load(j->y + off),
-                                     hera_load(j->ref_y + off)), hera_v16h);
+                    HeraV r = hera_load(j->ref_y + off);
+
+                    sad = hera_sad(sad, a, r);
+                    ssad = hera_sad(ssad, hera_load(j->y + off), r);
+                }
+                if (y < 15) {
+                    below = hera_load(rec + off + w);
+                    grad = hera_sad(grad, a, below);
+                    a = below;
                 }
             }
-            g = hera_hsum(&gacc);
+            g = hera_total(grad);
+            memcpy(h16, &hi, 16);
+            memcpy(l16, &lo, 16);
             for (int i = 0; i < 16; i++) {
-                range = MAX(range, (uint32_t)hi[i] - (uint32_t)lo[i]);
+                range = MAX(range, h16[i] - l16[i]);
             }
             hs->n_g32 += g > 32;
             hs->n_g512 += g > 512;
@@ -519,10 +570,9 @@ static void hera_h265_stats(const IngenicHeraJob *j, const uint8_t *rec,
             hs->n_flat += range == 0;
             hs->grad += g;
             if (j->ref_y) {
-                sad = hera_hsum(&sacc);
-                hs->sad_src += hera_hsum(&ssacc);
-                hs->n_sad128 += sad > 128;
-                hs->sad += sad;
+                hs->sad_src += hera_total(ssad);
+                hs->n_sad128 += hera_total(sad) > 128;
+                hs->sad += hera_total(sad);
             }
         }
     }

@@ -273,6 +273,7 @@ typedef struct HevcTables {
      * 2i + 1, and at i those of the 4 << lv points' 4j + 1 and 4j + 3
      */
     int32_t fwd[32][8], inv[4][16][8];
+    int64_t lambda[52];
     uint32_t norm2[6];          /* the largest square norm of 1 << i points */
     /* by pStateIdx << 2 | valMps << 1 | bin: the next state, and the bits */
     uint8_t next[256];
@@ -481,6 +482,7 @@ typedef struct HevcEnc {
     uint32_t ctbs_w, ctbs_h;
     int qp, qp_c[2];
     const uint8_t *src[3];      /* Y, Cb, Cr */
+    const uint8_t *src_uv;      /* what Cb and Cr come from, row by row */
     uint32_t src_stride[3];
     uint8_t *rec[3];            /* the picture as the decoder has it */
     uint8_t *cand[3];           /* reconstruction of the intra candidates */
@@ -578,6 +580,7 @@ struct HevcAn {
     bool no_rec;                /* only the inter coding's levels are asked */
     int16_t *level;             /* HEVC_CAND_LEVELS for the candidates */
     HevcArena *arena;           /* and what they leave: the row's */
+    struct HevcDiff *diff;
 };
 
 static void hevc_tables_init(void)
@@ -601,6 +604,9 @@ static void hevc_tables_init(void)
             }
             tables.dct[k][n] = sign * dct_cos[m];
         }
+    }
+    for (int qp = 0; qp < 52; qp++) {
+        tables.lambda[qp] = lround(256 * 0.57 * pow(2, (qp - 12) / 3.0));
     }
     for (int k = 0; k < 32 * 4; k++) {
         int log2 = 2 + k / 32, n = 1 << log2;
@@ -1027,7 +1033,7 @@ static void hevc_ref(const HevcAn *a, int cidx, int x0, int y0, int n,
     const HevcEnc *e = a->e;
     int sub = cidx ? 2 : 1, stride = e->w / sub, count = 4 * n + 1;
     int w = e->w / sub, h = e->h / sub, top = e->slice_y / sub;
-    int u = 4 / sub, len;       /* what a 4x4 luma block has of the side */
+    int u = 8 / sub, len;       /* what the least coding block has of a side */
     bool any = false;
 
     for (int i = 0; i < count; i += len) {
@@ -2476,7 +2482,7 @@ static uint64_t hevc_ssd(const HevcEnc *e, int x0, int y0, int n,
 
 static int64_t hevc_lambda(int qp)
 {
-    return lround(256 * 0.57 * pow(2, (qp - 12) / 3.0));
+    return tables.lambda[qp];
 }
 
 /*
@@ -3100,13 +3106,34 @@ static void hevc_skip_cu(HevcEnc *e, HevcCand *cd, int ctx)
 
 static void hevc_ensure_cand(HevcEnc *e, HevcCand *cd);
 
+/* A block's difference from the last picture's at its own place, by plane */
+typedef struct HevcDiff {
+    int16_t res[3][32 * 32];
+    uint32_t sad[3], ssd[3];
+} HevcDiff;
+
+static uint64_t hevc_diff_ref(const HevcEnc *e, int x0, int y0, int n,
+                              HevcDiff *d)
+{
+    for (int i = 0; i < 3; i++) {
+        int sub = i ? 2 : 1, stride = e->w / sub;
+        int bx = x0 / sub, by = y0 / sub, ss = e->src_stride[i];
+
+        hevc_kern->diff(n / sub, e->src[i] + by * ss + bx, ss,
+                        e->ref[i] + by * stride + bx, stride, d->res[i],
+                        &d->sad[i], &d->ssd[i]);
+    }
+    return (uint64_t)d->ssd[0] + d->ssd[1] + d->ssd[2];
+}
+
 /*
  * The block predicted from the last picture's samples at its own place (the
  * zero vector) with the residual of the source against them: levels,
  * reconstruction (in the inter plane) and error. Only the source, the
- * reference and the QP go in, so a thread's candidate is the final one.
+ * reference and the QP go in, so a thread's candidate is the final one. @d
+ * is the difference, which it does not keep
  */
-static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd)
+static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd, HevcDiff *d)
 {
     const HevcEnc *e = a->e;
     int x0 = cd->x, y0 = cd->y, log2 = cd->log2;
@@ -3121,13 +3148,12 @@ static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd)
         const uint8_t *rf = e->ref[i] + by * stride + bx;
         QEMU_UNINITIALIZED uint8_t none[32 * 32];
         uint8_t *rec = a->no_rec ? none : e->irec[i] + by * stride + bx;
-        QEMU_UNINITIALIZED int16_t res[32 * 32];
+        int16_t *res = d->res[i];
         int signs = 0;
         int qpi = i ? a->qp_c[i - 1] : a->qp;
-        uint32_t sad, ssd;
+        uint32_t ssd = d->ssd[i];
 
-        hevc_kern->diff(m, src, ss, rf, stride, res, &sad, &ssd);
-        if (!hevc_levels_vanish(sad, ssd, sz, qpi, HEVC_ROUND_ZERO)) {
+        if (!hevc_levels_vanish(d->sad[i], ssd, sz, qpi, HEVC_ROUND_ZERO)) {
             signs = hevc_quant(res, sz, qpi, !e->pic->scaling_list,
                                e->syn->sign_hiding, true, HEVC_ROUND_ZERO, 0,
                                cd->ilevel[i], HEVC_TX_DCT, NULL);
@@ -3183,9 +3209,13 @@ static void hevc_cand_again(HevcEnc *e, HevcCand *cd, int kind)
         cd->ready = false;
         hevc_ensure_cand(e, cd);
     } else {
+        QEMU_UNINITIALIZED HevcDiff d;
+
         hevc_cand_levels(cd, e->scratch_level);
+        hevc_diff_ref(e, cd->x, cd->y, 1 << cd->log2, &d);
         hevc_analyze_inter(&(HevcAn){ .e = e, .qp = e->qp, .no_rec = true,
-                                      .qp_c = { e->qp_c[0], e->qp_c[1] } }, cd);
+                                      .qp_c = { e->qp_c[0], e->qp_c[1] } },
+                           cd, &d);
         cd->lacks &= ~2;
     }
 }
@@ -3237,10 +3267,13 @@ static bool hevc_inter_cu(HevcEnc *e, HevcCand *cd)
     } else {
         hevc_ensure_cand(e, cd);
         if (!cd->iready) {
+            QEMU_UNINITIALIZED HevcDiff d;
+
             hevc_cand_levels(cd, e->scratch_level);
+            hevc_diff_ref(e, x0, y0, n, &d);
             hevc_analyze_inter(&(HevcAn){ .e = e, .qp = e->qp,
                                           .qp_c = { e->qp_c[0], e->qp_c[1] } },
-                               cd);
+                               cd, &d);
         }
     }
     /*
@@ -4050,6 +4083,24 @@ static void hevc_sao(HevcEnc *e, uint32_t rx, uint32_t ry)
     }
 }
 
+/* Deinterleave the chroma of the source's luma rows from @y0 to @y1 */
+static void hevc_chroma_rows(const HevcEnc *e, uint32_t y0, uint32_t y1)
+{
+    uint32_t cw = e->w / 2;
+
+    for (uint32_t y = y0 / 2; y < y1 / 2; y++) {
+        const uint8_t *restrict uv = e->src_uv +
+                                     (size_t)y * e->src_stride[0];
+        uint8_t *restrict cb = (uint8_t *)e->src[1] + (size_t)y * cw;
+        uint8_t *restrict cr = (uint8_t *)e->src[2] + (size_t)y * cw;
+
+        for (uint32_t x = 0; x < cw; x++) {
+            cb[x] = uv[2 * x];
+            cr[x] = uv[2 * x + 1];
+        }
+    }
+}
+
 static int hevc_threads(int threads)
 {
     if (threads > 0) {
@@ -4252,6 +4303,32 @@ static bool hevc_skip_likely(const HevcEnc *sh, const HevcCand *cd)
 }
 
 /*
+ * Have the next CTB's source and reference on their way: its rows are pages
+ * apart, which no host's own prefetching follows
+ */
+static void hevc_fetch_ctb(const HevcEnc *e, uint32_t i, uint32_t j)
+{
+    int ctb = 1 << e->syn->log2_ctb;
+
+    if (i >= e->ctbs_w) {
+        return;
+    }
+    for (int c = 0; c < 3; c++) {
+        int n = c ? ctb / 2 : ctb, st = e->w >> !!c;
+        int rows = MIN(n, (int)(e->h >> !!c) - (int)j * n);
+
+        for (int y = 0; y < rows; y++) {
+            __builtin_prefetch(e->src[c] + (j * n + y) * e->src_stride[c] +
+                               i * n);
+            if (e->ref[0]) {
+                __builtin_prefetch(e->ref[c] + (size_t)(j * n + y) * st +
+                                   i * n);
+            }
+        }
+    }
+}
+
+/*
  * The candidates of one CTB. Where the neighbours are a guess, so is each
  * block's final form: @sh codes the blocks as the entropy coder will, but
  * its contexts only have the CTBs of this row behind them, and counted
@@ -4269,6 +4346,7 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
         hevc_split_ctb(a, e, i, j);
         return;
     }
+    hevc_fetch_ctb(e, i + 1, j);
     hevc_an_qp(a, qp);
     sh->qp = qp;
     sh->qp_c[0] = a->qp_c[0];
@@ -4295,10 +4373,10 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
             hevc_cand_all_bins(e, a->arena, cd);
             continue;
         }
-        cd->ssd_skip = hevc_ssd(e, cd->x, cd->y, 1 << cd->log2, e->ref);
+        cd->ssd_skip = hevc_diff_ref(e, cd->x, cd->y, 1 << cd->log2, a->diff);
         if (!hevc_skip_likely(sh, cd)) {
             hevc_analyze(a, cd);
-            hevc_analyze_inter(a, cd);
+            hevc_analyze_inter(a, cd, a->diff);
         }
         sh->qp_pred = sh->qp_grp = qp;
         sh->qp_delta_coded = false;
@@ -4351,10 +4429,12 @@ static void hevc_wave_row(HevcWave *w, uint32_t row, bool lead)
     };
     HevcAn a;
     g_autofree int16_t *level = g_new(int16_t, HEVC_CAND_LEVELS);
+    g_autofree HevcDiff *diff = g_new(HevcDiff, 1);
 
     hevc_an_init(&a, e, nb, e->cand, 0);
     a.level = level;
     a.arena = sh.arena = &w->arena[row];
+    a.diff = diff;
     if (!e->exact) {
         a.skipmap = e->spec_skip;
         a.intermap = e->spec_inter;
@@ -4365,6 +4445,9 @@ static void hevc_wave_row(HevcWave *w, uint32_t row, bool lead)
     }
     cabac_init(&sh.c, e->pic->cabac_init_idc ? 2 : 1, e->pic->qp, none);
     sh.c.count = true;
+    /* no block takes the source's chroma of another row */
+    hevc_chroma_rows(e, row << e->syn->log2_ctb,
+                     MIN((row + 1) << e->syn->log2_ctb, e->h));
     for (uint32_t i = 0; i < e->ctbs_w; i++) {
         if (row && !(i % HEVC_WAVE_BATCH)) {
             hevc_wave_wait(w, row - 1, MIN(i + HEVC_WAVE_BATCH + 1, e->ctbs_w));
@@ -7071,9 +7154,6 @@ void ingenic_avpu_hevc_forget(IngenicAvpuHevc *h)
 typedef struct HevcBands {
     HevcEnc *e;
     int dir;
-    const uint8_t *uv, *from;
-    uint32_t stride;
-    uint8_t *src_c;
 } HevcBands;
 
 static void hevc_deblock_band(void *opaque, uint32_t i)
@@ -7084,23 +7164,12 @@ static void hevc_deblock_band(void *opaque, uint32_t i)
                       MIN((i + 1) * HEVC_BAND, b->e->h));
 }
 
-/* Deinterleave the chroma */
-static void hevc_begin_band(void *opaque, uint32_t i)
+static void hevc_chroma_band(void *opaque, uint32_t i)
 {
     const HevcBands *b = opaque;
-    HevcEnc *e = b->e;
-    uint32_t y0 = i * HEVC_BAND, y1 = MIN(y0 + HEVC_BAND, e->h), cw = e->w / 2;
 
-    for (uint32_t y = y0 / 2; y < y1 / 2; y++) {
-        const uint8_t *restrict uv = b->uv + (size_t)y * b->stride;
-        uint8_t *restrict cb = b->src_c + (size_t)y * cw;
-        uint8_t *restrict cr = cb + (size_t)cw * (e->h / 2);
-
-        for (uint32_t x = 0; x < cw; x++) {
-            cb[x] = uv[2 * x];
-            cr[x] = uv[2 * x + 1];
-        }
-    }
+    hevc_chroma_rows(b->e, i * HEVC_BAND,
+                     MIN((i + 1) * HEVC_BAND, b->e->h));
 }
 
 /* Whether this picture is coded by the motion search */
@@ -7185,6 +7254,7 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
     e.rec[1] = e.rec[0] + e.w * e.h;
     e.rec[2] = e.rec[1] + cw * ch;
     e.src[0] = y;
+    e.src_uv = uv;
     e.src_stride[0] = stride;
     e.src[1] = src_c;
     e.src[2] = src_c + cw * ch;
@@ -7212,10 +7282,6 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
     }
     threads = hevc_threads(pic->threads);
     nb = DIV_ROUND_UP(e.h, HEVC_BAND);
-    bands.uv = uv;
-    bands.stride = stride;
-    bands.src_c = src_c;
-    ingenic_avpu_hevc_par(threads, nb, hevc_begin_band, &bands);
 
     ctb = 1 << e.syn->log2_ctb;
     ctbs_w = DIV_ROUND_UP(e.w, ctb);
@@ -7255,6 +7321,7 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
     if (hevc_searches(&e)) {
         bool same = h && h->w == e.w && h->h == e.h;
 
+        ingenic_avpu_hevc_par(threads, nb, hevc_chroma_band, &bands);
         hevc_search_begin(&e, same ? h->mvf : NULL);
         e.row_ctx = same && h->rows == ctbs_h ? h->row_ctx : NULL;
         e.row_ctx_new = h ? g_malloc(ctbs_h * CTX_COUNT) : NULL;
@@ -7304,11 +7371,13 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
         hevc_run_wave(&e, threads, NULL, hevc_wave_row, hevc_code_ctb);
         hevc_slice_close(&e, 0);
     } else {
-        const uint8_t *around[3] = { e.cand[0], e.cand[1], e.cand[2] };
+        const uint8_t *from[3] = { e.cand[0], e.cand[1], e.cand[2] };
         HevcAn san;
 
+        ingenic_avpu_hevc_par(threads, nb, hevc_chroma_band, &bands);
+
         if (e.vsplit) {
-            hevc_an_init(&san, &e, around, e.cand, 0);
+            hevc_an_init(&san, &e, from, e.cand, 0);
             e.san = &san;
         }
         for (int s = 0; s < nsl; s++) {
