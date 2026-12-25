@@ -17,7 +17,7 @@
 
 #define HDMI            0x13380000
 #define HDMI_PHY        0x10075000
-#define H_RXSENSE       0x410
+#define H_PHY_EVENT       0x410
 #define H_IRQ_STATUS    0x414
 #define H_IRQ_MASK      0x614
 #define H_DDC_SLAVE     0x1f800
@@ -25,8 +25,17 @@
 #define H_DDC_RDATA     0x1f80c
 #define H_DDC_CMD       0x1f810
 #define H_DDC_SEGMENT   0x1f828
+#define H_PHY_MUTE      0x610
+#define H_PHY_STAT0     0xc010
+#define H_PHY_MASK0     0xc018
+#define H_PHY_POL0      0xc01c
+#define PB              0x10011000
+#define PB31            (1u << 31)
 #define PHYRSTZ         0x10014
 #define PHY_POWER       0x2c0
+#define PHY_PRE_PLL     0x280
+#define PHY_POST_PLL    0x2a8
+#define PHY_SENSE_ON    0x330
 #define PHY_SENSE       0x334
 #define VDAC            0x10076000
 #define CPM_CLKGR0      0x10000030
@@ -121,18 +130,142 @@ static void test_gate(void)
     qtest_quit(qts);
 }
 
+/* As vo.ko powers the PHY up: the bandgap and the sense, then both PLLs */
+static void phy_on(QTestState *qts)
+{
+    wr(qts, PHYRSTZ, 1);
+    qtest_writel(qts, HDMI_PHY + PHY_POWER, 0xe);
+    qtest_writel(qts, HDMI_PHY + PHY_SENSE_ON, 0xf);
+    qtest_writel(qts, HDMI_PHY + PHY_PRE_PLL, 0);
+    qtest_writel(qts, HDMI_PHY + PHY_POST_PLL, 0xe);
+}
+
+/* The senses and the lock latch as they come: 0x3e on an A1N under vo.ko */
 static void test_sense_lock(void)
 {
     QTestState *qts = a1_init("");
 
-    g_assert_cmphex(rd(qts, H_RXSENSE), ==, 0x3c);
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
+    wr(qts, H_PHY_MUTE, 0xff);
     wr(qts, PHYRSTZ, 1);
-    qtest_writel(qts, HDMI_PHY + PHY_POWER, 4);
-    g_assert_cmphex(rd(qts, H_RXSENSE), ==, 0x3e);
+    qtest_writel(qts, HDMI_PHY + PHY_POWER, 0xe);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
+    qtest_writel(qts, HDMI_PHY + PHY_SENSE_ON, 0xf);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3c);
+    qtest_writel(qts, HDMI_PHY + PHY_PRE_PLL, 0);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3c);
+    qtest_writel(qts, HDMI_PHY + PHY_POST_PLL, 0xe);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3e);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + PHY_SENSE), ==, 0x55);
+    g_assert_false(qtest_get_irq(qts, 18));
+    wr(qts, H_PHY_MUTE, 0);
+    g_assert_true(qtest_get_irq(qts, 18));
+
+    /* the PHY down, they stay until cleared; masked, they do not come back */
     qtest_writel(qts, HDMI_PHY + PHY_POWER, 0);
-    g_assert_cmphex(rd(qts, H_RXSENSE), ==, 0x3c);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0x3e);
     g_assert_cmphex(qtest_readl(qts, HDMI_PHY + PHY_SENSE), ==, 0xaa);
+    wr(qts, H_PHY_EVENT, 0x3e);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
+    g_assert_false(qtest_get_irq(qts, 18));
+    wr(qts, H_PHY_MASK0, 0xf1);
+    phy_on(qts);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
+    qtest_quit(qts);
+}
+
+static void plug(QTestState *qts, bool on)
+{
+    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': "
+                           "{'path': '/machine/soc/hdmi', "
+                           "'property': 'connected', 'value': %i}}", on);
+
+    g_assert(qdict_haskey(rsp, "return"));
+    qobject_unref(rsp);
+}
+
+/* PHY_STAT0 bit 0 is the PHY's lock, and takes no write */
+static void test_phy_stat(void)
+{
+    QTestState *qts = a1_init("");
+
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    phy_on(qts);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    wr(qts, H_PHY_STAT0, 0xff);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2a4), ==, 1);
+    g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2bc), ==, 1);
+    qtest_writel(qts, HDMI_PHY + PHY_PRE_PLL, 1);
+    g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2a4), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, HDMI_PHY + 0x2bc), ==, 1);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * The core sees the monitor only through PB31's function 1: PHY_STAT0 bit 1,
+ * and an interrupt as it comes to equal its polarity, which a driver turns
+ */
+static void test_core_hpd(void)
+{
+    QTestState *qts = a1_init("");
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    /* a GPIO, as vo.ko has it */
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    plug(qts, false);
+    plug(qts, true);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 0);
+    g_assert_false(qtest_get_irq(qts, 18));
+
+    /* function 1: INT 0, MSK 0, PAT1 0, PAT0 1 */
+    qtest_writel(qts, PB + 0x18, PB31);
+    qtest_writel(qts, PB + 0x38, PB31);
+    qtest_writel(qts, PB + 0x44, PB31);
+    qtest_writel(qts, PB + 0x28, PB31);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 2);
+    for (int i = 0; i < 2; i++) {
+        /* plugged: the polarity is high */
+        g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 1);
+        g_assert_true(qtest_get_irq(qts, 18));
+        wr(qts, H_PHY_POL0, 0xf1);
+        g_assert_true(qtest_get_irq(qts, 18));
+        wr(qts, H_PHY_EVENT, 1);
+        g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 0);
+        g_assert_false(qtest_get_irq(qts, 18));
+
+        plug(qts, false);
+        g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
+        g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 1);
+        g_assert_true(qtest_get_irq(qts, 18));
+        wr(qts, H_PHY_POL0, 0xf3);
+        wr(qts, H_PHY_EVENT, 1);
+        g_assert_false(qtest_get_irq(qts, 18));
+        plug(qts, true);
+        g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 2);
+    }
+    /* muted, the status shows without the interrupt; masked, neither */
+    wr(qts, H_PHY_MUTE, 1);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 1);
+    g_assert_false(qtest_get_irq(qts, 18));
+    wr(qts, H_PHY_EVENT, 1);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 1);
+    wr(qts, H_PHY_MASK0, 2);
+    wr(qts, H_PHY_EVENT, 1);
+    wr(qts, H_PHY_MUTE, 0);
+    plug(qts, false);
+    plug(qts, true);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT) & 1, ==, 0);
+
+    /* back to a GPIO, the core sees nothing */
+    qtest_writel(qts, PB + 0x24, PB31);
+    g_assert_cmphex(rd(qts, H_PHY_STAT0), ==, 0);
     qtest_quit(qts);
 }
 
@@ -222,7 +355,7 @@ static void test_unplug(void)
                     "'value': false}}");
     g_assert(qdict_haskey(rsp, "return"));
     qobject_unref(rsp);
-    g_assert_cmphex(rd(qts, H_RXSENSE), ==, 0);
+    g_assert_cmphex(rd(qts, H_PHY_EVENT), ==, 0);
     ddc(qts, 0x50, 0, 0, &st);
     g_assert_cmpuint(st, ==, 1);
     qtest_quit(qts);
@@ -299,8 +432,7 @@ static uint64_t hdmi_prop(QTestState *qts, const char *prop)
 /* The state the vendor's firmware leaves while sample-audio 3 plays */
 static void hdmi_audio_up(QTestState *qts)
 {
-    wr(qts, PHYRSTZ, 1);
-    qtest_writel(qts, HDMI_PHY + PHY_POWER, 4);
+    phy_on(qts);
     wr(qts, H_INVIDCONF, 0x78);
     wr(qts, H_AUD_CONF0, 0xa1);
 }
@@ -423,6 +555,8 @@ int main(int argc, char **argv)
     qtest_add_func("ingenic-a1-hdmi/gate", test_gate);
     qtest_add_func("ingenic-a1-hdmi/sense-lock", test_sense_lock);
     qtest_add_func("ingenic-a1-hdmi/phy-reset", test_phy_reset);
+    qtest_add_func("ingenic-a1-hdmi/phy-stat", test_phy_stat);
+    qtest_add_func("ingenic-a1-hdmi/core-hpd", test_core_hpd);
     qtest_add_func("ingenic-a1-hdmi/edid", test_edid);
     qtest_add_func("ingenic-a1-hdmi/nack-mask", test_nack_mask);
     qtest_add_func("ingenic-a1-hdmi/unplug", test_unplug);

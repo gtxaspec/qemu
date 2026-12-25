@@ -70,7 +70,9 @@
  * Wires: "pad" outputs (32 per port) give the level each pad drives,
  * high while it is not a GPIO output, and "pull" inputs let an open-drain
  * device on the wire hold the pad low, as bit-banged I2C needs, or a card
- * socket's switch; what they hold a reset keeps, as it keeps in-pX.
+ * socket's switch; what they hold a reset keeps, as it keeps in-pX. "func1"
+ * outputs (32 per port) are what the device behind a pad's function 1 sees:
+ * the pad's level while it is in that function, and low otherwise.
  *
  * With "trace" set to a chardev, each pin whose function or level changes
  * writes a JSON line there: the virtual time in ns, the pin (PB14) and its
@@ -649,6 +651,18 @@ static void gpio_drive(IngenicGpioState *s, unsigned n)
     }
 }
 
+static void gpio_func1(IngenicGpioState *s, unsigned n)
+{
+    IngenicGpioPort *p = &s->port[n];
+    uint32_t high = ~p->intr & ~p->msk & ~p->pat1 & p->pat0 & p->last;
+
+    for (int i = 0; i < 32; i++) {
+        if (s->func1[n * 32 + i]) {
+            qemu_set_irq(s->func1[n * 32 + i], extract32(high, i, 1));
+        }
+    }
+}
+
 /*
  * What pin @i is, from INT, MSK, PAT1, PAT0 and the level (r[0..4]): a
  * device function's level is the device's business, not the trace's.
@@ -736,6 +750,7 @@ static void gpio_update(IngenicGpioState *s, unsigned n)
     qemu_set_irq(s->irq[n], !!(p->flg & p->intr & ~p->msk));
     gpio_trace(s, n);
     gpio_drive(s, n);
+    gpio_func1(s, n);
 }
 
 static void gpio_pull(void *opaque, int line, int level)
@@ -1025,6 +1040,7 @@ static void ingenic_gpio_realize(DeviceState *dev, Error **errp)
         }
     }
     qdev_init_gpio_out_named(dev, s->pad, "pad", s->nr_ports * 32);
+    qdev_init_gpio_out_named(dev, s->func1, "func1", s->nr_ports * 32);
     qdev_init_gpio_in_named(dev, gpio_pull, "pull", s->nr_ports * 32);
 }
 

@@ -2118,7 +2118,10 @@ preferred mode, and a CEA-861 block with an HDMI vendor block and the
 SDK's modes), from `xres` and `yres` (1920 by 1080) or a file:
 `-global ingenic-a1-hdmi.edid-file=monitor.bin`. Unplug and plug it with
 `qom-set /machine/soc/hdmi connected false` (or `true`): the HPD pin
-follows and the driver's hot-plug thread sees it.
+follows and the driver's hot-plug thread sees it. The transmitter itself
+sees the monitor only with PB31 on its function 1, as on an A1N (`vo.ko` has
+the pin as a GPIO): PHY_STAT0 (+0xc010) bit 1. +0x410 latches the PHY's
+events, and its lock and receiver senses as it powers up.
 
 The A1's video display engine (`ingenic-a1-vde`, 0x13300000, IRQ 20) runs
 frames at the rate of the timing the driver programs (the standard modes'

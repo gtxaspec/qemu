@@ -5,9 +5,10 @@
  * window at 0x13380000 (the driver reaches it at VDE + 0x80000) and the
  * PHY page at 0x10075000. Plain registers keep what they are given, but:
  *
- *  - 0x410 (status) reads 0x3c (receiver sense) with a monitor, plus bit 1
- *    (PLL lock) once the PHY's 0x2c0 bit 2 powers it. 0x400 and 0x404 read
- *    what the driver's debug status looks for.
+ *  - 0x410 latches the PHY's events: hot plug, lock and the four receiver
+ *    senses, bits 0, 1 and 5:2. Write one to clear; 0x610 mutes. A driver
+ *    that clears nothing reads 0x3e with a monitor and the PHY up. 0x400
+ *    and 0x404 read what the driver's debug status looks for.
  *  - 0x414 is the interrupt status (write one to clear) and 0x614 its mask
  *    (set masks); the interrupt is 0x414 & ~0x614.
  *  - The DDC master at 0x1f800: 0x1f800 the slave, 0x1f804 the offset,
@@ -16,7 +17,15 @@
  *    at once and sets 0x414 bit 1, or bit 0 when the slave does not answer.
  *    The monitor answers at 0x50 with its EDID (256 bytes: a base block and
  *    a CEA-861 one) and takes writes without effect.
- *  - The PHY's 0x334 reads 0x55 and 0x2a4 reads 1 while locked.
+ *  - The PHY's 0x334 reads 0x55 while locked, and bit 0 of 0x2a4 and 0x2bc
+ *    is the pre and the post PLL's own lock.
+ *  - 0xc010 (PHY_STAT0) bit 0 is the PHY's lock, bit 1 the monitor's hot
+ *    plug, which an A1N's core sees only with PB31 on its function 1:
+ *    vo.ko has the pin as a GPIO, and the bit stays 0. The receiver senses
+ *    (bits 7:4) read 0 at any time, though they latch in 0x410. A bit that
+ *    equals its polarity in 0xc01c, with 0xc018 not masking it, is an event.
+ *  - The PHY senses the monitor with its bandgap (0x2c0 bit 2) and 0x330 on,
+ *    and locks with both PLLs powered too (bit 0 of 0x280 and 0x2a8 clear).
  *
  * With no monitor the status words (0x400 to 0x414) and the PHY read 0, as
  * an A1N reads them with the output not started. The mask words from 0x600
@@ -49,7 +58,10 @@
  * The HPD pin follows "connected" (a property, so a test or monitor can
  * unplug it). Assumed, not measured: the status bit meanings above beyond
  * what the driver tests, the DDC's timing (instant), FC_AUDSSTAT's meaning
- * (only read as 1 while playing) and that audio needs the locked PHY.
+ * (only read as 1 while playing), that audio needs the locked PHY, that the
+ * lock needs no monitor, and of the events that the hot plug's fall is one as
+ * its rise is, and that one still on latches again when cleared: Linux's
+ * dw-hdmi relies on both.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -69,9 +81,10 @@
 #include "qom/object.h"
 #include "trace.h"
 
-#define H_RXSENSE       0x410
+#define H_PHY_EVENT     0x410
 #define H_IRQ_STATUS    0x414
 #define H_IRQ_MASK      0x614
+#define H_PHY_MUTE      0x610
 #define H_DDC_SLAVE     0x1f800
 #define H_DDC_OFFSET    0x1f804
 #define H_DDC_WDATA     0x1f808
@@ -84,6 +97,10 @@
 #define H_AUDSSTAT      0x4190
 #define H_AUDINFO       0x438c
 #define H_MC_CLKDIS     0x10004
+#define H_PHY_CONF0     0xc000
+#define H_PHY_STAT0     0xc010
+#define H_PHY_MASK0     0xc018
+#define H_PHY_POL0      0xc01c
 #define H_AUD_CONF0     0xc400
 #define H_AUD_N1        0xc800
 #define H_AUD_N2        0xc804
@@ -102,6 +119,10 @@
 #define DDC_READ        1
 #define DDC_READ_SEG    2
 #define DDC_WRITE       0x10
+/* in 0xc010, 0xc018 and 0xc01c */
+#define PHY_LOCK        BIT(0)
+#define PHY_HPD         BIT(1)
+#define PHY_RX_SENSE    0xf0
 #define IRQ_NACK        1
 #define IRQ_DONE        2
 
@@ -113,9 +134,13 @@
 #define PHY_BLOCK       0x400
 
 #define PHY_POWER       0x2c0
-#define PHY_STATE       0x2a4
+#define PHY_PRE_LOCK    0x2a4       /* bit 0 */
+#define PHY_POST_LOCK   0x2bc       /* bit 0 */
 #define PHY_SENSE       0x334
 #define PHY_POWER_ON    4
+#define PHY_PRE_PLL     0x280       /* bit 0 powers it down */
+#define PHY_POST_PLL    0x2a8       /* bit 0 too */
+#define PHY_SENSE_ON    0x330
 
 /*
  * The PHY's registers as an A1N reads them with the reset released (offset,
@@ -352,10 +377,21 @@ static uint32_t hdmi_phy_wmask(hwaddr off)
     return 0;
 }
 
+/* Whether the PLL that reg's bit 0 powers down has its lock */
+static bool hdmi_pll_locked(IngenicA1HdmiState *s, unsigned reg)
+{
+    return hdmi_phy_up(s) && (s->phy_regs[PHY_POWER / 4] & PHY_POWER_ON) &&
+           !(s->phy_regs[reg / 4] & 1);
+}
+
+static bool hdmi_phy_locked(IngenicA1HdmiState *s)
+{
+    return hdmi_pll_locked(s, PHY_PRE_PLL) && hdmi_pll_locked(s, PHY_POST_PLL);
+}
+
 static bool hdmi_locked(IngenicA1HdmiState *s)
 {
-    return s->connected && hdmi_phy_up(s) &&
-           (s->phy_regs[PHY_POWER / 4] & PHY_POWER_ON);
+    return s->connected && hdmi_phy_locked(s);
 }
 
 static bool hdmi_audio_enabled(IngenicA1HdmiState *s)
@@ -417,8 +453,48 @@ void ingenic_a1_hdmi_audio_frame(void *opaque, const int16_t frame[2],
 
 static void hdmi_update_irq(IngenicA1HdmiState *s)
 {
-    qemu_set_irq(s->irq, !!(s->regs[H_IRQ_STATUS / 4] &
-                            ~s->regs[H_IRQ_MASK / 4]));
+    qemu_set_irq(s->irq, (s->regs[H_IRQ_STATUS / 4] &
+                          ~s->regs[H_IRQ_MASK / 4]) ||
+                         (s->regs[H_PHY_EVENT / 4] &
+                          ~s->regs[H_PHY_MUTE / 4] & 0x3f));
+}
+
+/* The PHY's events that are on, as bits of PHY_STAT0 */
+static uint32_t hdmi_phy_events(IngenicA1HdmiState *s)
+{
+    uint32_t st = 0;
+
+    if (hdmi_phy_locked(s)) {
+        st |= PHY_LOCK;
+    }
+    if (s->core_hpd) {
+        st |= PHY_HPD;
+    }
+    if (s->connected && hdmi_phy_up(s) &&
+        (s->phy_regs[PHY_POWER / 4] & PHY_POWER_ON) &&
+        s->phy_regs[PHY_SENSE_ON / 4]) {
+        st |= PHY_RX_SENSE;
+    }
+    return ~(st ^ s->regs[H_PHY_POL0 / 4]) & ~s->regs[H_PHY_MASK0 / 4] &
+           (PHY_LOCK | PHY_HPD | PHY_RX_SENSE);
+}
+
+/* An event that is on latches, and does so again when it is cleared */
+static void hdmi_phy_latch(IngenicA1HdmiState *s)
+{
+    uint32_t ev = hdmi_phy_events(s);
+
+    s->regs[H_PHY_EVENT / 4] |= (ev & PHY_HPD) >> 1 | (ev & PHY_LOCK) << 1 |
+                                (ev & PHY_RX_SENSE) >> 2;
+    hdmi_update_irq(s);
+}
+
+static void hdmi_core_hpd(void *opaque, int n, int level)
+{
+    IngenicA1HdmiState *s = opaque;
+
+    s->core_hpd = level;
+    hdmi_phy_latch(s);
 }
 
 static void hdmi_ddc(IngenicA1HdmiState *s, uint32_t cmd)
@@ -457,8 +533,9 @@ static uint64_t hdmi_ctl_read4(void *opaque, hwaddr off)
         return s->audio_on &&
                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->audio_last_ns <
                AUDSSTAT_WINDOW;
-    case H_RXSENSE:
-        return (s->connected ? 0x3c : 0) | (hdmi_locked(s) ? 2 : 0);
+    case H_PHY_STAT0:
+        return (hdmi_phy_locked(s) ? PHY_LOCK : 0) |
+               (s->core_hpd ? PHY_HPD : 0);
     default:
         return s->regs[off / 4];
     }
@@ -474,8 +551,17 @@ static void hdmi_ctl_write4(void *opaque, hwaddr off, uint64_t v)
     switch (off) {
     case 0x400:
     case 0x404:
-    case H_RXSENSE:
     case H_AUDSSTAT:
+    case H_PHY_STAT0:
+        return;
+    case H_PHY_EVENT:
+        s->regs[off / 4] &= ~v;
+        hdmi_phy_latch(s);
+        return;
+    case H_PHY_MASK0:
+    case H_PHY_POL0:
+        s->regs[off / 4] = v;
+        hdmi_phy_latch(s);
         return;
     case H_AUD_CONF0:
         /* The FIFO reset bit clears itself */
@@ -494,10 +580,11 @@ static void hdmi_ctl_write4(void *opaque, hwaddr off, uint64_t v)
             hdmi_phy_reset(s);
         }
         s->regs[off / 4] = v;
+        hdmi_phy_latch(s);
         return;
     default:
         s->regs[off / 4] = v;
-        if (off == H_IRQ_MASK) {
+        if (off == H_IRQ_MASK || off == H_PHY_MUTE) {
             hdmi_update_irq(s);
         }
     }
@@ -514,8 +601,11 @@ static uint64_t hdmi_phy_read4(void *opaque, hwaddr off)
     if (off == PHY_SENSE && hdmi_locked(s)) {
         return 0x55;
     }
-    if (off == PHY_STATE && hdmi_locked(s)) {
-        return 1;
+    if (off == PHY_PRE_LOCK) {
+        return s->phy_regs[off / 4] | hdmi_pll_locked(s, PHY_PRE_PLL);
+    }
+    if (off == PHY_POST_LOCK) {
+        return s->phy_regs[off / 4] | hdmi_pll_locked(s, PHY_POST_PLL);
     }
     return s->phy_regs[off / 4];
 }
@@ -523,7 +613,6 @@ static uint64_t hdmi_phy_read4(void *opaque, hwaddr off)
 static void hdmi_phy_write4(void *opaque, hwaddr off, uint64_t v)
 {
     IngenicA1HdmiState *s = opaque;
-
     uint32_t m;
 
     if (hdmi_gated(s, true) || !hdmi_phy_up(s)) {
@@ -532,6 +621,7 @@ static void hdmi_phy_write4(void *opaque, hwaddr off, uint64_t v)
     off %= PHY_BLOCK;
     m = hdmi_phy_wmask(off);
     s->phy_regs[off / 4] = (s->phy_regs[off / 4] & ~m) | (v & m);
+    hdmi_phy_latch(s);
 }
 
 /* Sub-word accesses, as the CPU splits a word stored at an odd address */
@@ -576,6 +666,9 @@ static void hdmi_set_connected(Object *obj, bool v, Error **errp)
     IngenicA1HdmiState *s = INGENIC_A1_HDMI(obj);
 
     s->connected = v;
+    if (DEVICE(obj)->realized) {
+        hdmi_phy_latch(s);
+    }
     qemu_set_irq(s->hpd, v);
 }
 
@@ -592,6 +685,7 @@ static const struct {
     { 0x614, 0x4 },
     { 0x00, 0x21 }, { 0x04, 0x1a }, { 0x08, 0xa0 }, { 0x0c, 0x01 },
     { 0x10, 0x9a }, { 0x14, 0x22 }, { 0x18, 0xfe },
+    { H_PHY_CONF0, 0x06 }, { H_PHY_POL0, 0xf3 },
     { H_AUD_CONF0, 0x2f }, { H_AUD_CONF0 + 0x10, 0x10 },
     { H_AUD_CTS3 + 8, 0x11 },
     { 0x1f814, 0x40 }, { 0x1f81c, 0xb }, { 0x1f824, 1 }, { 0x1f830, 0x6c },
@@ -653,6 +747,7 @@ static void hdmi_init(Object *obj)
     sysbus_init_mmio(sbd, &s->phy);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_out_named(DEVICE(obj), &s->hpd, "hpd", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), hdmi_core_hpd, "core-hpd", 1);
     object_property_add_bool(obj, "connected", hdmi_get_connected,
                              hdmi_set_connected);
     object_property_add_uint64_ptr(obj, "audio-frames", &s->audio_frames,
@@ -671,10 +766,24 @@ static void hdmi_init(Object *obj)
                                    OBJ_PROP_FLAG_READ);
 }
 
+static int hdmi_post_load(void *opaque, int version_id)
+{
+    IngenicA1HdmiState *s = opaque;
+
+    if (version_id < 3) {
+        /* 0x410 was worked out as it was read, and nothing had a polarity */
+        s->regs[H_PHY_POL0 / 4] = 0xf3;
+        s->regs[H_PHY_EVENT / 4] = (s->connected ? 0x3c : 0) |
+                                   (hdmi_locked(s) ? 2 : 0);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_ingenic_a1_hdmi = {
     .name = "ingenic-a1-hdmi",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
+    .post_load = hdmi_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicA1HdmiState,
                              INGENIC_A1_HDMI_CTL_SIZE / 4),
@@ -692,6 +801,7 @@ static const VMStateDescription vmstate_ingenic_a1_hdmi = {
         VMSTATE_UINT64_V(audio_crossings, IngenicA1HdmiState, 2),
         VMSTATE_UINT32_V(audio_zrun, IngenicA1HdmiState, 2),
         VMSTATE_UINT64_V(audio_active, IngenicA1HdmiState, 2),
+        VMSTATE_BOOL_V(core_hpd, IngenicA1HdmiState, 3),
         VMSTATE_END_OF_LIST()
     }
 };

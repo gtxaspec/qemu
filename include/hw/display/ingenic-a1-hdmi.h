@@ -26,6 +26,7 @@ struct IngenicA1HdmiState {
     MemoryRegion ctl, phy;
     qemu_irq irq;
     qemu_irq hpd;               /* the HPD pin: high with a monitor */
+    bool core_hpd;              /* the core's input, behind PB31's mux */
 
     uint32_t regs[INGENIC_A1_HDMI_CTL_SIZE / 4];
     uint32_t phy_regs[INGENIC_A1_HDMI_PHY_SIZE / 4];

@@ -67,6 +67,7 @@ struct IngenicGpioState {
     uint32_t zclr[4];
     qemu_irq irq[INGENIC_GPIO_MAX_PORTS];
     qemu_irq pad[INGENIC_GPIO_MAX_PORTS * 32];
+    qemu_irq func1[INGENIC_GPIO_MAX_PORTS * 32];
     IngenicGpioPwmLevel pwm_level;  /* the timer unit's or PWM block's */
     void *pwm_opaque;
     CharFrontend trace;     /* a JSON line for each pin that changes */

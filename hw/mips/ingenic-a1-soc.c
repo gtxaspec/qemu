@@ -1083,6 +1083,9 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
     qdev_connect_gpio_out_named(DEVICE(&s->hdmi), "hpd", 0,
                                 qdev_get_gpio_in_named(DEVICE(&s->gpio),
                                                        "pull", 32 + 31));
+    qdev_connect_gpio_out_named(DEVICE(&s->gpio), "func1", 32 + 31,
+                                qdev_get_gpio_in_named(DEVICE(&s->hdmi),
+                                                       "core-hpd", 0));
 
     /*
      * INTC at 0x12300000: 64 sources, one register window per core; the
