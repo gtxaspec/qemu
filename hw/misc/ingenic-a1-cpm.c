@@ -63,6 +63,7 @@
 #define CGU_STOP            (1 << 27)
 #define CGU_CE              (1 << 29)
 #define CGU_MUX             (3u << 30)
+#define CLKGR0_NEMC         7       /* as an A1N gates it */
 #define CLKGR0_UART0        8       /* UART n at 8 + n, as an A1N reads */
 #define CPM_BT0CDR          0xF8    /* the BT output's pixel clock */
 #define CLKGR1_BT0          (1 << 14)
@@ -228,6 +229,12 @@ static void ingenic_a1_cpm_uart_clocks(IngenicA1CpmState *s)
     }
 }
 
+static void ingenic_a1_cpm_nemc_gate(IngenicA1CpmState *s)
+{
+    qemu_set_irq(s->nemc_gate,
+                 extract32(s->regs[REG_INDEX(CPM_CLKGR0)], CLKGR0_NEMC, 1));
+}
+
 /* The SATA PHYs' gate: CLKGR1 bit 11 set = shut */
 static void ingenic_a1_cpm_sata_gate(IngenicA1CpmState *s)
 {
@@ -300,6 +307,7 @@ static void ingenic_a1_cpm_write(void *opaque, hwaddr offset,
         /* Gates have no busy bit */
         s->regs[idx] = (uint32_t)value;
         ingenic_a1_cpm_uart_clocks(s);
+        ingenic_a1_cpm_nemc_gate(s);
         break;
 
     case CPM_CLKGR1:
@@ -464,6 +472,7 @@ static void ingenic_a1_cpm_reset_hold(Object *obj, ResetType type)
     ingenic_a1_cpm_update_cpu_clk(s, true);
     ingenic_a1_cpm_update_i2s(s, true);
     ingenic_a1_cpm_uart_clocks(s);
+    ingenic_a1_cpm_nemc_gate(s);
     ingenic_a1_cpm_sata_gate(s);
     qemu_set_irq(s->monitor_gate,
                  !!(s->regs[REG_INDEX(CPM_CLKGR1)] & CLKGR1_MONITOR));
@@ -484,6 +493,7 @@ static void ingenic_a1_cpm_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(s), &s->helix_reset, "helix-reset", 1);
     qdev_init_gpio_out_named(DEVICE(s), s->sata_gate, "sata-gate", 2);
     qdev_init_gpio_out_named(DEVICE(s), &s->monitor_gate, "monitor-gate", 1);
+    qdev_init_gpio_out_named(DEVICE(s), &s->nemc_gate, "nemc-gate", 1);
     qdev_init_gpio_out_named(DEVICE(s), s->uart_clock, "uart-clock",
                              INGENIC_A1_CPM_UARTS);
     s->cpu_clk = qdev_init_clock_out(DEVICE(s), "cpu-clk");
@@ -503,6 +513,8 @@ static int ingenic_a1_cpm_post_load(void *opaque, int version_id)
     }
     ingenic_a1_cpm_update_cpu_clk(opaque, false);
     ingenic_a1_cpm_update_i2s(opaque, false);
+    /* A snapshot from before the NEMC had a gate has it here only */
+    ingenic_a1_cpm_nemc_gate(s);
     return 0;
 }
 

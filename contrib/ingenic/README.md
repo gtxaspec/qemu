@@ -395,6 +395,11 @@ among the last), so add the one the board carries with
 A Jooan's firmware takes either of those two and streams two H.264
 channels (1920x1080 and 640x360) with each.
 
+Linux gates the static memory controller's clock (CLKGR0 bit 0, the A1's bit
+7) on the parts whose kernel names it, and with it the bootrom: `devmem
+0x1fc00000` then reads one and the same word at every address, as on the
+chip. Clear the bit to read the ROM.
+
 A T33L camera's own flash boots the same way, through the T33's bootrom.
 Give it its chip's ID (eFuse words 0 to 2, 24 hex digits), its board's
 inputs and its sensor, and run its TNPU core (`-N`, see below). PC1 low

@@ -2377,7 +2377,10 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     /*
      * The T10L, T20X, T23N, T30X and T31X bootroms repeat every 16 KiB over
      * NEMC bank 0, a T21N's and T32LQ's every 32 KiB; the T33's is not
-     * measured, and keeps a 32 KiB ROM without the alias.
+     * measured, and keeps a 32 KiB ROM without the alias. With Linux's
+     * gates a T32NQ reads its word at 0x9fc all over the ROM. One dump of a
+     * T33ZN was that word throughout, which a T33's ROM has at 0xb34; what
+     * its gates were then is not known.
      */
     {
         const T31Variant *v = (const T31Variant *)s->variant;
@@ -2387,9 +2390,15 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
 
         if (!ingenic_bootrom_init(&s->bootrom, OBJECT(dev),
                                   "ingenic-t31.bootrom",
-                                  rom16 ? 16 * KiB : 32 * KiB, bank0, errp)) {
+                                  rom16 ? 16 * KiB : 32 * KiB, bank0,
+                                  fam & FAM_T32 ? 0x9fc :
+                                  fam & FAM_T33 ? 0xb34 : 0x1c,
+                                  fam & (FAM_T32 | FAM_T33) ? 0x4082d000 : 0,
+                                  errp)) {
             return;
         }
+        qdev_connect_gpio_out_named(DEVICE(&s->cpm), "nemc-gate", 0,
+                                    ingenic_nemc_gate());
     }
 
     /*

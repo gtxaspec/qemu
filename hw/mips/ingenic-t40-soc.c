@@ -1770,11 +1770,20 @@ static void ingenic_t40_realize(DeviceState *dev, Error **errp)
     memory_region_add_subregion(get_system_memory(),
                                 s->memmap[INGENIC_T40_DEV_EFUSE], &s->efuse);
 
-    /* As a T40N and T41LQ read it, repeating every 32 KiB over NEMC bank 0 */
+    /*
+     * As a T40N and T41LQ read it, repeating every 32 KiB over NEMC bank 0.
+     * With Linux's gates a T40XP and T40NN read these words all over it, the
+     * T40N's ROM has the T40XP's; the T41's is not measured
+     */
     if (!ingenic_bootrom_init(&s->bootrom, OBJECT(dev), "ingenic-t40.bootrom",
-                              32 * KiB, true, errp)) {
+                              32 * KiB, true, 0x1c, t41 ? 0 :
+                              strcmp(ingenic_t40_find_variant(
+                                     s->soc_variant)->name, "t40nn") ?
+                              0x24020003 : 0x344200c4, errp)) {
         return;
     }
+    qdev_connect_gpio_out_named(DEVICE(&s->cpm), "nemc-gate", 0,
+                                ingenic_nemc_gate());
 
     /* Global OST (inline) */
     memory_region_init_io(&s->gost, OBJECT(s), &t40_gost_ops, s,

@@ -125,6 +125,7 @@
 #define LPCDR_STOP      (1 << 26)
 #define LPCDR_MASK      0xd40000ffu
 #define CGU_MUX         (3u << 30)
+#define CLKGR0_NEMC     (1 << 0)    /* as a T20X and T32LQ gate it */
 #define CLKGR1_PWM      (1 << 9)    /* T32, T33 */
 #define CLKGR1_TNPU     (1 << 11)   /* T32, T33 */
 #define I2S_CE          (1 << 29)
@@ -461,6 +462,11 @@ static void ingenic_t31_cpm_hash_clock(IngenicT31CpmState *s, uint32_t gr)
     }
 }
 
+static void ingenic_t31_cpm_nemc_gate(IngenicT31CpmState *s)
+{
+    qemu_set_irq(s->nemc_gate, s->regs[REG_INDEX(CPM_CLKGR0)] & CLKGR0_NEMC);
+}
+
 /* UART n's clock, CLKGR0 bit uart-gate + n clear, where a part has them */
 static void ingenic_t31_cpm_uart_clocks(IngenicT31CpmState *s, uint32_t gr)
 {
@@ -557,6 +563,7 @@ static void ingenic_t31_cpm_write(void *opaque, hwaddr offset,
         /* Gates have no busy bit: bit 28 of CLKGR0 gates the DES */
         s->regs[idx] = (uint32_t)value;
         if (offset == CPM_CLKGR0) {
+            ingenic_t31_cpm_nemc_gate(s);
             qemu_set_irq(s->riscv_clock,
                          !extract32(value, s->riscv_gate, 1));
             qemu_set_irq(s->isp_clock, !extract32(value, s->isp_gate, 1));
@@ -801,6 +808,7 @@ static void ingenic_t31_cpm_reset_exit(Object *obj, ResetType type)
     }
     ingenic_t31_cpm_uart_clocks(s, s->clkgr0_reset);
     ingenic_t31_cpm_hash_clock(s, s->clkgr0_reset);
+    ingenic_t31_cpm_nemc_gate(s);
     ingenic_t31_cpm_update_stops(s);
     qemu_set_irq(s->otg_ram, s->regs[REG_INDEX(CPM_USBPCR)] & 1);
     qemu_set_irq(s->mac_intf,
@@ -867,6 +875,7 @@ static void ingenic_t31_cpm_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(s), &s->isp_clock, "isp-clock", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->isp_reset, "isp-reset", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->hash_clock, "hash-clock", 1);
+    qdev_init_gpio_out_named(DEVICE(s), &s->nemc_gate, "nemc-gate", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->lcd_gate, "lcd-gate", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->cim_clock, "cim-clock", 1);
     qdev_init_gpio_out_named(DEVICE(s), &s->ivdc_clock, "ivdc-clock", 1);
@@ -952,6 +961,8 @@ static int ingenic_t31_cpm_post_load(void *opaque, int version_id)
     }
     s->powered = true;
     ingenic_t31_cpm_update_cpu_clk(s, false);
+    /* A snapshot from before the NEMC had a gate has it here only */
+    ingenic_t31_cpm_nemc_gate(s);
     return 0;
 }
 

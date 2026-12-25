@@ -174,15 +174,14 @@ void ingenic_boot_rom_flash_left(hwaddr gpio, uint32_t stride,
 #define BOOTROM_BASE    0x1fc00000
 
 bool ingenic_bootrom_init(MemoryRegion *rom, Object *owner, const char *name,
-                          uint64_t size, bool bank0, Error **errp)
+                          uint64_t size, bool bank0, uint32_t held_at,
+                          uint32_t held, Error **errp)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
 
     memory_region_init_rom(rom, owner, name, size, &error_abort);
     memory_region_add_subregion(get_system_memory(), BOOTROM_BASE, rom);
-    if (bank0) {
-        ingenic_nemc_set_bootrom(rom);
-    }
+    ingenic_nemc_set_bootrom(rom, bank0, held_at, held);
     if (ms && ms->firmware) {
         g_autofree char *data = NULL;
         g_autoptr(GError) err = NULL;

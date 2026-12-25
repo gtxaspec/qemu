@@ -39,6 +39,21 @@
  * sit behind a bank and is selected by the same pair; it follows the
  * vendor and mainline drivers, not silicon.
  *
+ * The CPM's NEMC gate stops all of it, the bootrom included: CLKGR0 bit 0 on
+ * a T20X, T32LQ and T40XP, bit 7 on an A1N, whose other gates leave the ROM
+ * alone; the other parts are given bit 0 unmeasured. Every read, at any
+ * width, of the ROM, a bank window or a register then returns the last word
+ * that was on the bus, and writes are dropped; code fetched from the ROM is
+ * that word too. Reads while shut, and opening the gate, do not change it.
+ * An uncached read holds its own word, a register read the register, an
+ * empty window's read 0. A cached read holds the last word of its burst, on
+ * a T40XP and A1N of the other half of the 64-byte line, on a T20X and T32LQ
+ * of the next 32-byte line; that is not modelled, each read here counts as
+ * an uncached one. So as to cost a boot nothing, reads of the ROM are
+ * followed only from the first shut gate after a reset, which holds the word
+ * the part shows under Linux: the T40's at 0x1c, the T32's at 0x9fc. The
+ * others are not known and are given 0x1c, the T33 the word of one dump.
+ *
  * Not measured, given the same file: the T10, T21, T23, T32, T33, T40, T41
  * and A1. Their kernels' headers place the six banks the same way; the T21
  * and X2000 manuals list only banks 1 and 2, with masks of 0xfe, which none
@@ -53,6 +68,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "hw/core/boards.h"
 #include "hw/core/sysbus.h"
 #include "hw/misc/ingenic-nemc.h"
 #include "migration/vmstate.h"
@@ -71,6 +87,7 @@
 #define SMCR_WMASK      0x3fffffc7
 #define SACR_WMASK      0x0000ffff
 #define NFCSR_WMASK     0x00000fff
+#define BOOTROM_BASE    0x1fc00000
 #define INGENIC_NEMC_SPAN   0x0a000000  /* CS6 to the end of bank 0 */
 
 /* Bank n's window covers the 16 MiB window at phys, by the address word */
@@ -93,17 +110,54 @@ static IngenicNemcNandState *nemc_nand_at(IngenicNemcState *s, uint32_t phys)
     return NULL;
 }
 
+static bool nemc_rom_at(IngenicNemcState *s, uint32_t phys)
+{
+    if (!s->bootrom) {
+        return false;
+    }
+    return s->rom_bank0 ? nemc_covers(s, 0, phys) :
+           phys - BOOTROM_BASE < memory_region_size(s->bootrom);
+}
+
+static uint32_t nemc_rom_word(IngenicNemcState *s, uint32_t phys)
+{
+    uint32_t offset = phys & (memory_region_size(s->bootrom) - 1) & ~3;
+
+    return ldl_le_p((uint8_t *)memory_region_get_ram_ptr(s->bootrom) + offset);
+}
+
+/* The bootrom is a plain ROM until its reads no longer give its words */
 static void nemc_sync_gate(IngenicNemcState *s)
 {
+    bool on = s->follow || !nemc_rom_at(s, BOOTROM_BASE);
+
     if (s->bootrom) {
-        memory_region_set_enabled(&s->gate, !nemc_covers(s, 0, 0x1f000000));
+        memory_region_set_enabled(&s->gate, on);
     }
 }
 
-static uint64_t ingenic_nemc_read(void *opaque, hwaddr offset, unsigned size)
+static uint32_t nemc_first_held(IngenicNemcState *s)
+{
+    MachineState *ms = MACHINE(qdev_get_machine());
+
+    return s->bootrom && ms->firmware ? nemc_rom_word(s, s->rom_held_at) :
+           s->rom_held;
+}
+
+static void ingenic_nemc_set_gate(void *opaque, int n, int level)
 {
     IngenicNemcState *s = INGENIC_NEMC(opaque);
 
+    if (level && !s->follow) {
+        s->follow = true;
+        s->held = nemc_first_held(s);
+    }
+    s->shut = level;
+    nemc_sync_gate(s);
+}
+
+static uint32_t nemc_reg(IngenicNemcState *s, hwaddr offset)
+{
     switch (offset) {
     case NEMC_ID:
         return 1;
@@ -120,11 +174,24 @@ static uint64_t ingenic_nemc_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+static uint64_t ingenic_nemc_read(void *opaque, hwaddr offset, unsigned size)
+{
+    IngenicNemcState *s = INGENIC_NEMC(opaque);
+
+    if (!s->shut) {
+        s->held = nemc_reg(s, offset);
+    }
+    return s->held;
+}
+
 static void ingenic_nemc_write(void *opaque, hwaddr offset, uint64_t value,
                                unsigned size)
 {
     IngenicNemcState *s = INGENIC_NEMC(opaque);
 
+    if (s->shut) {
+        return;
+    }
     switch (offset) {
     case NEMC_SMCR1 ... NEMC_SMCR6:
         s->smcr[(offset - NEMC_SMCR1) / 4] = value & SMCR_WMASK;
@@ -154,7 +221,7 @@ static uint64_t ingenic_nemc_bank_read(void *opaque, hwaddr offset,
 {
     IngenicNemcState *s = INGENIC_NEMC(opaque);
     uint32_t phys = INGENIC_NEMC_BANK_BASE + offset;
-    IngenicNemcNandState *nand = nemc_nand_at(s, phys);
+    IngenicNemcNandState *nand = s->shut ? NULL : nemc_nand_at(s, phys);
 
     if (nand) {
         uint64_t val = 0;
@@ -165,15 +232,13 @@ static uint64_t ingenic_nemc_bank_read(void *opaque, hwaddr offset,
                 val |= (uint64_t)ingenic_nemc_nand_read(nand) << (8 * i);
             }
         }
+        s->held = val;
         return val;
     }
-    if (s->bootrom && nemc_covers(s, 0, phys)) {
-        uint64_t rom = memory_region_size(s->bootrom);
-
-        return ldn_le_p((uint8_t *)memory_region_get_ram_ptr(s->bootrom) +
-                        (phys & (rom - 1)), size);
+    if (!s->shut) {
+        s->held = nemc_rom_at(s, phys) ? nemc_rom_word(s, phys) : 0;
     }
-    return 0;
+    return extract32(s->held, 8 * (phys & 3), 8 * size);
 }
 
 static void ingenic_nemc_bank_write(void *opaque, hwaddr offset,
@@ -183,7 +248,7 @@ static void ingenic_nemc_bank_write(void *opaque, hwaddr offset,
     IngenicNemcNandState *nand =
         nemc_nand_at(s, INGENIC_NEMC_BANK_BASE + offset);
 
-    if (!nand) {
+    if (!nand || s->shut) {
         return;
     }
     switch (extract32(offset, 22, 2)) {
@@ -211,7 +276,8 @@ static const MemoryRegionOps ingenic_nemc_bank_ops = {
 static uint64_t ingenic_nemc_gate_read(void *opaque, hwaddr offset,
                                        unsigned size)
 {
-    return 0;
+    return ingenic_nemc_bank_read(opaque, BOOTROM_BASE -
+                                  INGENIC_NEMC_BANK_BASE + offset, size);
 }
 
 static void ingenic_nemc_gate_write(void *opaque, hwaddr offset,
@@ -238,6 +304,9 @@ static void ingenic_nemc_reset_hold(Object *obj, ResetType type)
         s->sacr[i] = ((0x1c - i) << 8) | 0xff;
     }
     s->nfcsr = 0;
+    s->shut = false;
+    s->follow = false;
+    s->held = 0;
     nemc_sync_gate(s);
 }
 
@@ -253,23 +322,35 @@ static void ingenic_nemc_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->banks);
     memory_region_init_io(&s->gate, obj, &ingenic_nemc_gate_ops, s,
                           TYPE_INGENIC_NEMC ".gate", 16 * KiB);
+    memory_region_set_enabled(&s->gate, false);
+    qdev_init_gpio_in_named(DEVICE(obj), ingenic_nemc_set_gate, "gate", 1);
 }
 
 static int ingenic_nemc_post_load(void *opaque, int version_id)
 {
-    nemc_sync_gate(INGENIC_NEMC(opaque));
+    IngenicNemcState *s = INGENIC_NEMC(opaque);
+
+    if (version_id < 2) {
+        /* The CPM's post_load sets the gate, before or after this */
+        s->follow = s->shut;
+        s->held = s->shut ? nemc_first_held(s) : 0;
+    }
+    nemc_sync_gate(s);
     return 0;
 }
 
 static const VMStateDescription vmstate_ingenic_nemc = {
     .name = TYPE_INGENIC_NEMC,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = ingenic_nemc_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(smcr, IngenicNemcState, INGENIC_NEMC_BANKS),
         VMSTATE_UINT32_ARRAY(sacr, IngenicNemcState, INGENIC_NEMC_BANKS + 1),
         VMSTATE_UINT32(nfcsr, IngenicNemcState),
+        VMSTATE_BOOL_V(shut, IngenicNemcState, 2),
+        VMSTATE_BOOL_V(follow, IngenicNemcState, 2),
+        VMSTATE_UINT32_V(held, IngenicNemcState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -318,17 +399,28 @@ bool ingenic_nemc_attach_nand(IngenicNemcNandState *n, int bank, Error **errp)
     return true;
 }
 
-void ingenic_nemc_set_bootrom(MemoryRegion *rom)
+void ingenic_nemc_set_bootrom(MemoryRegion *rom, bool bank0,
+                              uint32_t held_at, uint32_t held)
 {
     IngenicNemcState *s = INGENIC_NEMC(
         object_resolve_type_unambiguous(TYPE_INGENIC_NEMC, &error_abort));
 
     s->bootrom = rom;
-    /* Over the bootrom proper, which a window not covering 0x1f hides */
+    s->rom_bank0 = bank0;
+    s->rom_held_at = held_at;
+    s->rom_held = held;
+    /* Over the bootrom proper, whose reads it answers in its place */
     memory_region_set_size(&s->gate, memory_region_size(rom));
-    memory_region_add_subregion_overlap(get_system_memory(), 0x1fc00000,
+    memory_region_add_subregion_overlap(get_system_memory(), BOOTROM_BASE,
                                         &s->gate, 1);
     nemc_sync_gate(s);
+}
+
+qemu_irq ingenic_nemc_gate(void)
+{
+    return qdev_get_gpio_in_named(
+        DEVICE(object_resolve_type_unambiguous(TYPE_INGENIC_NEMC,
+                                               &error_abort)), "gate", 0);
 }
 
 static void ingenic_nemc_register_types(void)

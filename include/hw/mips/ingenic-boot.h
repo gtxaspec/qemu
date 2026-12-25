@@ -70,10 +70,13 @@ void ingenic_boot_rom_flash_left(hwaddr gpio, uint32_t stride,
  * The bootrom at 0x1fc00000, size bytes; with bank0, NEMC bank 0
  * repeats it over its window, as its address word places it (the NEMC
  * must exist already). -bios loads a
- * real image over it; without one the exception vectors hold ERET.
+ * real image over it; without one the exception vectors hold ERET. While the
+ * NEMC's clock is gated it reads one held word, first the one at @held_at,
+ * or @held without -bios (see ingenic_nemc_set_bootrom()).
  */
 bool ingenic_bootrom_init(MemoryRegion *rom, Object *owner, const char *name,
-                          uint64_t size, bool bank0, Error **errp);
+                          uint64_t size, bool bank0, uint32_t held_at,
+                          uint32_t held, Error **errp);
 
 /*
  * Wire the switch of the first card slot (@slot's "card-detect") to the

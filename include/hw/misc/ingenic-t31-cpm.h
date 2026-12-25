@@ -53,6 +53,7 @@ struct IngenicT31CpmState {
     qemu_irq isp_clock;
     qemu_irq isp_reset;
     qemu_irq hash_clock;        /* CLKGR0's hash-gate bit clear */
+    qemu_irq nemc_gate;         /* the NEMC's, CLKGR0 bit 0: 1 = shut */
     qemu_irq lcd_gate;          /* CLKGR0's lcd-gate bit clear */
     qemu_irq cim_clock;         /* the sensor's MCLK: CIMCDR not stopped */
     qemu_irq ivdc_clock;        /* the T23's IVDC: VPUCDR not stopped */

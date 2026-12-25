@@ -1237,9 +1237,11 @@ static void ingenic_a1_realize(DeviceState *dev, Error **errp)
 
     /* As an A1N reads it, repeating every 32 KiB over NEMC bank 0 */
     if (!ingenic_bootrom_init(&s->bootrom, OBJECT(dev), "ingenic-a1.bootrom",
-                              32 * KiB, true, errp)) {
+                              32 * KiB, true, 0x1c, 0, errp)) {
         return;
     }
+    qdev_connect_gpio_out_named(DEVICE(&s->cpm), "nemc-gate", 0,
+                                ingenic_nemc_gate());
 
     /* UARTs. A1 default console is UART1. IRQ: UART0=51, UART1=50, UART2=49 */
     for (i = 0; i < INGENIC_A1_CPM_UARTS; i++) {

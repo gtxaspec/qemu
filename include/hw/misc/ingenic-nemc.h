@@ -60,12 +60,19 @@ struct IngenicNemcState {
 
     MemoryRegion iomem;
     MemoryRegion banks;     /* 0x16000000 to 0x1fffffff */
-    MemoryRegion gate;
+    MemoryRegion gate;      /* over the bootrom */
     MemoryRegion *bootrom;
+    bool rom_bank0;         /* bank 0 repeats the bootrom */
+    uint32_t rom_held;      /* what the first shut gate holds, no -bios */
+    uint32_t rom_held_at;   /* with -bios, the ROM word it holds */
 
     uint32_t smcr[INGENIC_NEMC_BANKS];      /* banks 1..6 */
     uint32_t sacr[INGENIC_NEMC_BANKS + 1];  /* banks 0..6 */
     uint32_t nfcsr;
+
+    bool shut;              /* the CPM gates the clock */
+    bool follow;            /* shut since reset: each read sets held */
+    uint32_t held;          /* the last word on the bus */
 
     IngenicNemcNandState *nand[INGENIC_NEMC_BANKS + 1];     /* banks 1..6 */
 };
@@ -82,7 +89,15 @@ bool ingenic_nemc_attach_nand(IngenicNemcNandState *n, int bank, Error **errp);
 /* The registers at base, the bank windows below every other region */
 void ingenic_nemc_create(hwaddr base);
 
-/* The bootrom, which bank 0's window repeats; call after the create */
-void ingenic_nemc_set_bootrom(MemoryRegion *rom);
+/*
+ * The bootrom, which with @bank0 that bank's window repeats; call after the
+ * create. The first shut gate after a reset holds the ROM's word at @held_at,
+ * or @held where no -bios gives the ROM.
+ */
+void ingenic_nemc_set_bootrom(MemoryRegion *rom, bool bank0,
+                              uint32_t held_at, uint32_t held);
+
+/* The NEMC's gate in the CPM: 1 = shut */
+qemu_irq ingenic_nemc_gate(void);
 
 #endif /* HW_MISC_INGENIC_NEMC_H */
