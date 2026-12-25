@@ -300,6 +300,7 @@ typedef struct Cabac {
     /* count: only adapt the contexts and add up what the bins would cost */
     bool count;
     uint64_t cost;              /* 1/256 bit */
+    uint64_t limit;             /* over which nobody asks how much, if not 0 */
 } Cabac;
 
 /*
@@ -394,6 +395,13 @@ typedef struct HevcCand {
      * the picture's: 0 skipped, 1 intra, 2 inter with a residual, or -1
      */
     int8_t guess;
+    /*
+     * The sign bins of the intra and the inter coding, at least, and what
+     * the thread did not make the bins of (bit 0, bit 1), as it was far
+     * from the best: the levels are to be made again if they are asked for
+     */
+    uint16_t signs, isigns;
+    uint8_t lacks;
     /*
      * The levels of each block with a cbf, in a buffer of whoever makes the
      * candidate: what the entropy coder has of them later is @bins
@@ -566,6 +574,7 @@ struct HevcAn {
     bool fast;                  /* I picture: only a few modes are tried */
     bool luma_only;             /* and only the luma is made */
     bool pick_fast;             /* only the 2Nx2N mode takes a few */
+    bool no_rec;                /* only the inter coding's levels are asked */
     int16_t *level;             /* HEVC_CAND_LEVELS for the candidates */
     HevcArena *arena;           /* and what they leave: the row's */
 };
@@ -867,6 +876,10 @@ static void cabac_play(Cabac *c, const HevcBins *b)
     if (c->count) {
         uint64_t cost = 0;
 
+        c->cost += 256ull * b->bypass;
+        if (c->limit && c->cost > c->limit) {
+            return;
+        }
         for (int i = 0; i < b->nctx; i++) {
             uint8_t *s = &c->state[ctx[i] >> 1];
             uint32_t k = *s << 1 | (ctx[i] & 1);
@@ -874,7 +887,7 @@ static void cabac_play(Cabac *c, const HevcBins *b)
             cost += tables.cost[k];
             *s = tables.next[k];
         }
-        c->cost += cost + 256ull * b->bypass;
+        c->cost += cost;
         return;
     }
     /* out of c, whose contexts the compiler takes for any of it */
@@ -1402,11 +1415,9 @@ static inline uint32_t hevc_row_mask(const int16_t *lv)
            (lv[3] != 0) << 3;
 }
 
-/* Those of the 4x4 group at @g, rows @n apart, by their place in the scan */
-static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
+/* Those of the 4x4 group at @g, rows @n apart, a bit each, row by row */
+static inline uint32_t hevc_group_mask(const int16_t *g, int n)
 {
-    uint32_t m;
-
 #ifdef CONFIG_AVX2_OPT
     __m128i a = _mm_unpacklo_epi64(
         _mm_loadl_epi64((const __m128i *)g),
@@ -1415,8 +1426,8 @@ static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
         _mm_loadl_epi64((const __m128i *)(g + 2 * n)),
         _mm_loadl_epi64((const __m128i *)(g + 3 * n)));
 
-    m = 0xffff ^ _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(a, b),
-                                                  _mm_setzero_si128()));
+    return 0xffff ^ _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_packs_epi16(a, b),
+                                                     _mm_setzero_si128()));
 #else
     uint64_t r[4];
 
@@ -1426,9 +1437,16 @@ static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
     if (!(r[0] | r[1] | r[2] | r[3])) {
         return 0;
     }
-    m = hevc_row_mask(g) | hevc_row_mask(g + n) << 4 |
-        hevc_row_mask(g + 2 * n) << 8 | hevc_row_mask(g + 3 * n) << 12;
+    return hevc_row_mask(g) | hevc_row_mask(g + n) << 4 |
+           hevc_row_mask(g + 2 * n) << 8 | hevc_row_mask(g + 3 * n) << 12;
 #endif
+}
+
+/* The same by their place in the scan */
+static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
+{
+    uint32_t m = hevc_group_mask(g, n);
+
     return tables.scan_mask[scan_idx][0][m & 255] |
            tables.scan_mask[scan_idx][1][m >> 8];
 }
@@ -1438,61 +1456,85 @@ static inline uint32_t hevc_scan_mask(const int16_t *g, int n, int scan_idx)
  * four scan positions, the decoder takes the sign of the first from the
  * parity of their sum. Where that parity is wrong, step by one the level,
  * from the first to the last, that moves least from its unrounded value
- * (@q, << qbits, signed).
+ * (@q, << qbits, signed). @g and @q are the group's, rows @n apart, @mask its
+ * levels in scan order.
  */
-static void hevc_hide_signs(int16_t *level, const int32_t *q, int log2,
-                            int qbits, int scan_idx)
+static void hevc_hide_sign(int16_t *g, const int32_t *q, int n, uint32_t mask,
+                           int qbits, const uint8_t (*scan)[2])
 {
-    int n = 1 << log2, nsb = n / 4;
-    const uint8_t (*scan)[2] = tables.scan[scan_idx][2];
+    int first = ctz32(mask), last = 31 - clz32(mask), best = 0, step = 0;
+    int32_t best_cost = INT32_MAX, one = 1 << qbits;
+    uint32_t sum = 0;
 
-    for (int ys = 0; ys < nsb; ys++) {
-        for (int xs = 0; xs < nsb; xs++) {
-            int at = (ys * n + xs) * 4, first, last, best = 0, step = 0;
-            int32_t best_cost = INT32_MAX, one = 1 << qbits;
-            uint32_t mask = hevc_scan_mask(level + at, n, scan_idx), sum = 0;
+    if (last - first <= 3) {
+        return;
+    }
+    /* a level's parity is its magnitude's */
+    for (int y = 0; y < 4; y++) {
+        sum ^= g[y * n] ^ g[y * n + 1] ^ g[y * n + 2] ^ g[y * n + 3];
+    }
+    if ((sum & 1) == (g[scan[first][1] * n + scan[first][0]] < 0)) {
+        return;
+    }
+    for (int p = first; p <= last; p++) {
+        int i = scan[p][1] * n + scan[p][0];
+        int32_t l = abs(g[i]), d = abs(q[i]) - (l << qbits);
+        int32_t up = abs(d - one) - abs(d), down = abs(d + one) - abs(d);
 
-            if (!mask) {
-                continue;
-            }
-            first = ctz32(mask);
-            last = 31 - clz32(mask);
-            if (last - first <= 3) {
-                continue;
-            }
-            /* a level's parity is its magnitude's */
-            for (int y = 0; y < 4; y++) {
-                const int16_t *r = level + at + y * n;
-
-                sum ^= r[0] ^ r[1] ^ r[2] ^ r[3];
-            }
-            if ((sum & 1) == (level[at + scan[first][1] * n +
-                                    scan[first][0]] < 0)) {
-                continue;
-            }
-            for (int p = first; p <= last; p++) {
-                int i = at + scan[p][1] * n + scan[p][0];
-                int32_t l = abs(level[i]), d = abs(q[i]) - (l << qbits);
-
-                /* the first and last stay significant */
-                if (l > (p == first || p == last) &&
-                    abs(d + one) - abs(d) < best_cost) {
-                    best_cost = abs(d + one) - abs(d);
-                    best = i;
-                    step = -1;
-                }
-                if (abs(d - one) - abs(d) < best_cost) {
-                    best_cost = abs(d - one) - abs(d);
-                    best = i;
-                    step = 1;
-                }
-            }
-            if (level[best] ? level[best] < 0 : q[best] < 0) {
-                step = -step;
-            }
-            level[best] += step;
+        /* the first and last stay significant */
+        if (l > (p == first || p == last) && down < best_cost) {
+            best_cost = down;
+            best = i;
+            step = -1;
+        }
+        if (up < best_cost) {
+            best_cost = up;
+            best = i;
+            step = 1;
         }
     }
+    if (g[best] ? g[best] < 0 : q[best] < 0) {
+        step = -step;
+    }
+    g[best] += step;
+}
+
+/*
+ * Hide the signs of a block's levels where it has @q, and find how many of
+ * its first columns and rows hold all of its levels. Returns how many sign
+ * bins they take at least
+ */
+static int hevc_tidy(int16_t *level, const int32_t *q, int log2, int qbits,
+                     int scan_idx, int *nx, int *ny)
+{
+    int n = 1 << log2, signs = 0;
+
+    *nx = *ny = 0;
+    for (int y = 0; y < n; y += 4) {
+        for (int x = 0; x < n; x += 4) {
+            int16_t *g = level + y * n + x;
+            uint32_t m = hevc_group_mask(g, n);
+            int k;
+
+            if (!m) {
+                continue;
+            }
+            if (q && (m & (m - 1))) {
+                hevc_hide_sign(g, q + y * n + x, n,
+                               tables.scan_mask[scan_idx][0][m & 255] |
+                               tables.scan_mask[scan_idx][1][m >> 8],
+                               qbits, tables.scan[scan_idx][2]);
+                m = hevc_group_mask(g, n);
+            }
+            k = ctpop16(m);
+            signs += k - (k > 1);
+            *ny = MAX(*ny, y + 4 - (clz32(m << 16) >> 2));
+            m |= m >> 8;
+            m |= m >> 4;
+            *nx = MAX(*nx, x + 32 - clz32(m & 15));
+        }
+    }
+    return signs;
 }
 
 static const int8_t dst4[4][4] = {
@@ -1564,51 +1606,14 @@ enum { HEVC_TX_DCT, HEVC_TX_DST, HEVC_TX_SKIP, HEVC_TX_AUTO };
 #define HEVC_TS_SHIFT 5
 
 /*
- * How many of the first columns and rows of an n x n block hold all of its
- * levels
- */
-static void hevc_extent(const int16_t *level, int n, int *nx, int *ny)
-{
-    uint64_t cols[8] = { 0 };
-    int x = 0, y = 0;
-
-    for (int r = 0; r < n; r++) {
-        uint64_t any = 0;
-
-        for (int k = 0; k < n / 4; k++) {
-            uint64_t v;
-
-            memcpy(&v, level + r * n + k * 4, sizeof(v));
-            cols[k] |= v;
-            any |= v;
-        }
-        if (any) {
-            y = r + 1;
-        }
-    }
-    for (int k = 0; k < n / 4; k++) {
-        uint16_t c[4];
-
-        memcpy(c, &cols[k], sizeof(c));
-        for (int i = 0; i < 4; i++) {
-            if (c[i]) {
-                x = k * 4 + i + 1;
-            }
-        }
-    }
-    *nx = x;
-    *ny = y;
-}
-
-/*
  * Quantize the residual of an n x n block, or its transform @dct; returns
- * whether any level is left, and then the decoder's residual from them in
- * res. @tx: how the block is transformed; @ts, for HEVC_TX_AUTO, says if it
+ * whether any level is left (as hevc_tidy() counts them), and then the
+ * decoder's residual from them in res. @tx: how the block is transformed; @ts, for HEVC_TX_AUTO, says if it
  * was skipped.
  */
-static bool hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
-                          bool flat, bool sdh, bool inter, int round,
-                          int scan_idx, int16_t *level, int tx, bool *ts)
+static int hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
+                         bool flat, bool sdh, bool inter, int round,
+                         int scan_idx, int16_t *level, int tx, bool *ts)
 {
     int n = 1 << log2, size = n * n;
     const uint8_t *m = inter && !flat ? tables.scale_inter[log2 - 2] :
@@ -1616,7 +1621,7 @@ static bool hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
     const uint16_t *qc = inter && !flat ?
                          tables.quant_inter[qp % 6][log2 - 2] :
                          tables.quant[flat][qp % 6][log2 - 2];
-    int qbits = 21 + qp / 6 - log2, nx, ny;
+    int qbits = 21 + qp / 6 - log2, nx, ny, signs;
     uint32_t offset = (uint32_t)round << (qbits - 9);
     QEMU_UNINITIALIZED int32_t q[32 * 32];
     QEMU_UNINITIALIZED int16_t coef[32 * 32], d[32 * 32];
@@ -1673,21 +1678,18 @@ static bool hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
     if (!any) {
         return false;
     }
-    if (sdh) {
-        hevc_hide_signs(level, q, log2, qbits, scan_idx);
-    }
-    hevc_extent(level, n, &nx, &ny);
+    signs = hevc_tidy(level, sdh ? q : NULL, log2, qbits, scan_idx, &nx, &ny);
     hevc_kern->dequant(level, m, tx == HEVC_TX_DCT ? ny * n : size,
                        level_scale[qp % 6], qp / 6, 3 + log2, d);
     if (tx == HEVC_TX_DST) {
         hevc_idst4(d, res);
-        return true;
+        return signs;
     }
     if (tx == HEVC_TX_SKIP) {
         for (int i = 0; i < 16; i++) {
             res[i] = (d[i] + (1 << (HEVC_TS_SHIFT - 1))) >> HEVC_TS_SHIFT;
         }
-        return true;
+        return signs;
     }
     if (nx == 1 && ny == 1) {
         /* a flat block: the two stages of the inverse transform on one term */
@@ -1696,15 +1698,15 @@ static bool hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
         for (int i = 0; i < size; i++) {
             res[i] = (64 * t + 2048) >> 12;
         }
-        return true;
+        return signs;
     }
     hevc_kern->idct(d, log2, nx, ny, res);
-    return true;
+    return signs;
 }
 
-static bool hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
-                       bool inter, int round, int scan_idx, int16_t *level,
-                       int tx, bool *ts)
+static int hevc_quant(int16_t *res, int log2, int qp, bool flat, bool sdh,
+                      bool inter, int round, int scan_idx, int16_t *level,
+                      int tx, bool *ts)
 {
     return hevc_quant_of(res, NULL, log2, qp, flat, sdh, inter, round,
                          scan_idx, level, tx, ts);
@@ -1777,11 +1779,11 @@ static int hevc_inter_round(const IngenicAvpuPic *pic)
 
 /*
  * Predict from the reference samples @ref, quantize and reconstruct one
- * block; returns its cbf
+ * block; returns its cbf, as hevc_tidy() counts its levels
  */
-static bool hevc_block(const HevcAn *a, int cidx, int x0, int y0, int log2,
-                       int mode, const uint8_t *ref, const uint8_t *filt,
-                       int16_t *level, bool *ts)
+static int hevc_block(const HevcAn *a, int cidx, int x0, int y0, int log2,
+                      int mode, const uint8_t *ref, const uint8_t *filt,
+                      int16_t *level, bool *ts)
 {
     const HevcEnc *e = a->e;
     int n = 1 << log2, sub = cidx ? 2 : 1, stride = e->w / sub;
@@ -1795,19 +1797,22 @@ static bool hevc_block(const HevcAn *a, int cidx, int x0, int y0, int log2,
              ts && e->syn->transform_skip && e->pic->ts_pick ? HEVC_TX_AUTO :
              HEVC_TX_DST;
     uint32_t sad, ssd;
+    int signs = 0;
 
     hevc_predict(mode, cidx, n, ref, filt, pred);
     hevc_kern->diff(n, src, ss, pred, n, res, &sad, &ssd);
-    if ((tx != HEVC_TX_DCT ||
-         !hevc_levels_vanish(sad, ssd, log2, qp, round)) &&
-        hevc_quant(res, log2, qp, !e->pic->scaling_list, e->syn->sign_hiding,
-                   false, round, hevc_scan_idx(mode, log2, cidx), level, tx,
-                   ts)) {
-        hevc_kern->recon(n, src, ss, pred, n, res, rec, stride, &ssd);
-        return true;
+    if (tx != HEVC_TX_DCT ||
+        !hevc_levels_vanish(sad, ssd, log2, qp, round)) {
+        signs = hevc_quant(res, log2, qp, !e->pic->scaling_list,
+                           e->syn->sign_hiding, false, round,
+                           hevc_scan_idx(mode, log2, cidx), level, tx, ts);
     }
-    hevc_copy(rec, stride, pred, n, n);
-    return false;
+    if (signs) {
+        hevc_kern->recon(n, src, ss, pred, n, res, rec, stride, &ssd);
+    } else {
+        hevc_copy(rec, stride, pred, n, n);
+    }
+    return signs;
 }
 
 static void hevc_set_map(const HevcEnc *e, uint8_t *map, int x0, int y0, int n,
@@ -2555,6 +2560,7 @@ static void hevc_an_init(HevcAn *a, const HevcEnc *e, const uint8_t *nb[3],
     a->fast = false;
     a->luma_only = false;
     a->pick_fast = false;
+    a->no_rec = false;
     a->hint = MODE_DC;
     for (int i = 0; i < 3; i++) {
         a->nb[i] = nb[i];
@@ -2789,12 +2795,15 @@ static void hevc_analyze(HevcAn *a, HevcCand *cd)
                 hevc_pick_chroma(a, x0, y0, log2, cd->mode, ref);
     cd->cpred = cd->cmode == 4 ? cd->mode : chroma_modes[cd->cmode];
     cd->cbf = cd->ncbf != 0;
+    cd->signs = 0;
     for (int i = cd->nxn ? 1 : 0; i < (a->luma_only ? 1 : 3); i++) {
-        if (hevc_block(a, i, i ? x0 / 2 : x0, i ? y0 / 2 : y0,
-                       i ? log2 - 1 : log2, i ? cd->cpred : cd->mode, ref[i],
-                       i ? NULL : filt, cd->level[i], NULL)) {
-            cd->cbf |= 1 << i;
-        }
+        int signs = hevc_block(a, i, i ? x0 / 2 : x0, i ? y0 / 2 : y0,
+                               i ? log2 - 1 : log2,
+                               i ? cd->cpred : cd->mode, ref[i],
+                               i ? NULL : filt, cd->level[i], NULL);
+
+        cd->cbf |= !!signs << i;
+        cd->signs += signs;
     }
     if (e->ref[0]) {
         cd->ssd_intra = hevc_ssd(e, x0, y0, n, (const uint8_t *const *)a->out);
@@ -3082,28 +3091,35 @@ static void hevc_analyze_inter(const HevcAn *a, HevcCand *cd)
     int x0 = cd->x, y0 = cd->y, log2 = cd->log2;
 
     cd->icbf = 0;
+    cd->isigns = 0;
     cd->ssd_inter = 0;
     for (int i = 0; i < 3; i++) {
         int sub = i ? 2 : 1, sz = log2 - !!i, m = 1 << sz, stride = e->w / sub;
         int bx = x0 / sub, by = y0 / sub, ss = e->src_stride[i];
         const uint8_t *src = e->src[i] + by * ss + bx;
         const uint8_t *rf = e->ref[i] + by * stride + bx;
-        uint8_t *rec = e->irec[i] + by * stride + bx;
+        QEMU_UNINITIALIZED uint8_t none[32 * 32];
+        uint8_t *rec = a->no_rec ? none : e->irec[i] + by * stride + bx;
         QEMU_UNINITIALIZED int16_t res[32 * 32];
+        int signs = 0;
         int qpi = i ? a->qp_c[i - 1] : a->qp;
         uint32_t sad, ssd;
 
         hevc_kern->diff(m, src, ss, rf, stride, res, &sad, &ssd);
-        if (!hevc_levels_vanish(sad, ssd, sz, qpi, HEVC_ROUND_ZERO) &&
-            hevc_quant(res, sz, qpi, !e->pic->scaling_list,
-                       e->syn->sign_hiding, true, HEVC_ROUND_ZERO, 0,
-                       cd->ilevel[i], HEVC_TX_DCT, NULL)) {
+        if (!hevc_levels_vanish(sad, ssd, sz, qpi, HEVC_ROUND_ZERO)) {
+            signs = hevc_quant(res, sz, qpi, !e->pic->scaling_list,
+                               e->syn->sign_hiding, true, HEVC_ROUND_ZERO, 0,
+                               cd->ilevel[i], HEVC_TX_DCT, NULL);
+        }
+        if (signs) {
             cd->icbf |= 1 << i;
-            hevc_kern->recon(m, src, ss, rf, stride, res, rec, stride, &ssd);
+            cd->isigns += signs;
+            hevc_kern->recon(m, src, ss, rf, stride, res, rec,
+                             a->no_rec ? m : stride, &ssd);
         }
         cd->ssd_inter += ssd;
     }
-    for (int i = 0; i < 3 && cd->icbf; i++) {
+    for (int i = 0; i < 3 && cd->icbf && !a->no_rec; i++) {
         int sub = i ? 2 : 1, stride = e->w / sub;
         size_t at = y0 / sub * stride + x0 / sub;
 
@@ -3136,6 +3152,23 @@ static void hevc_zinter_emit(HevcEnc *e, HevcCand *cd, int ctx)
     e->st->cus[cd->log2 - LOG2_MIN_CB]++;
 }
 
+/* Make the levels of a coding (1 intra, 2 inter) its thread left out */
+static void hevc_cand_again(HevcEnc *e, HevcCand *cd, int kind)
+{
+    if (!(cd->lacks & kind) || e->shadow) {
+        return;
+    }
+    if (kind == 1) {
+        cd->ready = false;
+        hevc_ensure_cand(e, cd);
+    } else {
+        hevc_cand_levels(cd, e->scratch_level);
+        hevc_analyze_inter(&(HevcAn){ .e = e, .qp = e->qp, .no_rec = true,
+                                      .qp_c = { e->qp_c[0], e->qp_c[1] } }, cd);
+        cd->lacks &= ~2;
+    }
+}
+
 /*
  * A coding block of a P picture: skipped, with merge candidate 0; that
  * candidate with a residual; or intra. Every motion vector is zero, so every
@@ -3153,9 +3186,10 @@ static bool hevc_inter_cu(HevcEnc *e, HevcCand *cd)
     IngenicAvpuStats st;
     int64_t j_best, j;
     uint64_t start;
-    bool coded, real = !e->shadow, try_intra, try_inter;
+    bool coded, real = !e->shadow;
     int best = 0, last = 0;     /* 0 skip, 1 intra, 2 inter with a residual */
-    int64_t lb;
+    int first;
+    int64_t lb[3];
 
     if (!e->ref[0]) {
         hevc_ensure_cand(e, cd);
@@ -3190,51 +3224,61 @@ static bool hevc_inter_cu(HevcEnc *e, HevcCand *cd)
     }
     /*
      * An option costs at least the bins it begins with, which no other bin
-     * of it changes the context of: one that cannot win with those alone
-     * is not coded to count its bits
+     * of it changes the context of, and its levels' signs: one that cannot
+     * win with those alone is not coded to count its bits
      */
-    lb = e->lambda * (cabac_cost(c, CTX_SKIP + ctx, 0) +
-                      cabac_cost(c, CTX_PRED_MODE, 1)) / 256;
-    try_intra = (int64_t)cd->ssd_intra * 256 + lb <= j_best;
-    lb = e->lambda * (cabac_cost(c, CTX_SKIP + ctx, 0) +
-                      cabac_cost(c, CTX_PRED_MODE, 0) +
-                      cabac_cost(c, CTX_PART_MODE, 1) +
-                      cabac_cost(c, CTX_MERGE_FLAG, 1) +
-                      (e->syn->merge_cands > 1 ?
-                       cabac_cost(c, CTX_MERGE_IDX, 0) : 0)) / 256;
-    try_inter = cd->icbf && (int64_t)cd->ssd_inter * 256 + lb < j_best;
+    lb[1] = (int64_t)cd->ssd_intra * 256 +
+            e->lambda * (cabac_cost(c, CTX_SKIP + ctx, 0) +
+                         cabac_cost(c, CTX_PRED_MODE, 1) +
+                         256 * cd->signs) / 256;
+    lb[2] = (int64_t)cd->ssd_inter * 256 +
+            e->lambda * (cabac_cost(c, CTX_SKIP + ctx, 0) +
+                         cabac_cost(c, CTX_PRED_MODE, 0) +
+                         cabac_cost(c, CTX_PART_MODE, 1) +
+                         cabac_cost(c, CTX_MERGE_FLAG, 1) +
+                         (e->syn->merge_cands > 1 ?
+                          cabac_cost(c, CTX_MERGE_IDX, 0) : 0) +
+                         256 * cd->isigns) / 256;
+    if (e->shadow) {
+        cd->lacks = (lb[1] > j_best + j_best / 4) |
+                    (lb[2] > j_best + j_best / 4) << 1;
+    }
     saved = *c;
     st = *e->st;
     coded = e->qp_delta_coded;
-    if (try_intra) {
-        c->count = true;
-        start = c->cost;
-        cabac_bin(c, CTX_SKIP + ctx, 0);
-        cabac_bin(c, CTX_PRED_MODE, 1);     /* MODE_INTRA */
-        hevc_intra_emit(e, cd);
-        j = (int64_t)cd->ssd_intra * 256 +
-            e->lambda * (int64_t)(c->cost - start) / 256;
-        if (j <= j_best) {
-            j_best = j;
-            best = 1;
+    /* the likelier first: the other then has less to stay under */
+    first = lb[2] < lb[1] ? 2 : 1;
+    for (int k = first; k; k = k == first ? 3 - first : 0) {
+        uint64_t ssd = k == 1 ? cd->ssd_intra : cd->ssd_inter;
+
+        /* the inter coding must be better, the intra one as good */
+        if (k == 1 ? lb[1] > j_best : !cd->icbf || lb[2] >= j_best) {
+            continue;
         }
-        last = 1;
-    }
-    if (try_inter) {
         if (last) {
             *c = saved;
             *e->st = st;
             e->qp_delta_coded = coded;
         }
+        hevc_cand_again(e, cd, k);
         c->count = true;
         start = c->cost;
-        hevc_zinter_emit(e, cd, ctx);
-        j = (int64_t)cd->ssd_inter * 256 +
-            e->lambda * (int64_t)(c->cost - start) / 256;
-        if (j < j_best) {
-            best = 2;
+        c->limit = start + ((j_best - (int64_t)ssd * 256 + 1) * 256 +
+                            e->lambda - 1) / e->lambda;
+        if (k == 1) {
+            cabac_bin(c, CTX_SKIP + ctx, 0);
+            cabac_bin(c, CTX_PRED_MODE, 1);     /* MODE_INTRA */
+            hevc_intra_emit(e, cd);
+        } else {
+            hevc_zinter_emit(e, cd, ctx);
         }
-        last = 2;
+        c->limit = 0;
+        j = (int64_t)ssd * 256 + e->lambda * (int64_t)(c->cost - start) / 256;
+        if (k == 1 ? j <= j_best : j < j_best) {
+            j_best = j;
+            best = k;
+        }
+        last = k;
     }
     /* a thread's count is the winner's already, when it was the last */
     if (e->shadow && best && best == last) {
@@ -3318,6 +3362,7 @@ static void hevc_ensure_cand(HevcEnc *e, HevcCand *cd)
     }
     hevc_an_init(&a, e, nb, e->rec, e->qp);
     memset(cd->bins, 0, sizeof(cd->bins));
+    cd->lacks &= ~1;
     hevc_cand_levels(cd, e->scratch_level);
     hevc_analyze(&a, cd);
 }
@@ -3362,17 +3407,17 @@ static int hevc_z8(const HevcEnc *e, int x0, int y0)
  */
 static void hevc_cand_all_bins(const HevcEnc *e, HevcArena *a, HevcCand *cd)
 {
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 4 && !(cd->lacks & 1); k++) {
         if (cd->nxn ? cd->ncbf >> k & 1 : !k && (cd->cbf & 1)) {
             hevc_cand_bins(e, a, cd, k);
         }
     }
-    for (int i = 1; i < 3; i++) {
+    for (int i = 1; i < 3 && !(cd->lacks & 1); i++) {
         if (cd->cbf >> i & 1) {
             hevc_cand_bins(e, a, cd, 3 + i);
         }
     }
-    for (int i = 0; i < 3 && cd->iready; i++) {
+    for (int i = 0; i < 3 && cd->iready && !(cd->lacks & 2); i++) {
         if ((cd->icbf >> i & 1) && !cd->ibins[i]) {
             cd->ibins[i] = hevc_bins_new(e, a, cd->ilevel[i],
                                          i ? cd->log2 - 1 : cd->log2, i, 0,
@@ -3402,6 +3447,7 @@ static HevcCand *hevc_cand_slot(HevcEnc *e, int x0, int y0, int log2)
     cd->iready = false;
     cd->in_rec = false;
     cd->guess = -1;
+    cd->lacks = 0;
     memset(cd->bins, 0, sizeof(cd->bins));
     memset(cd->ibins, 0, sizeof(cd->ibins));
     if (e->ref[0]) {
@@ -4221,6 +4267,7 @@ static void hevc_analyze_ctb(HevcAn *a, HevcEnc *sh, const HevcEnc *e,
         cd->ready = false;
         cd->iready = false;
         cd->in_rec = false;
+        cd->lacks = 0;
         hevc_cand_levels(cd, a->level);
         if (e->exact) {
             hevc_analyze(a, cd);
