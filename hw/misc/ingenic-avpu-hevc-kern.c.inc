@@ -18,6 +18,9 @@
 
 typedef int16_t HK(vh) __attribute__((vector_size(2 * HK_LANES)));
 typedef int32_t HK(vs) __attribute__((vector_size(2 * HK_LANES)));
+/* in memory: a memcpy() may become a checked call where the size is known */
+typedef int16_t HK(vm) __attribute__((vector_size(2 * HK_LANES), aligned(2),
+                                      may_alias));
 
 /*
  * Two vectors made ready to be multiplied by two factors, and the sums of
@@ -33,15 +36,12 @@ typedef struct HK(sum) {
 
 static inline HK_AI HK(vh) HK(load)(const int16_t *p)
 {
-    HK(vh) v;
-
-    memcpy(&v, p, sizeof(v));
-    return v;
+    return *(const HK(vm) *)p;
 }
 
 static inline HK_AI void HK(store)(int16_t *p, HK(vh) v)
 {
-    memcpy(p, &v, sizeof(v));
+    *(HK(vm) *)p = v;
 }
 
 /* HK_LANES bytes, as 16 bits each */
@@ -399,7 +399,7 @@ static inline HK_AI void HK(flip)(int n, int rows, const int16_t *in,
 
             HK_UNROLL
             for (int i = 0; i < 8; i++) {
-                memcpy(&v[i], in + (y + i) * n + x, 16);
+                v[i] = *(const hevc_v8m *)(in + (y + i) * n + x);
             }
             HK_UNROLL
             for (int st = 0; st < 3; st++) {
@@ -410,11 +410,14 @@ static inline HK_AI void HK(flip)(int n, int rows, const int16_t *in,
                     w[2 * i + 1] = HEVC_SHUF2(v[i], v[i + 4], 4, 12, 5, 13, 6,
                                               14, 7, 15);
                 }
-                memcpy(v, w, sizeof(v));
+                HK_UNROLL
+                for (int i = 0; i < 8; i++) {
+                    v[i] = w[i];
+                }
             }
             HK_UNROLL
             for (int i = 0; i < 8; i++) {
-                memcpy(out + (x + i) * n + y, &v[i], 16);
+                *(hevc_v8m *)(out + (x + i) * n + y) = v[i];
             }
         }
     }
@@ -936,11 +939,15 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
                 for (int r = 0; r < 3 && !pass; r++) {
                     QEMU_UNINITIALIZED HK(vh) w[8];
 
+                    HK_UNROLL
                     for (int i = 0; i < 4; i++) {
                         w[2 * i] = HK_LO(v[i], v[i + 4]);
                         w[2 * i + 1] = HK_HI(v[i], v[i + 4]);
                     }
-                    memcpy(v, w, sizeof(v));
+                    HK_UNROLL
+                    for (int i = 0; i < 8; i++) {
+                        v[i] = w[i];
+                    }
                 }
             }
             for (int i = 0; i < 8; i += 4) {

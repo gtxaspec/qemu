@@ -1057,6 +1057,8 @@ static void hevc_ref(const HevcAn *a, int cidx, int x0, int y0, int n,
 
 typedef int16_t hevc_v8h __attribute__((vector_size(16)));
 typedef int32_t hevc_v8s __attribute__((vector_size(32)));
+typedef int16_t hevc_v8m __attribute__((vector_size(16), aligned(2),
+                                        may_alias));
 typedef uint8_t hevc_v8b __attribute__((vector_size(8)));
 
 static inline hevc_v8h hevc_load8(const uint8_t *p)
@@ -1269,9 +1271,7 @@ static void hevc_predict(int mode, int cidx, int n, const uint8_t *ref,
         QEMU_UNINITIALIZED uint8_t rows[32 * 32];
 
         if (mode == MODE_VER) {
-            for (int y = 0; y < n; y++) {
-                memcpy(pred + y * n, corner + 1, n);
-            }
+            hevc_copy(pred, n, corner + 1, 0, n);
         } else if (mode == MODE_HOR) {
             for (int y = 0; y < n; y++) {
                 memset(pred + y * n, LEFT(y), n);
