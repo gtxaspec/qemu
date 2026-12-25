@@ -103,6 +103,7 @@
 enum { PIC_ARGB, PIC_RGB, PIC_NV12, PIC_NV21, PIC_1555 };
 
 #define R(off)              (s->regs[(off) / 4])
+#define ROW_START(addr)     ((addr) & ~(hwaddr)7)
 
 static void ipu_update(IngenicIpuState *s)
 {
@@ -298,10 +299,14 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
     pu = g_malloc(ow * oh);
     pv = g_malloc(ow * oh);
     pa = g_malloc(ow * oh);
-    /* row by row, each row as wide as the picture whatever the stride */
+    /*
+     * Row by row, each row as wide as the picture whatever the stride. A row
+     * starts at a multiple of 8 bytes, its address rounded down: a T40XP
+     * shears a picture whose stride is not one.
+     */
     pic = g_malloc((size_t)ow * bpp * oh);
     for (uint32_t j = 0; j < oh; j++) {
-        dma_read(R(IPU_OSD_IN_Y_ADDR(n)) + (hwaddr)j * stride,
+        dma_read(ROW_START(R(IPU_OSD_IN_Y_ADDR(n)) + (hwaddr)j * stride),
                  pic + (size_t)j * ow * bpp, (size_t)ow * bpp);
     }
     stride = ow * bpp;
@@ -311,7 +316,7 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
 
         picuv = g_malloc((size_t)uvw * ((oh + 1) / 2));
         for (uint32_t j = 0; j < (oh + 1) / 2; j++) {
-            dma_read(R(IPU_OSD_IN_UV_ADDR(n)) + (hwaddr)j * uvstride,
+            dma_read(ROW_START(R(IPU_OSD_IN_UV_ADDR(n)) + (hwaddr)j * uvstride),
                      picuv + (size_t)j * uvw, uvw);
         }
         for (uint32_t j = 0; j < oh; j++) {
@@ -623,6 +628,10 @@ static void ingenic_ipu_write(void *opaque, hwaddr off, uint64_t value,
         R(off) = v & 0xffff0000;
         break;
     case IPU_REG_CTRL:
+        break;
+    case IPU_OSD_IN_Y_ADDR(0) ... IPU_OSD_IN_UV_STRIDE(3):
+        /* words: a T40XP reads bits 1:0 back as 0 (Y_ADDR's assumed) */
+        R(off) = v & ~3u;
         break;
     case IPU_OSD_CH_BK_PARA:
         R(off) = v & ~1u;

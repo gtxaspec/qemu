@@ -510,6 +510,20 @@ static void jobs_overlap(QTestState *qts, GByteArray *out)
     run_job(qts, out, 1, ch, ARRAY_SIZE(ch));
 }
 
+/* Pictures of any width, rows packed: ARGB, 16-bit, NV12 and NV21 */
+static void jobs_rows(QTestState *qts, GByteArray *out)
+{
+    static const uint32_t para[] = {
+        0x020347f9, 0x020367f9, 0x00001603, 0x00001e03,
+    };
+
+    for (unsigned i = 0; i < 96; i++) {
+        Channel ch = { para[i / 24], 0, 6, 4, i % 24 + 1, 7, 0x3000 + i };
+
+        run_job(qts, out, 1 + i, &ch, 1);
+    }
+}
+
 typedef struct {
     const char *name;
     void (*jobs)(QTestState *qts, GByteArray *out);
@@ -521,6 +535,7 @@ static const JobSet job_sets[] = {
     { "t40-mask-shape", jobs_shape, 0x0e170e98 },
     { "t40-mask-form", jobs_form, 0xaa98176d },
     { "t40-mask-overlap", jobs_overlap, 0xa2ef2e49 },
+    { "t40-picture-rows", jobs_rows, 0x44f2c8c7 },
 };
 
 static void test_jobs(const void *data)
