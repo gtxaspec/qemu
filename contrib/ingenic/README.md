@@ -1324,6 +1324,9 @@ only what the part answered is kept, as a CRC32 or a register value.
 | `tests/qtest/ingenic-ldc-test.c` | T32LQ (T41's engine takes the same jobs) | CRC32 of the output of 640x360 LDC jobs: noise, and gradients of 16 and 64 levels a pixel, with and without a 128 offset, for zoom alone, k1 alone and the vendor's table | the part's LDC run from user space over `/dev/mem`, Nov 2026 |
 | `tests/qtest/ingenic-ldc-test.c` | T30X | CRC32 of two 1280x720 jobs | same method |
 | `tests/qtest/ingenic-ldc-corpus-test.c`, `ingenic-ldc-corpus-data.inc` | T30X | 40712 LDC jobs on a zeroed picture (registers and tables, as the change from the job before) and whether each ended or hung the part, and the CRC32 of the output of 50 noise-picture jobs | the part's LDC driven over `/dev/mem` with one-register sweeps and the vendor job, Nov 2026; written by `contrib/ingenic/ldc-corpus.py`; the default run is a 1904-job subset, `LDC_CORPUS_FULL=1` runs all |
+| `tests/qtest/ingenic-isp-stage-test.c`, `ingenic-isp-stage-sweep.inc` | T32LQ | CRC32 of a window of the YDNS's and BCSH's output at 76 settings, on noise, cells and blocks of 2560x1440 | NV12 put in behind the noise reducer by the part's raw RDMA, Dec 2026 |
+| `tests/qtest/ingenic-avpu-h264-test.c`, `ingenic-avpu-h264-full.inc` | T31X | CRC32 of the whole slice data of 31 I pictures of 640x352, Main and High, QP 22 to 42: patterns, noise, stripes and flat grey, with the part's macroblock kinds | generated pictures put into the vendor library's encode jobs, Oct 2026 |
+| `tests/qtest/ingenic-avpu-jpeg-test.c` | T40XP | CRC32 of 13 JPEG files up to 1920x1088, with restart intervals, strides wider than the picture and sizes that end within an MCU | the part's JPEG core run through its driver, Dec 2026 |
 | `tests/qtest/ingenic-census-test.c`, `ingenic-census-regs.inc` | T10L, T20X, T21N, T23N, T23DL, T30X, T31X, T32LQ, T40N, T40XP, T41NQ, T41LQ, A1N | about 3000 peripheral registers (address, value): AES, AIC, DES, DMIC, DRAWBOX, DTRNG, GPIO, HASH, I2C, I2D, INTC, IVDC, the T40's and T41's core OSTs, GMAC, MSC, PDMA, SADC, SFC, SSI, TCU, UART and the A1's, T32's and T41's ASDMIC | each part's registers read at the U-Boot prompt (reads only, no side effects), Oct to Nov 2026, kept where the model at reset read the same, twice |
 
 The census table holds the registers on which the silicon and the model
@@ -1360,6 +1363,17 @@ them:
   on before it goes in (a Jooan T31LC streaming, a T33L's detector on the
   TNPU, the A1's watchdog runs), and an ISP trace of a stock driver to
   diff against another.
+
+Some rules rest on captures of a camera's view, which stay private too, and
+their qtests compare the model with a second implementation of the rule, not
+with a part's bytes. A change to one of these passes if the test is changed
+along with it, so check it against a new capture:
+
+| Rule | Measured on | Test |
+|---|---|---|
+| The lens correction's (HLDC) remap and what stops it | T41NQ | `ingenic-t41-hldc-test.c`, `ingenic-isp-hldc-test.c` |
+| The noise reducer's (MDNS) weights, limits and motion gate, and the T31's smoothing and sharpening | T23N, T31, T32LQ, T40XP, T41LQ | `ingenic-isp-mdns-test.c` |
+| The layouts, tags and counts of the AE, AWB, AF, ADR, defog, TMO, LCE and WDR statistics | T20X, T21N, T31X, T32LQ, T41NQ | `ingenic-isp-stats-test.c` |
 
 They are kept outside the repository and its releases. Read your own from
 the camera's flash (with a programmer, or the `mtd` partitions from a shell
