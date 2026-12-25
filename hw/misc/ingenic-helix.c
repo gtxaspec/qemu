@@ -53,11 +53,11 @@
  * bits 4:0 set (libimp's P pictures). It raises its interrupt while
  * 0x34 bit 0 and the end interrupt's enable (0x0 bit 16) are both set.
  * A JPEG job (0x40000 bits 15:14 = 1) codes a scan with the JPEG core's
- * tables, see helix_jpeg(). The scans of a T10L, T20X, T23N, T23DL and
- * T30X are those of the T32's DCT, byte for byte (1280x720 of noise, in
- * luma, in chroma, in both, and in a column); a T21's and an A1's were not
- * read and keep the EL200's. A source address with bit 31 set (0x40010)
- * comes over IVDC, straight from the ISP, which draws it (the "isp" link).
+ * tables, see helix_jpeg(). The scans of a T10L, T20X, T21N, T23N, T23DL
+ * and T30X are those of the T32's DCT, byte for byte (1280x720 of noise, in
+ * luma, in chroma, in both, and in a column); an A1's were not read and
+ * keep the EL200's. A source address with bit 31 set (0x40010) comes over
+ * IVDC, straight from the ISP, which draws it (the "isp" link).
  *
  * The T41 keeps the JPEG path alone as an engine of its own (0x13280000,
  * 256 KiB, INTC source 0, reset by the CPM's SRBC bit 28), which libimp
@@ -428,6 +428,7 @@ static const IngenicHelixLayout ingenic_helix_t21 = {
     .ref_y = REF_Y, .ref_c = REF_C,
     .high = true,
     .cmpx = true,
+    .t32_dct = true,
 };
 
 static const IngenicHelixLayout ingenic_helix_t30 = {

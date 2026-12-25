@@ -4,14 +4,14 @@
  * One JPEG job at each of several sizes up to 3840x2160, of two pictures
  * (LCG noise, and a smooth gradient with a little noise that has long
  * zero runs and ZRL codes), on the A1's engine (the EL200's DCT) and the
- * T10's, T20's, T23's, T30's and T41's (the T32's DCT), libimp's quality 75
- * quantizers on all. The scan's length and CRC32 are what the model gave
- * when the test was written: a regression pin for speeding the encoder up,
- * not a hardware measurement. With HELIX_PIN_PRINT set, the table is
- * printed instead.
+ * T10's, T20's, T21's, T23's, T30's and T41's (the T32's DCT), libimp's
+ * quality 75 quantizers on all. The scan's length and CRC32 are what the
+ * model gave when the test was written: a regression pin for speeding the
+ * encoder up, not a hardware measurement. With HELIX_PIN_PRINT set, the
+ * table is printed instead.
  *
- * silicon/ is one: four 1280x720 pictures whose scans a T10L, T20X, T23N,
- * T23DL and T30X all wrote alike.
+ * silicon/ is one: four 1280x720 pictures whose scans a T10L, T20X, T21N,
+ * T23N, T23DL and T30X all wrote alike.
  *
  * The core's picture is read during the job: mid-read/ stops, saves, resets
  * and takes the picture away at random moments of a job, and has a picture
@@ -47,6 +47,7 @@ static const Part parts[] = {
     { "ingenic-t30", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
     { "ingenic-t20", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
     { "ingenic-t10", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
+    { "ingenic-t21", 0x13200000, 0x00084, 0x40000, 0xe0000, 0 },
 };
 
 #define JPGC_STAT_OFF   0x08
@@ -84,6 +85,8 @@ static const Case cases[] = {
     { 4, true, 640, 368, 12833, 0x1dd9d992 },
     { 5, false, 640, 368, 188150, 0x1093c3d7 },
     { 5, true, 640, 368, 12833, 0x1dd9d992 },
+    { 6, false, 640, 368, 188150, 0x1093c3d7 },
+    { 6, true, 640, 368, 12833, 0x1dd9d992 },
 };
 
 /* libimp's quantizers for quality 75, luma then chroma, zigzag */
