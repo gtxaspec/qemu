@@ -310,10 +310,14 @@ typedef struct Cabac {
  * is the levels' alone, so a thread can find them out before the coder knows
  * its contexts, and the coder counts them or writes them as often as it needs
  */
-typedef struct HevcBins {
+typedef struct HevcBinsHead {
     uint32_t bypass;            /* bypass bins, all in all */
     uint16_t groups;            /* 4x4 groups with levels */
     uint16_t nctx, nraw, nrun;
+} HevcBinsHead;
+
+typedef struct HevcBins {
+    HevcBinsHead h;
     uint32_t data[];            /* raw[nraw], then ctx[nctx], run[nrun] */
 } HevcBins;
 
@@ -323,7 +327,7 @@ typedef struct HevcBins {
 #define HEVC_BINS_RUN   (2 * 65)
 
 typedef struct HevcBinBuf {
-    HevcBins b;
+    HevcBinsHead b;
     uint32_t raw[HEVC_BINS_RAW];    /* bypass bins: how many << 24, them */
     uint16_t ctx[HEVC_BINS_CTX];    /* context << 1 | bin */
     /* how many of ctx, then of raw, take turns */
@@ -860,7 +864,7 @@ static void cabac_bypass(Cabac *c, uint32_t bins, int n)
         return;
     }
     c->bins += n;
-    c->low = (c->low << n) + 
+    c->low = (c->low << n) +
              (uint64_t)c->range * (bins & ((1u << n) - 1));
     c->pend += n;
     if (c->pend >= 32) {
@@ -891,8 +895,8 @@ static void cabac_terminate(Cabac *c, int bin)
 static void cabac_play(Cabac *c, const HevcBins *b)
 {
     const uint32_t *raw = b->data;
-    const uint16_t *ctx = (const uint16_t *)(raw + b->nraw);
-    const uint16_t *run = ctx + b->nctx, *end = run + b->nrun;
+    const uint16_t *ctx = (const uint16_t *)(raw + b->h.nraw);
+    const uint16_t *run = ctx + b->h.nctx, *end = run + b->h.nrun;
     uint64_t low;
     uint32_t range;
     int pend;
@@ -900,11 +904,11 @@ static void cabac_play(Cabac *c, const HevcBins *b)
     if (c->count) {
         uint64_t cost = 0;
 
-        c->cost += 256ull * b->bypass;
+        c->cost += 256ull * b->h.bypass;
         if (c->limit && c->cost > c->limit) {
             return;
         }
-        for (int i = 0; i < b->nctx; i++) {
+        for (int i = 0; i < b->h.nctx; i++) {
             uint8_t *s = &c->state[ctx[i] >> 1];
             uint32_t k = *s << 1 | (ctx[i] & 1);
 
@@ -944,7 +948,7 @@ static void cabac_play(Cabac *c, const HevcBins *b)
     c->low = low;
     c->range = range;
     c->pend = pend;
-    c->bins += b->nctx + b->bypass;
+    c->bins += b->h.nctx + b->h.bypass;
 }
 
 /* Bits written so far: the words held back and the register's count */
@@ -1332,7 +1336,7 @@ static void hevc_predict(int mode, int cidx, int n, const uint8_t *ref,
     __builtin_shufflevector(v, w, a, b, c, d, e, f, g, h)
 #else
 #define HEVC_SHUF2(v, w, a, b, c, d, e, f, g, h) \
-    __builtin_shuffle(v, w, (hevc_v8h){ a, b, c, d, e, f, g, h })
+    __builtin_shuffle(v, w, ((hevc_v8h) { a, b, c, d, e, f, g, h }))
 #endif
 
 /* What of a block's arithmetic a host may have faster instructions for */
@@ -1397,9 +1401,9 @@ typedef struct HevcKern {
 #define HK_ATTR     __attribute__((target("avx2")))
 #define HK_AI       QEMU_ALWAYS_INLINE HK_ATTR
 #define HK_LO(v, w) \
-    ((hevc_vh_avx2)_mm256_unpacklo_epi16((__m256i)(v), (__m256i)(w)))
+    ((hevc_v_avx2)_mm256_unpacklo_epi16((__m256i)(v), (__m256i)(w)))
 #define HK_HI(v, w) \
-    ((hevc_vh_avx2)_mm256_unpackhi_epi16((__m256i)(v), (__m256i)(w)))
+    ((hevc_v_avx2)_mm256_unpackhi_epi16((__m256i)(v), (__m256i)(w)))
 #include "ingenic-avpu-hevc-kern.c.inc"
 #undef HK
 #undef HK_AVX2
@@ -1435,12 +1439,14 @@ static int hevc_scan_idx(int mode, int log2, int cidx)
     return 0;
 }
 
+#ifndef CONFIG_AVX2_OPT
 /* The levels of a row of four that are not 0, from bit 0 */
 static inline uint32_t hevc_row_mask(const int16_t *lv)
 {
     return (lv[0] != 0) | (lv[1] != 0) << 1 | (lv[2] != 0) << 2 |
            (lv[3] != 0) << 3;
 }
+#endif
 
 /* Those of the 4x4 group at @g, rows @n apart, a bit each, row by row */
 static inline uint32_t hevc_group_mask(const int16_t *g, int n)
@@ -1652,8 +1658,8 @@ static int hevc_top_coef(int log2, int qp, int round)
 /*
  * Quantize the residual of an n x n block, or its transform @dct; returns
  * whether any level is left (as hevc_tidy() counts them), and then the
- * decoder's residual from them in res. @tx: how the block is transformed; @ts, for HEVC_TX_AUTO, says if it
- * was skipped.
+ * decoder's residual from them in res. @tx: how the block is transformed;
+ * @ts, for HEVC_TX_AUTO, says if it was skipped.
  */
 static int hevc_quant_of(int16_t *res, const int16_t *dct, int log2, int qp,
                          bool flat, bool sdh, bool inter, int round,
@@ -2408,7 +2414,7 @@ static HevcBins *hevc_bins_new(const HevcEnc *e, HevcArena *a,
                   e->syn->sign_hiding);
     b = hevc_arena_get(a, sizeof(*b) + o.b.nraw * 4 +
                           (o.b.nctx + o.b.nrun) * 2);
-    *b = o.b;
+    b->h = o.b;
     memcpy(b->data, o.raw, o.b.nraw * 4);
     p = (uint16_t *)(b->data + o.b.nraw);
     memcpy(p, o.ctx, o.b.nctx * 2);
@@ -2420,7 +2426,7 @@ static HevcBins *hevc_bins_new(const HevcEnc *e, HevcArena *a,
 static void hevc_residual(HevcEnc *e, const HevcBins *bins)
 {
     cabac_play(&e->c, bins);
-    e->st->coded_4x4 += bins->groups;
+    e->st->coded_4x4 += bins->h.groups;
 }
 
 /*
@@ -2898,7 +2904,8 @@ static const HevcBins *hevc_cand_bins(const HevcEnc *e, HevcArena *a,
         int mode = cidx ? cd->cpred : cd->nxn ? cd->nmode[k] : cd->mode;
 
         cd->bins[k] = hevc_bins_new(e, a,
-                                    cd->level[cidx] + (cidx ? 0 : k * 16), log2, cidx, hevc_scan_idx(mode, log2, cidx),
+                                    cd->level[cidx] + (cidx ? 0 : k * 16),
+                                    log2, cidx, hevc_scan_idx(mode, log2, cidx),
                                     cd->nxn && !cidx && (cd->nts >> k & 1));
     }
     return cd->bins[k];
@@ -2960,7 +2967,8 @@ static void hevc_intra_emit(HevcEnc *e, HevcCand *cd)
             if (q == 3) {
                 for (int i = 1; i < 3; i++) {
                     if (cbf[i]) {
-                        hevc_residual(e, hevc_cand_bins(e, e->arena, cd, 3 + i));
+                        hevc_residual(e, hevc_cand_bins(e, e->arena, cd,
+                                                        3 + i));
                     }
                 }
             }
@@ -5471,7 +5479,8 @@ static void hevc_inter_find(const HevcEnc *e, int x0, int y0, int log2,
                                        MAX(round, last))) {
             dct[i] = hevc_kern->fdct(e->sc->res, sz, e->sc->dct[i],
                                      hevc_top_coef(sz, qpi, MAX(round, last)));
-            any |= dct[i] && hevc_has_level(e->sc->dct[i], sz, qpi, flat, round);
+            any |= dct[i] && hevc_has_level(e->sc->dct[i], sz, qpi, flat,
+                                           round);
         }
     }
     for (int i = 0; i < 3 && any; i++) {

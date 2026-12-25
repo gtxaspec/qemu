@@ -16,97 +16,104 @@
 #define HK_LANES 8
 #endif
 
-typedef int16_t HK(vh) __attribute__((vector_size(2 * HK_LANES)));
-typedef int32_t HK(vs) __attribute__((vector_size(2 * HK_LANES)));
+#define HkV     HK(v)
+#define HkW     HK(w)
+#define HkM     HK(m)
+#define HkPair  HK(pair)
+#define HkSum   HK(sum)
+#define HkHalf  HK(half)
+
+typedef int16_t HkV __attribute__((vector_size(2 * HK_LANES)));
+typedef int32_t HkW __attribute__((vector_size(2 * HK_LANES)));
 /* in memory: a memcpy() may become a checked call where the size is known */
-typedef int16_t HK(vm) __attribute__((vector_size(2 * HK_LANES), aligned(2),
+typedef int16_t HkM __attribute__((vector_size(2 * HK_LANES), aligned(2),
                                       may_alias));
 
 /*
  * Two vectors made ready to be multiplied by two factors, and the sums of
  * such products: of which lanes is up to the host, narrow() undoes it
  */
-typedef struct HK(pair) {
-    HK(vh) a, b;
-} HK(pair);
+typedef struct HkPair {
+    HkV a, b;
+} HkPair;
 
-typedef struct HK(sum) {
-    HK(vs) a, b;
-} HK(sum);
+typedef struct HkSum {
+    HkW a, b;
+} HkSum;
 
-static inline HK_AI HK(vh) HK(load)(const int16_t *p)
+static inline HK_AI HkV HK(load)(const int16_t *p)
 {
-    return *(const HK(vm) *)p;
+    return *(const HkM *)p;
 }
 
-static inline HK_AI void HK(store)(int16_t *p, HK(vh) v)
+static inline HK_AI void HK(store)(int16_t *p, HkV v)
 {
-    *(HK(vm) *)p = v;
+    *(HkM *)p = v;
 }
 
 /* HK_LANES bytes, as 16 bits each */
-static inline HK_AI HK(vh) HK(bytes)(const uint8_t *p)
+static inline HK_AI HkV HK(bytes)(const uint8_t *p)
 {
 #ifdef HK_AVX2
-    return (HK(vh))_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)p));
+    return (HkV)_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)p));
 #else
     return hevc_load8(p);
 #endif
 }
 
 #if defined(HK_AVX2)
-static inline HK_AI HK(pair) HK(zip)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkPair HK(zip)(HkV a, HkV b)
 {
-    return (HK(pair)) {
-        (HK(vh))_mm256_unpacklo_epi16((__m256i)a, (__m256i)b),
-        (HK(vh))_mm256_unpackhi_epi16((__m256i)a, (__m256i)b),
+    return (HkPair) {
+        (HkV)_mm256_unpacklo_epi16((__m256i)a, (__m256i)b),
+        (HkV)_mm256_unpackhi_epi16((__m256i)a, (__m256i)b),
     };
 }
 
 /* @s + the first of the pair x @f's low half + the second x its high half */
-static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
+static inline HK_AI HkSum HK(mac)(HkSum s, HkPair p, int32_t f)
 {
     __m256i c = _mm256_set1_epi32(f);
 
-    s.a += (HK(vs))_mm256_madd_epi16((__m256i)p.a, c);
-    s.b += (HK(vs))_mm256_madd_epi16((__m256i)p.b, c);
+    s.a += (HkW)_mm256_madd_epi16((__m256i)p.a, c);
+    s.b += (HkW)_mm256_madd_epi16((__m256i)p.b, c);
     return s;
 }
 
 /* The sums in 16 bits, saturated */
-static inline HK_AI HK(vh) HK(narrow)(HK(sum) s)
+static inline HK_AI HkV HK(narrow)(HkSum s)
 {
-    return (HK(vh))_mm256_packs_epi32((__m256i)s.a, (__m256i)s.b);
+    return (HkV)_mm256_packs_epi32((__m256i)s.a, (__m256i)s.b);
 }
 
 /* @s + the products of lanes, two or one of them to a sum */
-static inline HK_AI HK(sum) HK(dot)(HK(sum) s, HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(dot)(HkSum s, HkV a, HkV b)
 {
-    s.a += (HK(vs))_mm256_madd_epi16((__m256i)a, (__m256i)b);
+    s.a += (HkW)_mm256_madd_epi16((__m256i)a, (__m256i)b);
     return s;
 }
 
 /* The products of lanes, as narrow() takes them back */
-static inline HK_AI HK(sum) HK(mul)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mul)(HkV a, HkV b)
 {
     __m256i lo = _mm256_mullo_epi16((__m256i)a, (__m256i)b);
     __m256i hi = _mm256_mulhi_epi16((__m256i)a, (__m256i)b);
 
-    return (HK(sum)) { (HK(vs))_mm256_unpacklo_epi16(lo, hi),
-                       (HK(vs))_mm256_unpackhi_epi16(lo, hi) };
+    return (HkSum) { (HkW)_mm256_unpacklo_epi16(lo, hi),
+                       (HkW)_mm256_unpackhi_epi16(lo, hi) };
 }
 
 /* The same of lanes that are unsigned */
-static inline HK_AI HK(sum) HK(mulu)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mulu)(HkV a, HkV b)
 {
     __m256i lo = _mm256_mullo_epi16((__m256i)a, (__m256i)b);
     __m256i hi = _mm256_mulhi_epu16((__m256i)a, (__m256i)b);
 
-    return (HK(sum)) { (HK(vs))_mm256_unpacklo_epi16(lo, hi),
-                       (HK(vs))_mm256_unpackhi_epi16(lo, hi) };
+    return (HkSum) { (HkW)_mm256_unpacklo_epi16(lo, hi),
+                       (HkW)_mm256_unpackhi_epi16(lo, hi) };
 }
 
-static inline HK_AI void HK(store32)(int32_t *p, HK(sum) s)
+static inline HK_AI void HK(store32)(int32_t *p, HkSum s)
 {
     __m256i a = (__m256i)s.a, b = (__m256i)s.b;
 
@@ -115,25 +122,25 @@ static inline HK_AI void HK(store32)(int32_t *p, HK(sum) s)
                         _mm256_permute2x128_si256(a, b, 0x31));
 }
 
-static inline HK_AI HK(vh) HK(abs)(HK(vh) a)
+static inline HK_AI HkV HK(abs)(HkV a)
 {
-    return (HK(vh))_mm256_abs_epi16((__m256i)a);
+    return (HkV)_mm256_abs_epi16((__m256i)a);
 }
 
-static inline HK_AI HK(vh) HK(max)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkV HK(max)(HkV a, HkV b)
 {
-    return (HK(vh))_mm256_max_epi16((__m256i)a, (__m256i)b);
+    return (HkV)_mm256_max_epi16((__m256i)a, (__m256i)b);
 }
 
 /* Lanes from 0 to 255 as bytes, and other ones the nearest */
-static inline HK_AI HK(vh) HK(clip)(HK(vh) a)
+static inline HK_AI HkV HK(clip)(HkV a)
 {
-    return (HK(vh))_mm256_min_epi16(
+    return (HkV)_mm256_min_epi16(
         _mm256_max_epi16((__m256i)a, _mm256_setzero_si256()),
         _mm256_set1_epi16(255));
 }
 
-static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
+static inline HK_AI void HK(put)(uint8_t *p, HkV a)
 {
     __m256i b = _mm256_packus_epi16((__m256i)a, (__m256i)a);
 
@@ -141,82 +148,82 @@ static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
                      _mm256_castsi256_si128(_mm256_permute4x64_epi64(b, 8)));
 }
 
-static inline HK_AI bool HK(zero)(HK(vh) a)
+static inline HK_AI bool HK(zero)(HkV a)
 {
     return _mm256_testz_si256((__m256i)a, (__m256i)a);
 }
 #elif defined(CONFIG_AVX2_OPT)
-static inline HK_AI HK(pair) HK(zip)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkPair HK(zip)(HkV a, HkV b)
 {
-    return (HK(pair)) { (HK(vh))_mm_unpacklo_epi16((__m128i)a, (__m128i)b),
-                        (HK(vh))_mm_unpackhi_epi16((__m128i)a, (__m128i)b) };
+    return (HkPair) { (HkV)_mm_unpacklo_epi16((__m128i)a, (__m128i)b),
+                        (HkV)_mm_unpackhi_epi16((__m128i)a, (__m128i)b) };
 }
 
-static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
+static inline HK_AI HkSum HK(mac)(HkSum s, HkPair p, int32_t f)
 {
     __m128i c = _mm_set1_epi32(f);
 
-    s.a += (HK(vs))_mm_madd_epi16((__m128i)p.a, c);
-    s.b += (HK(vs))_mm_madd_epi16((__m128i)p.b, c);
+    s.a += (HkW)_mm_madd_epi16((__m128i)p.a, c);
+    s.b += (HkW)_mm_madd_epi16((__m128i)p.b, c);
     return s;
 }
 
-static inline HK_AI HK(vh) HK(narrow)(HK(sum) s)
+static inline HK_AI HkV HK(narrow)(HkSum s)
 {
-    return (HK(vh))_mm_packs_epi32((__m128i)s.a, (__m128i)s.b);
+    return (HkV)_mm_packs_epi32((__m128i)s.a, (__m128i)s.b);
 }
 
-static inline HK_AI HK(sum) HK(mulu)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mulu)(HkV a, HkV b)
 {
     __m128i lo = _mm_mullo_epi16((__m128i)a, (__m128i)b);
     __m128i hi = _mm_mulhi_epu16((__m128i)a, (__m128i)b);
 
-    return (HK(sum)) { (HK(vs))_mm_unpacklo_epi16(lo, hi),
-                       (HK(vs))_mm_unpackhi_epi16(lo, hi) };
+    return (HkSum) { (HkW)_mm_unpacklo_epi16(lo, hi),
+                       (HkW)_mm_unpackhi_epi16(lo, hi) };
 }
 
-static inline HK_AI HK(vh) HK(abs)(HK(vh) a)
+static inline HK_AI HkV HK(abs)(HkV a)
 {
-    return (HK(vh))_mm_max_epi16((__m128i)a, (__m128i)-a);
+    return (HkV)_mm_max_epi16((__m128i)a, (__m128i)-a);
 }
 
-static inline HK_AI HK(vh) HK(max)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkV HK(max)(HkV a, HkV b)
 {
-    return (HK(vh))_mm_max_epi16((__m128i)a, (__m128i)b);
+    return (HkV)_mm_max_epi16((__m128i)a, (__m128i)b);
 }
 
-static inline HK_AI HK(sum) HK(dot)(HK(sum) s, HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(dot)(HkSum s, HkV a, HkV b)
 {
-    s.a += (HK(vs))_mm_madd_epi16((__m128i)a, (__m128i)b);
+    s.a += (HkW)_mm_madd_epi16((__m128i)a, (__m128i)b);
     return s;
 }
 
-static inline HK_AI HK(sum) HK(mul)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mul)(HkV a, HkV b)
 {
     __m128i lo = _mm_mullo_epi16((__m128i)a, (__m128i)b);
     __m128i hi = _mm_mulhi_epi16((__m128i)a, (__m128i)b);
 
-    return (HK(sum)) { (HK(vs))_mm_unpacklo_epi16(lo, hi),
-                       (HK(vs))_mm_unpackhi_epi16(lo, hi) };
+    return (HkSum) { (HkW)_mm_unpacklo_epi16(lo, hi),
+                       (HkW)_mm_unpackhi_epi16(lo, hi) };
 }
 
-static inline HK_AI HK(vh) HK(clip)(HK(vh) a)
+static inline HK_AI HkV HK(clip)(HkV a)
 {
-    return (HK(vh))_mm_min_epi16(
+    return (HkV)_mm_min_epi16(
         _mm_max_epi16((__m128i)a, _mm_setzero_si128()), _mm_set1_epi16(255));
 }
 
-static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
+static inline HK_AI void HK(put)(uint8_t *p, HkV a)
 {
     _mm_storel_epi64((__m128i *)p, _mm_packus_epi16((__m128i)a, (__m128i)a));
 }
 #elif defined(__ARM_NEON)
-static inline HK_AI HK(pair) HK(zip)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkPair HK(zip)(HkV a, HkV b)
 {
-    return (HK(pair)) { a, b };
+    return (HkPair) { a, b };
 }
 
-static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
+static inline HK_AI HkSum HK(mac)(HkSum s, HkPair p, int32_t f)
 {
     int16x8_t a = (int16x8_t)p.a, b = (int16x8_t)p.b;
     int32x4_t lo = (int32x4_t)s.a, hi = (int32x4_t)s.b;
@@ -226,72 +233,72 @@ static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
     hi = vmlal_high_n_s16(hi, a, fa);
     lo = vmlal_n_s16(lo, vget_low_s16(b), fb);
     hi = vmlal_high_n_s16(hi, b, fb);
-    return (HK(sum)) { (HK(vs))lo, (HK(vs))hi };
+    return (HkSum) { (HkW)lo, (HkW)hi };
 }
 
-static inline HK_AI HK(vh) HK(narrow)(HK(sum) s)
+static inline HK_AI HkV HK(narrow)(HkSum s)
 {
-    return (HK(vh))vqmovn_high_s32(vqmovn_s32((int32x4_t)s.a),
+    return (HkV)vqmovn_high_s32(vqmovn_s32((int32x4_t)s.a),
                                    (int32x4_t)s.b);
 }
 
-static inline HK_AI HK(sum) HK(mulu)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mulu)(HkV a, HkV b)
 {
     uint16x8_t x = (uint16x8_t)a, y = (uint16x8_t)b;
 
-    return (HK(sum)) { (HK(vs))vmull_u16(vget_low_u16(x), vget_low_u16(y)),
-                       (HK(vs))vmull_high_u16(x, y) };
+    return (HkSum) { (HkW)vmull_u16(vget_low_u16(x), vget_low_u16(y)),
+                       (HkW)vmull_high_u16(x, y) };
 }
 
-static inline HK_AI HK(vh) HK(abs)(HK(vh) a)
+static inline HK_AI HkV HK(abs)(HkV a)
 {
-    return (HK(vh))vabsq_s16((int16x8_t)a);
+    return (HkV)vabsq_s16((int16x8_t)a);
 }
 
-static inline HK_AI HK(vh) HK(max)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkV HK(max)(HkV a, HkV b)
 {
-    return (HK(vh))vmaxq_s16((int16x8_t)a, (int16x8_t)b);
+    return (HkV)vmaxq_s16((int16x8_t)a, (int16x8_t)b);
 }
 
-static inline HK_AI HK(sum) HK(dot)(HK(sum) s, HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(dot)(HkSum s, HkV a, HkV b)
 {
-    s.a = (HK(vs))vmlal_s16((int32x4_t)s.a, vget_low_s16((int16x8_t)a),
+    s.a = (HkW)vmlal_s16((int32x4_t)s.a, vget_low_s16((int16x8_t)a),
                             vget_low_s16((int16x8_t)b));
-    s.b = (HK(vs))vmlal_high_s16((int32x4_t)s.b, (int16x8_t)a, (int16x8_t)b);
+    s.b = (HkW)vmlal_high_s16((int32x4_t)s.b, (int16x8_t)a, (int16x8_t)b);
     return s;
 }
 
-static inline HK_AI HK(sum) HK(mul)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mul)(HkV a, HkV b)
 {
-    return HK(dot)((HK(sum)) { { 0 } }, a, b);
+    return HK(dot)((HkSum) { { 0 } }, a, b);
 }
 
-static inline HK_AI HK(vh) HK(clip)(HK(vh) a)
+static inline HK_AI HkV HK(clip)(HkV a)
 {
-    return (HK(vh))vmovl_u8(vqmovun_s16((int16x8_t)a));
+    return (HkV)vmovl_u8(vqmovun_s16((int16x8_t)a));
 }
 
-static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
+static inline HK_AI void HK(put)(uint8_t *p, HkV a)
 {
     vst1_u8(p, vmovn_u16((uint16x8_t)a));
 }
 #else
-typedef int16_t HK(half) __attribute__((vector_size(8)));
+typedef int16_t HkHalf __attribute__((vector_size(8)));
 
-static inline HK_AI HK(vs) HK(wide)(HK(vh) a, int hi)
+static inline HK_AI HkW HK(wide)(HkV a, int hi)
 {
-    HK(half) h;
+    HkHalf h;
 
     memcpy(&h, (char *)&a + 8 * hi, 8);
-    return __builtin_convertvector(h, HK(vs));
+    return __builtin_convertvector(h, HkW);
 }
 
-static inline HK_AI HK(pair) HK(zip)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkPair HK(zip)(HkV a, HkV b)
 {
-    return (HK(pair)) { a, b };
+    return (HkPair) { a, b };
 }
 
-static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
+static inline HK_AI HkSum HK(mac)(HkSum s, HkPair p, int32_t f)
 {
     int32_t fa = (int16_t)f, fb = f >> 16;
 
@@ -300,7 +307,7 @@ static inline HK_AI HK(sum) HK(mac)(HK(sum) s, HK(pair) p, int32_t f)
     return s;
 }
 
-static inline HK_AI HK(vh) HK(narrow)(HK(sum) s)
+static inline HK_AI HkV HK(narrow)(HkSum s)
 {
     int32_t v[8];
     int16_t o[8];
@@ -312,48 +319,48 @@ static inline HK_AI HK(vh) HK(narrow)(HK(sum) s)
     return HK(load)(o);
 }
 
-static inline HK_AI HK(sum) HK(mulu)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mulu)(HkV a, HkV b)
 {
-    return (HK(sum)) {
+    return (HkSum) {
         (HK(wide)(a, 0) & 0xffff) * (HK(wide)(b, 0) & 0xffff),
         (HK(wide)(a, 1) & 0xffff) * (HK(wide)(b, 1) & 0xffff),
     };
 }
 
-static inline HK_AI HK(vh) HK(abs)(HK(vh) a)
+static inline HK_AI HkV HK(abs)(HkV a)
 {
-    HK(vh) m = a >> 15;
+    HkV m = a >> 15;
 
     return (a ^ m) - m;
 }
 
-static inline HK_AI HK(vh) HK(max)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkV HK(max)(HkV a, HkV b)
 {
-    HK(vh) m = a > b;
+    HkV m = a > b;
 
     return (a & m) | (b & ~m);
 }
 
-static inline HK_AI HK(sum) HK(dot)(HK(sum) s, HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(dot)(HkSum s, HkV a, HkV b)
 {
     s.a += HK(wide)(a, 0) * HK(wide)(b, 0);
     s.b += HK(wide)(a, 1) * HK(wide)(b, 1);
     return s;
 }
 
-static inline HK_AI HK(sum) HK(mul)(HK(vh) a, HK(vh) b)
+static inline HK_AI HkSum HK(mul)(HkV a, HkV b)
 {
-    return HK(dot)((HK(sum)) { { 0 } }, a, b);
+    return HK(dot)((HkSum) { { 0 } }, a, b);
 }
 
-static inline HK_AI HK(vh) HK(clip)(HK(vh) a)
+static inline HK_AI HkV HK(clip)(HkV a)
 {
-    HK(vh) m = a > 255;
+    HkV m = a > 255;
 
     return ((a & ~m) | (255 & m)) & ~(a >> 15);
 }
 
-static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
+static inline HK_AI void HK(put)(uint8_t *p, HkV a)
 {
     hevc_v8b b = __builtin_convertvector(a, hevc_v8b);
 
@@ -362,15 +369,15 @@ static inline HK_AI void HK(put)(uint8_t *p, HK(vh) a)
 #endif
 
 /* @s + the squares of both of each pair, by lane */
-static inline HK_AI HK(sum) HK(energy)(HK(sum) s, HK(pair) p)
+static inline HK_AI HkSum HK(energy)(HkSum s, HkPair p)
 {
 #if defined(HK_AVX2)
-    s.a += (HK(vs))_mm256_madd_epi16((__m256i)p.a, (__m256i)p.a);
-    s.b += (HK(vs))_mm256_madd_epi16((__m256i)p.b, (__m256i)p.b);
+    s.a += (HkW)_mm256_madd_epi16((__m256i)p.a, (__m256i)p.a);
+    s.b += (HkW)_mm256_madd_epi16((__m256i)p.b, (__m256i)p.b);
     return s;
 #elif defined(CONFIG_AVX2_OPT)
-    s.a += (HK(vs))_mm_madd_epi16((__m128i)p.a, (__m128i)p.a);
-    s.b += (HK(vs))_mm_madd_epi16((__m128i)p.b, (__m128i)p.b);
+    s.a += (HkW)_mm_madd_epi16((__m128i)p.a, (__m128i)p.a);
+    s.b += (HkW)_mm_madd_epi16((__m128i)p.b, (__m128i)p.b);
     return s;
 #else
     return HK(dot)(HK(dot)(s, p.a, p.a), p.b, p.b);
@@ -378,12 +385,12 @@ static inline HK_AI HK(sum) HK(energy)(HK(sum) s, HK(pair) p)
 }
 
 #ifndef HK_AVX2
-static inline HK_AI void HK(store32)(int32_t *p, HK(sum) s)
+static inline HK_AI void HK(store32)(int32_t *p, HkSum s)
 {
     memcpy(p, &s, sizeof(s));
 }
 
-static inline HK_AI bool HK(zero)(HK(vh) a)
+static inline HK_AI bool HK(zero)(HkV a)
 {
     uint64_t w[2];
 
@@ -393,7 +400,7 @@ static inline HK_AI bool HK(zero)(HK(vh) a)
 #endif
 
 /* The sums rounded and shifted down, in 16 bits */
-static inline HK_AI HK(vh) HK(down)(HK(sum) s, int shift)
+static inline HK_AI HkV HK(down)(HkSum s, int shift)
 {
     int32_t half = 1 << (shift - 1);
 
@@ -447,17 +454,17 @@ static inline HK_AI void HK(flip)(int n, int rows, const int16_t *in,
  * fwd_half() after another. A sum of all n samples must fit 16 bits for that;
  * where it may not, fwd_big() takes the products of the samples as they are
  */
-static inline HK_AI void HK(fwd_half)(int m, int n, int st, HK(vh) *x,
+static inline HK_AI void HK(fwd_half)(int m, int n, int st, HkV *x,
                                       int16_t *out, int shift)
 {
-    QEMU_UNINITIALIZED HK(pair) p[8];
+    QEMU_UNINITIALIZED HkPair p[8];
     int h = m / 2;
 
     if (m == 2) {
         p[0] = HK(zip)(x[0], x[1]);
-        HK(store)(out, HK(down)(HK(mac)((HK(sum)) { { 0 } }, p[0],
+        HK(store)(out, HK(down)(HK(mac)((HkSum) { { 0 } }, p[0],
                                         64 | 64 << 16), shift));
-        HK(store)(out + n / 2 * st, HK(down)(HK(mac)((HK(sum)) { { 0 } }, p[0],
+        HK(store)(out + n / 2 * st, HK(down)(HK(mac)((HkSum) { { 0 } }, p[0],
                                                      64 | -64 * 65536),
                                              shift));
         return;
@@ -473,7 +480,7 @@ static inline HK_AI void HK(fwd_half)(int m, int n, int st, HK(vh) *x,
     HK_UNROLL
     for (int k = 1; k < m; k += 2) {
         const int32_t *c = tables.fwd[k * (32 / m)];
-        HK(sum) s = { { 0 } };
+        HkSum s = { { 0 } };
 
         HK_UNROLL
         for (int i = 0; i < h / 2; i++) {
@@ -486,7 +493,7 @@ static inline HK_AI void HK(fwd_half)(int m, int n, int st, HK(vh) *x,
 static inline HK_AI void HK(fwd)(int n, int st, const int16_t *in,
                                  int16_t *out, int shift)
 {
-    QEMU_UNINITIALIZED HK(vh) x[32];
+    QEMU_UNINITIALIZED HkV x[32];
 
     HK_UNROLL
     for (int i = 0; i < n; i++) {
@@ -508,7 +515,7 @@ static inline HK_AI void HK(fwd)(int n, int st, const int16_t *in,
 static inline HK_AI void HK(fwd_big)(int n, int st, const int16_t *in,
                                      int16_t *out, int shift)
 {
-    QEMU_UNINITIALIZED HK(pair) p[16];
+    QEMU_UNINITIALIZED HkPair p[16];
 
     for (int i = 0; i < n / 2; i++) {
         p[i] = HK(zip)(HK(load)(in + i * st),
@@ -516,7 +523,7 @@ static inline HK_AI void HK(fwd_big)(int n, int st, const int16_t *in,
     }
     for (int k = 0; k < n; k++) {
         const int8_t *row = tables.dct[k * (32 / n)];
-        HK(sum) s = { { 0 } };
+        HkSum s = { { 0 } };
 
         for (int i = 0; i < n / 2; i++) {
             int32_t c = row[i];
@@ -533,12 +540,12 @@ static inline HK_AI void HK(fwd_big)(int n, int st, const int16_t *in,
  * to the m / 2 outputs of the even ones
  */
 static inline HK_AI void HK(inv_half)(int m, int n, int st, int nk,
-                                      const int16_t *in, HK(sum) *e)
+                                      const int16_t *in, HkSum *e)
 {
     const int32_t (*c)[8] = tables.inv[m == 4 ? 0 : m == 8 ? 1 :
                                        m == 16 ? 2 : 3];
-    QEMU_UNINITIALIZED HK(pair) p[8];
-    HK(vh) none = { 0 };
+    QEMU_UNINITIALIZED HkPair p[8];
+    HkV none = { 0 };
     int by = n / m, np = 0;
 
     for (int k = 1; k < m && k * by < nk; k += 4) {
@@ -548,7 +555,7 @@ static inline HK_AI void HK(inv_half)(int m, int n, int st, int nk,
     }
     HK_UNROLL
     for (int i = m / 2 - 1; i >= 0; i--) {
-        HK(sum) v = e[i], o = { { 0 } };
+        HkSum v = e[i], o = { { 0 } };
 
         for (int k = 0; k < np; k++) {
             o = HK(mac)(o, p[k], c[i][k]);
@@ -563,13 +570,13 @@ static inline HK_AI void HK(inv_half)(int m, int n, int st, int nk,
 static inline HK_AI void HK(inv)(int n, int st, int nk, const int16_t *in,
                                  int16_t *out, int shift)
 {
-    QEMU_UNINITIALIZED HK(sum) e[32];
-    HK(vh) none = { 0 };
-    HK(pair) p = HK(zip)(HK(load)(in),
+    QEMU_UNINITIALIZED HkSum e[32];
+    HkV none = { 0 };
+    HkPair p = HK(zip)(HK(load)(in),
                          nk > n / 2 ? HK(load)(in + n / 2 * st) : none);
 
-    e[0] = HK(mac)((HK(sum)) { { 0 } }, p, 64 | 64 << 16);
-    e[1] = HK(mac)((HK(sum)) { { 0 } }, p, 64 | -64 * 65536);
+    e[0] = HK(mac)((HkSum) { { 0 } }, p, 64 | 64 << 16);
+    e[1] = HK(mac)((HkSum) { { 0 } }, p, 64 | -64 * 65536);
     HK(inv_half)(4, n, st, nk, in, e);
     if (n >= 8) {
         HK(inv_half)(8, n, st, nk, in, e);
@@ -586,7 +593,7 @@ static inline HK_AI void HK(inv)(int n, int st, int nk, const int16_t *in,
     }
 }
 
-static inline HK_AI uint32_t HK(total)(HK(sum) s)
+static inline HK_AI uint32_t HK(total)(HkSum s)
 {
     int32_t v[HK_LANES / 2];
     uint32_t t = 0;
@@ -605,7 +612,7 @@ static inline HK_AI bool HK(fdct_n)(int n, int log2, const int16_t *res,
     QEMU_UNINITIALIZED int16_t a[32 * 32], b[32 * 32];
     int shift = log2 + 6;
     uint64_t n2 = tables.norm2[log2];
-    HK(vh) all = { 0 };
+    HkV all = { 0 };
     int16_t m[HK_LANES], most = 0;
     bool any = false;
 
@@ -615,14 +622,14 @@ static inline HK_AI bool HK(fdct_n)(int n, int log2, const int16_t *res,
          * rows mirrored, the odd ones of their differences: each has the
          * energy of its half alone, by Parseval
          */
-        HK(sum) all2 = { { 0 } }, cross = { { 0 } };
+        HkSum all2 = { { 0 } }, cross = { { 0 } };
         uint64_t lim = (uint64_t)top << (log2 - 1 + shift);
         int32_t c;
 
         HK_UNROLL
         for (int i = 0; i < n * n / 2; i += HK_LANES) {
-            HK(vh) u = HK(load)(res + i);
-            HK(vh) v = HK(load)(res + (n - 1 - i / n) * n + i % n);
+            HkV u = HK(load)(res + i);
+            HkV v = HK(load)(res + (n - 1 - i / n) * n + i % n);
 
             all2 = HK(dot)(HK(dot)(all2, u, u), v, v);
             cross = HK(dot)(cross, u, v);
@@ -652,13 +659,13 @@ static inline HK_AI bool HK(fdct_n)(int n, int log2, const int16_t *res,
         }
         if (top) {
             /* no output of a column is over what its energy gives */
-            HK(sum) e = { { 0 } };
+            HkSum e = { { 0 } };
             uint64_t lim = ((uint64_t)top << shift);
             int32_t v[HK_LANES], worst = 0;
 
             HK_UNROLL
             for (int y = 0; y < n; y += 2) {
-                HK(pair) p = HK(zip)(HK(load)(a + y * n + x),
+                HkPair p = HK(zip)(HK(load)(a + y * n + x),
                                      HK(load)(a + (y + 1) * n + x));
 
                 e = HK(energy)(e, p);
@@ -670,7 +677,7 @@ static inline HK_AI bool HK(fdct_n)(int n, int log2, const int16_t *res,
             if (n2 * worst <= lim * lim) {
                 HK_UNROLL
                 for (int y = 0; y < n; y++) {
-                    HK(store)(coef + y * n + x, (HK(vh)) { 0 });
+                    HK(store)(coef + y * n + x, (HkV) { 0 });
                 }
                 continue;
             }
@@ -801,13 +808,13 @@ static HK_ATTR bool HK(quant)(const int16_t *coef, const uint16_t *qc,
                               int size, uint32_t offset, int qbits,
                               int16_t *level, int32_t *q)
 {
-    HK(vh) any = { 0 };
+    HkV any = { 0 };
 
     for (int i = 0; i < size; i += HK_LANES) {
-        HK(vh) c = HK(load)(coef + i), neg = c >> 15, l;
-        HK(sum) u = HK(mulu)((c ^ neg) - neg,
+        HkV c = HK(load)(coef + i), neg = c >> 15, l;
+        HkSum u = HK(mulu)((c ^ neg) - neg,
                              HK(load)((const int16_t *)qc + i));
-        HK(sum) s = { (u.a + (int32_t)offset) >> qbits,
+        HkSum s = { (u.a + (int32_t)offset) >> qbits,
                       (u.b + (int32_t)offset) >> qbits };
 
         l = HK(narrow)(s);
@@ -816,13 +823,13 @@ static HK_ATTR bool HK(quant)(const int16_t *coef, const uint16_t *qc,
             HK(store)(level + i, (l ^ neg) - neg);
         }
         if (q) {
-            HK(pair) w = HK(zip)(neg, neg);
-            HK(sum) n;
+            HkPair w = HK(zip)(neg, neg);
+            HkSum n;
 
 #if defined(CONFIG_AVX2_OPT)
-            n = (HK(sum)) { (HK(vs))w.a, (HK(vs))w.b };
+            n = (HkSum) { (HkW)w.a, (HkW)w.b };
 #else
-            n = HK(mac)((HK(sum)) { { 0 } }, w, 1);
+            n = HK(mac)((HkSum) { { 0 } }, w, 1);
 #endif
             u.a = (u.a ^ n.a) - n.a;
             u.b = (u.b ^ n.b) - n.b;
@@ -843,7 +850,7 @@ static HK_ATTR void HK(dequant)(const int16_t *level, const uint8_t *m,
     int32_t half = 1 << (shift - 1);
 
     for (int i = 0; i < size; i += HK_LANES) {
-        HK(sum) v = HK(mul)(HK(load)(level + i),
+        HkSum v = HK(mul)(HK(load)(level + i),
                             HK(bytes)(m + i) * (int16_t)scale);
 
         v.a = ((v.a << per) + half) >> shift;
@@ -853,7 +860,7 @@ static HK_ATTR void HK(dequant)(const int16_t *level, const uint8_t *m,
 }
 
 /* A row's lanes of an n x n block, or two rows of a 4x4 one */
-static inline HK_AI HK(vh) HK(row)(const uint8_t *p, int stride, int n)
+static inline HK_AI HkV HK(row)(const uint8_t *p, int stride, int n)
 {
 #ifndef HK_AVX2
     if (n == 4) {
@@ -872,14 +879,14 @@ static inline HK_AI void HK(diff_n)(int n, const uint8_t *src, int ss,
                                     const uint8_t *pred, int ps, int16_t *r,
                                     uint32_t *sad, uint32_t *ssd)
 {
-    HK(sum) a = { { 0 } }, b = { { 0 } };
-    HK(vh) one = (HK(vh)) { 0 } + 1;
+    HkSum a = { { 0 } }, b = { { 0 } };
+    HkV one = (HkV) { 0 } + 1;
     int rows = n == 4 ? 2 : 1;
 
     for (int y = 0; y < n; y += rows, src += rows * ss, pred += rows * ps) {
         HK_UNROLL
         for (int x = 0; x < n; x += HK_LANES, r += HK_LANES) {
-            HK(vh) d = HK(row)(src + x, ss, n) - HK(row)(pred + x, ps, n);
+            HkV d = HK(row)(src + x, ss, n) - HK(row)(pred + x, ps, n);
 
             HK(store)(r, d);
             a = HK(dot)(a, HK(abs)(d), one);
@@ -907,14 +914,14 @@ static inline HK_AI void HK(recon_n)(int n, const uint8_t *src, int ss,
                                      const int16_t *r, uint8_t *dst, int ds,
                                      uint32_t *ssd)
 {
-    HK(sum) b = { { 0 } };
+    HkSum b = { { 0 } };
     int rows = n == 4 ? 2 : 1;
 
     for (int y = 0; y < n; y += rows) {
         HK_UNROLL
         for (int x = 0; x < n; x += HK_LANES, r += HK_LANES) {
-            HK(vh) v = HK(clip)(HK(row)(pred + x, ps, n) + HK(load)(r));
-            HK(vh) d = HK(row)(src + x, ss, n) - v;
+            HkV v = HK(clip)(HK(row)(pred + x, ps, n) + HK(load)(r));
+            HkV d = HK(row)(src + x, ss, n) - v;
 
             if (n == 4) {
                 uint8_t o[HK_LANES];
@@ -945,13 +952,13 @@ static HK_ATTR void HK(recon)(int n, const uint8_t *src, int ss,
 static inline HK_AI void HK(ssd_n)(int n, const uint8_t *a, int as,
                                    const uint8_t *b, int bs, uint32_t *ssd)
 {
-    HK(sum) s = { { 0 } };
+    HkSum s = { { 0 } };
     int rows = n == 4 ? 2 : 1;
 
     for (int y = 0; y < n; y += rows, a += rows * as, b += rows * bs) {
         HK_UNROLL
         for (int x = 0; x < n; x += HK_LANES) {
-            HK(vh) d = HK(row)(a + x, as, n) - HK(row)(b + x, bs, n);
+            HkV d = HK(row)(a + x, as, n) - HK(row)(b + x, bs, n);
 
             s = HK(dot)(s, d, d);
         }
@@ -982,8 +989,8 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
 #endif
     for (int by = 0; by < n; by += 8) {
         for (int bx = 0; bx < n; bx += HK_LANES) {
-            QEMU_UNINITIALIZED HK(vh) v[8];
-            HK(sum) acc = { { 0 } };
+            QEMU_UNINITIALIZED HkV v[8];
+            HkSum acc = { { 0 } };
             int32_t t[2][HK_LANES / 2];
 
             HK_UNROLL
@@ -998,7 +1005,7 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
                     HK_UNROLL
                     for (int k = 0; k < 4; k++) {
                         int i = k + (k & -st);
-                        HK(vh) a = v[i], b = v[i + st];
+                        HkV a = v[i], b = v[i + st];
 
                         v[i] = a + b;
                         v[i + st] = a - b;
@@ -1007,7 +1014,7 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
                 /* the lanes of each eight to rows, in whatever order */
                 HK_UNROLL
                 for (int r = 0; r < 3 && !pass; r++) {
-                    QEMU_UNINITIALIZED HK(vh) w[8];
+                    QEMU_UNINITIALIZED HkV w[8];
 
                     HK_UNROLL
                     for (int i = 0; i < 4; i++) {
@@ -1021,8 +1028,8 @@ static HK_ATTR uint32_t HK(satd)(const uint8_t *src, int ss,
                 }
             }
             for (int i = 0; i < 8; i += 4) {
-                HK(vh) a = HK(max)(HK(abs)(v[i]), HK(abs)(v[i + 1]));
-                HK(vh) b = HK(max)(HK(abs)(v[i + 2]), HK(abs)(v[i + 3]));
+                HkV a = HK(max)(HK(abs)(v[i]), HK(abs)(v[i + 1]));
+                HkV b = HK(max)(HK(abs)(v[i + 2]), HK(abs)(v[i + 3]));
 
                 acc = HK(mac)(acc, HK(zip)(a, b), 1 | 1 << 16);
             }
@@ -1061,7 +1068,7 @@ static HK_ATTR void HK(mc_h)(const uint8_t *src, int ss, int n, int rows,
 #endif
     for (int y = 0; y < rows; y++, src += ss) {
         for (int x = 0; x < n; x += HK_LANES, out += HK_LANES) {
-            HK(vh) acc = { 0 };
+            HkV acc = { 0 };
 
             for (int k = 0; k < taps; k++) {
                 if (t[k]) {
@@ -1089,7 +1096,7 @@ static HK_ATTR void HK(mc_v)(const int16_t *in, int n, int rows, int taps,
     }
     for (int y = 0; y < rows; y++, in += n, dst += ds) {
         for (int x = 0; x < n; x += HK_LANES) {
-            HK(sum) s = { { 0 } };
+            HkSum s = { { 0 } };
 
             for (int k = 0; k < taps; k += 2) {
                 if (f[k / 2]) {
@@ -1120,3 +1127,9 @@ static const HevcKern HK(kern) = {
 };
 
 #undef HK_LANES
+#undef HkV
+#undef HkW
+#undef HkM
+#undef HkPair
+#undef HkSum
+#undef HkHalf
