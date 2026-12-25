@@ -2037,6 +2037,23 @@ that use them (no datasheet is in the archive), as each device's
 source header says; no TMI8152C I2C sample is in the T32/T33 SDK, so there
 is no TMI8152C model.
 
+## SPI slave
+
+The T31, T32 and T33 can be an SPI slave too (SSI_SLV), each with a port
+that puts its pins on a chip select of the SoC's own SPI master, as the SDK's
+loop test wires a board: `ingenic-ssi-slv-port` on the T31 and
+`ingenic-sslv-port` on the T32 and T33, whose slave is another block.
+
+```bash
+-device ingenic-sslv-port,bus=ssi0,cs=1
+```
+
+The SDK's `sample_ssi` (T32, T33) is a driver for the slave, `spi_slv.ko`, a
+program that reads it and `spidev_test` for the master. The driver asks for a
+clock `gate_ssi_slv`, which the 4.4 kernels call `gate_slv`: the slave's
+device tree node needs `clocks = <&clock CLK_GATE_SLV>` with that name. Its
+program uses the DMA calls, which the driver as shipped is built without.
+
 ## Audio
 
 Every T-series SoC's audio controller (AIC) and internal codec are

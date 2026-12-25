@@ -76,6 +76,7 @@ Memory map of the `ingenic-t10` machine, SoC type `ingenic-t31`, with the `t10l`
 | 0xffffffffffffffff | 4 KiB | ingenic-i2c #2 | `ingenic-i2c` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-ssi #1 | `ingenic-ssi` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-ssi-slv | `ingenic-ssi-slv` | modelled |  |
+| 0xffffffffffffffff | 4 KiB | ingenic-sslv | `ingenic-sslv` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-tnna window 1 | `ingenic-tnna` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-tnna window 2 | `ingenic-tnna` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-tnna window 3 | `ingenic-tnna` | modelled |  |
@@ -87,7 +88,7 @@ Memory map of the `ingenic-t10` machine, SoC type `ingenic-t31`, with the `t10l`
 | 0xffffffffffffffff | 0x100 | generic-sdhci #0 | `generic-sdhci` | modelled |  |
 | 0xffffffffffffffff | 0x100 | generic-sdhci #1 | `generic-sdhci` | modelled |  |
 
-78 blocks: 6 helper region, 45 modelled, 18 register-accurate, 9 stub.
+79 blocks: 6 helper region, 46 modelled, 18 register-accurate, 9 stub.
 
 A block is listed with the span its device maps. A stub wholly covered by a model is not listed. A stub or a helper region has the lowest priority, so any block inside its span answers in its place. A census register counts for the smallest block that holds it; the Census column gives, per census part, how many registers of the table are in the block.
 

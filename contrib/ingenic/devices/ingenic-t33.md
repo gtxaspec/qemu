@@ -22,7 +22,7 @@ Memory map of the `ingenic-t33` machine, SoC type `ingenic-t31`, with the `defau
 | 0x10023000 | 4 KiB | ingenic-mipi-csi #0 | `ingenic-mipi-csi` | modelled |  |
 | 0x10034000 | 4 KiB | ingenic-t31-dmic | `unimplemented-device` | stub |  |
 | 0x10043000 | 4 KiB | ingenic-ssi #0 | `ingenic-ssi` | modelled |  |
-| 0x10044000 | 4 KiB | ingenic-t32-ssi-slv | `unimplemented-device` | stub |  |
+| 0x10044000 | 4 KiB | ingenic-sslv | `ingenic-sslv` | modelled |  |
 | 0x10050000 | 4 KiB | ingenic-i2c #0 | `ingenic-i2c` | modelled |  |
 | 0x10051000 | 4 KiB | ingenic-i2c #1 | `ingenic-i2c` | modelled |  |
 | 0x10052000 | 4 KiB | ingenic-i2c #2 | `ingenic-i2c` | modelled |  |
@@ -99,7 +99,7 @@ Memory map of the `ingenic-t33` machine, SoC type `ingenic-t31`, with the `defau
 | 0xffffffffffffffff | 4 KiB | ingenic-uart #1 | `ingenic-uart` | modelled |  |
 | 0xffffffffffffffff | 4 KiB | ingenic-uart #2 | `ingenic-uart` | modelled |  |
 
-90 blocks: 4 helper region, 67 modelled, 6 register-accurate, 13 stub.
+90 blocks: 4 helper region, 68 modelled, 6 register-accurate, 12 stub.
 
 A block is listed with the span its device maps. A stub wholly covered by a model is not listed. A stub or a helper region has the lowest priority, so any block inside its span answers in its place. A census register counts for the smallest block that holds it; the Census column gives, per census part, how many registers of the table are in the block.
 

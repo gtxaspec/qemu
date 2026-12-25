@@ -1435,11 +1435,6 @@ static const struct {
     { "ingenic-xb1-dmic",      0x10022000, 4 * KiB,    FAM_T20 },
     { "ingenic-xb1-dmic",      0x10023000, 4 * KiB,    FAM_T21 | FAM_T30 },
     { "ingenic-t32-dmic",      0x134d0000, 64 * KiB,   FAM_T32 | FAM_T33 },
-    /*
-     * The T32/T33 SPI slave: not the T31's DesignWare one but a block of
-     * Ingenic's own, undocumented (the T40/T41 have it at 0x10040000)
-     */
-    { "ingenic-t32-ssi-slv",   0x10044000, 4 * KiB,    FAM_T32 | FAM_T33 },
     { "ingenic-t33-des",       0x10061000, 4 * KiB,    FAM_T33 },
     /*
      * Past the T32's three UARTs (the T33 has a fourth there): a T32LQ
@@ -1551,6 +1546,7 @@ static void ingenic_t31_init(Object *obj)
     object_initialize_child(obj, "ssi1", &s->ssi[1], TYPE_INGENIC_SSI);
     object_initialize_child(obj, "ssi-slv", &s->ssi_slv,
                             TYPE_INGENIC_SSI_SLV);
+    object_initialize_child(obj, "sslv", &s->sslv, TYPE_INGENIC_SSLV);
     object_initialize_child(obj, "aes", &s->aes, TYPE_INGENIC_AES);
     object_initialize_child(obj, "des", &s->des, TYPE_INGENIC_DES);
     object_initialize_child(obj, "i2d", &s->i2d, TYPE_INGENIC_I2D);
@@ -2318,6 +2314,17 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
                     qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq",
                                            0x0e + i));
             }
+        }
+
+        /*
+         * The T32's and T33's, a block of Ingenic's own: INTC source 14 by
+         * the vendor device trees (the T40 and T41 have it at 0x10040000)
+         */
+        sysbus_realize(SYS_BUS_DEVICE(&s->sslv), &error_fatal);
+        if (fam & (FAM_T32 | FAM_T33)) {
+            sysbus_mmio_map(SYS_BUS_DEVICE(&s->sslv), 0, 0x10044000);
+            sysbus_connect_irq(SYS_BUS_DEVICE(&s->sslv), 0,
+                               qdev_get_gpio_in(DEVICE(&s->intc), 14));
         }
     }
 
@@ -3222,11 +3229,12 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
 
     /*
      * DMA requests as the PDMA numbers them: SSI0 TX/RX 0x16/0x17, SSI1
-     * 0x18/0x19, I2Cn 0x24 + 2n/0x25 + 2n, DES 0x2e/0x2f. The PDMA tells
-     * each SSI when a channel serves it. The SADC's 0x09 never rises on a
-     * T31X, single or repeated conversions alike. The T33's AES asks for its
-     * source and destination segments on 0x20/0x21, by the vendor kernel's
-     * names for them.
+     * 0x18/0x19 (the SPI slave on the T32 and T33, which have no SSI1),
+     * I2Cn 0x24 + 2n/0x25 + 2n, DES 0x2e/0x2f. The PDMA tells each SSI when
+     * a channel serves it. The SADC's 0x09 never rises on a T31X, single or
+     * repeated conversions alike. The T33's AES asks for its source and
+     * destination segments on 0x20/0x21, by the vendor kernel's names for
+     * them.
      */
     for (i = 0; i < ARRAY_SIZE(s->i2c); i++) {
         for (int d = 0; d < INGENIC_I2C_NR_DREQ; d++) {
@@ -3237,6 +3245,13 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
     }
     for (i = 0; i < 2; i++) {
         for (int d = 0; d < 2; d++) {
+            if (i && (ingenic_t31_family_bit(s->harb0_cpuid) &
+                      (FAM_T32 | FAM_T33))) {
+                qdev_connect_gpio_out_named(DEVICE(&s->sslv), "dreq", d,
+                    qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq",
+                                           0x18 + d));
+                continue;
+            }
             qdev_connect_gpio_out_named(DEVICE(&s->ssi[i]), "dreq", d,
                 qdev_get_gpio_in_named(DEVICE(&s->pdma), "dreq",
                                        0x16 + 2 * i + d));
