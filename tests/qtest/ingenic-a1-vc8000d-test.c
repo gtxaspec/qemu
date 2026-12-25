@@ -17,9 +17,9 @@
 #include "qemu/osdep.h"
 #include <pthread.h>
 #include <sched.h>
-#include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "libqtest.h"
+#include "qobject/qdict.h"
 
 #define VDEC            0x13100000
 #define VCMD            (VDEC + 0x0000)
@@ -32,6 +32,18 @@
 #define OP_RREG(n, reg)     (0xb0000000 | ((n) << 16) | (reg))
 #define OP_STALL(mask)      (0x48000000 | (mask))
 #define OP_JMP              0xc8000000
+#define OP_END              0x10000000
+#define JMP_GO              (1 << 26)   /* the next buffer is ready */
+#define JMP_IRQ             (1 << 25)
+
+/* VCMD + 0x44 */
+#define IRQ_END             0x01
+#define IRQ_BUSERR          0x02
+#define IRQ_CMDERR          0x08
+#define IRQ_ABORT           0x10
+#define IRQ_JMP             0x40
+
+#define WORK_STATE(qts)     (qtest_readl(qts, VCMD + 0x3c) & 7)
 
 static void put(QTestState *qts, uint32_t addr, const uint32_t *w, int n)
 {
@@ -58,10 +70,13 @@ static void test_identity(void)
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x4c), ==, 0x80008000);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x5c), ==, 0x00100000);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x6c), ==, 0);
-    /* after vdec.ko's init has started the sequencer once */
+    /* after vdec.ko's init has run a buffer once, to the JMP at its end */
+    qtest_writel(qts, RAM, OP_JMP | JMP_IRQ);
+    qtest_writel(qts, VCMD + 0x50, RAM);
     qtest_writel(qts, VCMD + 0x40, 0x01);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x0c), ==, 1);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x10), ==, 0xca000000);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x28), ==, 0xc9);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c), ==, 0x00400073);
     g_assert_cmphex(qtest_readl(qts, CACHE), ==, 0x5000);
     /* the configuration words and the ID are read-only */
@@ -108,7 +123,7 @@ static void test_chain(void)
     g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0);
     qtest_clock_step(qts, 1000000);
 
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x50), ==, RAM + 40);
     g_assert_true(qtest_get_irq(qts, 42));
     /* status read back: ID, then a finished core: IRQ and ready, not enabled */
@@ -117,10 +132,305 @@ static void test_chain(void)
     g_assert_cmphex(st & 0x1101, ==, 0x1100);
 
     /* write-1-clear, interrupt drops */
-    qtest_writel(qts, VCMD + 0x44, 2);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
     g_assert_false(qtest_get_irq(qts, 42));
     qtest_quit(qts);
+}
+
+/* Run n words at RAM, with a count of buffers that are ready */
+static void run(QTestState *qts, const uint32_t *w, int n, uint32_t ready)
+{
+    put(qts, RAM, w, n);
+    qtest_writel(qts, VCMD + 0x48, 0xff);
+    qtest_writel(qts, VCMD + 0x50, RAM);
+    qtest_writel(qts, VCMD + 0x58, n / 2);
+    qtest_writel(qts, VCMD + 0x60, ready);
+    qtest_writel(qts, VCMD + 0x64, 0xffffffff);
+    qtest_writel(qts, VCMD + 0x40, 0x01);
+}
+
+/* The status, the state word, the last command's address, 0x0c and 0x40 */
+#define CHECK(qts, st, state, at, count, ctrl) do {                         \
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, st);             \
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c), ==, state);          \
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x50), ==, at);             \
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x0c), ==, count);          \
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x40), ==, ctrl);           \
+        g_assert(qtest_get_irq(qts, 42) == ((st) != 0));                    \
+    } while (0)
+
+#define IDLE                0x00400000
+#define WAITS               0x00400073
+#define STALLS              0x00400082
+
+/*
+ * How a chain ends, as an A1N reads it. Every buffer reads the registers
+ * back to memory first, as vdec.ko's do; the last command is at + 0x20.
+ */
+static void test_ends(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    uint32_t buf[] = {
+        OP_RREG(1, 0x68), STATUS, 0, 0,
+        OP_RREG(27, 0), STATUS + 0x100, 0, 0,
+        OP_JMP, 0, 0, 0,
+    };
+    const uint32_t at = RAM + 0x20, irq = JMP_IRQ;
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    for (int i = 0; i < 2; i++) {
+        /* a JMP not ready, without and with the interrupt bit */
+        qtest_writel(qts, VCMD + 0x40, 2);
+        CHECK(qts, 0, IDLE, 0, 0, 0);
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x48), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x60), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x68), ==, 0);
+        buf[8] = OP_JMP | (i ? irq : 0);
+        run(qts, buf, ARRAY_SIZE(buf), 1);
+        CHECK(qts, IRQ_JMP, WAITS, at, 1, 1);
+        qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+        CHECK(qts, 0, WAITS, at, 1, 1);
+        /* a count that says there is more, and there is not */
+        qtest_writel(qts, VCMD + 0x60, 2);
+        CHECK(qts, IRQ_CMDERR, IDLE, at, 1, 0);
+        qtest_writel(qts, VCMD + 0x44, IRQ_CMDERR);
+        /* too late now */
+        qtest_writel(qts, RAM + 0x20, OP_JMP | JMP_GO);
+        qtest_writel(qts, VCMD + 0x60, 3);
+        CHECK(qts, 0, IDLE, at, 1, 0);
+
+        /* two buffers */
+        qtest_writel(qts, VCMD + 0x40, 2);
+        buf[8] = OP_JMP;
+        put(qts, RAM + 0x100, buf, ARRAY_SIZE(buf));
+        buf[8] = OP_JMP | JMP_GO | (i ? irq : 0);
+        buf[9] = RAM + 0x100;
+        buf[11] = 8;
+        run(qts, buf, ARRAY_SIZE(buf), 2);
+        CHECK(qts, IRQ_JMP, WAITS, at + 0x100, 2, 1);
+        g_assert_cmphex(qtest_readl(qts, VCMD + 0x68), ==, 8);
+        g_assert_cmphex(qtest_readl(qts, STATUS), ==, 8);
+
+        /* linked before it is counted: a ready JMP is waited at too */
+        qtest_writel(qts, VCMD + 0x40, 2);
+        run(qts, buf, ARRAY_SIZE(buf), 1);
+        CHECK(qts, IRQ_JMP, WAITS, at, 1, 1);
+        qtest_writel(qts, VCMD + 0x60, 2);
+        CHECK(qts, IRQ_JMP, WAITS, at + 0x100, 2, 1);
+        qtest_writel(qts, VCMD + 0x60, 3);
+        CHECK(qts, IRQ_JMP | IRQ_CMDERR, IDLE, at + 0x100, 2, 0);
+    }
+    /* an END; a word 0, which is no command */
+    qtest_writel(qts, VCMD + 0x40, 2);
+    buf[8] = OP_END;
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    CHECK(qts, IRQ_END, IDLE, at, 1, 0);
+    qtest_writel(qts, VCMD + 0x40, 2);
+    buf[8] = 0;
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    CHECK(qts, IRQ_CMDERR, IDLE, at, 0, 0);
+    /* stopped as it waits: the status stays, and the stop's is added */
+    qtest_writel(qts, VCMD + 0x40, 2);
+    buf[8] = OP_JMP;
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    qtest_writel(qts, VCMD + 0x40, 0);
+    CHECK(qts, IRQ_JMP | IRQ_ABORT, IDLE, at, 1, 0);
+    /* and a reset */
+    qtest_writel(qts, VCMD + 0x40, 2);
+    CHECK(qts, 0, IDLE, 0, 0, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * vdec.ko never starts the sequencer again while it works: it fills in the
+ * JMP the sequencer waits at and raises the count of ready buffers
+ */
+static void test_resume(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint32_t buf[] = { OP_JMP, 0, 0, 4 };
+    const uint32_t next[] = {
+        OP_RREG(1, 0x1000), STATUS, 0, 0,
+        OP_JMP, 0, 0, 6,
+    };
+    const uint32_t link[] = { OP_JMP | JMP_GO, RAM + 0x100, 0, 5 };
+    const uint32_t irq[] = { OP_JMP | JMP_IRQ, RAM + 0x200, 0, 4 };
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+    put(qts, RAM + 0x100, next, ARRAY_SIZE(next));
+    put(qts, RAM, link, ARRAY_SIZE(link));
+    qtest_clock_step(qts, 1000000);
+    qtest_writel(qts, VCMD + 0x60, 1);
+    CHECK(qts, 0, WAITS, RAM, 1, 1);
+    g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0);
+    qtest_writel(qts, VCMD + 0x60, 2);
+    CHECK(qts, IRQ_JMP, WAITS, RAM + 0x110, 2, 1);
+    g_assert_cmphex(qtest_readl(qts, STATUS) >> 16, ==, 0x8001);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x68), ==, 5);
+
+    qtest_writel(qts, RAM + 0x200, OP_STALL(0x100));
+    /* one with the interrupt bit does not interrupt again as it is taken */
+    qtest_writel(qts, VCMD + 0x40, 2);
+    run(qts, irq, ARRAY_SIZE(irq), 1);
+    CHECK(qts, IRQ_JMP, WAITS, RAM, 1, 1);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+    qtest_writel(qts, RAM, OP_JMP | JMP_GO | JMP_IRQ);
+    qtest_writel(qts, VCMD + 0x60, 2);
+    CHECK(qts, 0, STALLS, RAM + 0x200, 1, 1);
+    qtest_quit(qts);
+}
+
+/*
+ * A JMP with the interrupt bit interrupts as the chain goes on, one without
+ * does not: read on an A1N as the next buffer stalls. The stall waits for
+ * the core's status register, for ever while that is 0, and not at all with
+ * an old job's still in it.
+ */
+static void test_jump_irq(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    for (int i = 0; i < 2; i++) {
+        const uint32_t buf[] = {
+            OP_JMP | JMP_GO | (i ? JMP_IRQ : 0), RAM + 0x10, 0, 5,
+            OP_STALL(0x100), 0,
+            OP_JMP, 0, 0, 6,
+        };
+
+        qtest_writel(qts, DEC + 4, 0);
+        qtest_writel(qts, VCMD + 0x40, 2);
+        run(qts, buf, ARRAY_SIZE(buf), 2);
+        qtest_clock_step(qts, 1000000000);
+        CHECK(qts, i ? IRQ_JMP : 0, STALLS, RAM + 0x10, 1, 1);
+
+        qtest_writel(qts, VCMD + 0x40, 2);
+        qtest_writel(qts, VCMD + 0x64, 0xffffffff);
+        qtest_writel(qts, DEC + 4, 0x1100);
+        run(qts, buf, ARRAY_SIZE(buf), 2);
+        CHECK(qts, IRQ_JMP, WAITS, RAM + 0x18, 2, 1);
+        qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A stop leaves a stall as it is, and at its end the next command is read:
+ * a word 0 is an error, as on an A1N. That another gives the stop's bit and
+ * is not run is assumed.
+ */
+static void test_stop_in_stall(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    for (int i = 0; i < 2; i++) {
+        const uint32_t buf[] = {
+            OP_WREG(1, 0x1004), 1,
+            OP_STALL(0x100), 0,
+            i ? OP_RREG(1, 0x1000) : 0, STATUS, 0, 0,
+            OP_JMP, 0, 0, 6,
+        };
+
+        qtest_writel(qts, VCMD + 0x40, 2);
+        run(qts, buf, ARRAY_SIZE(buf), 1);
+        qtest_writel(qts, VCMD + 0x40, 0);
+        CHECK(qts, 0, STALLS, RAM + 8, 0, 0);
+        qtest_clock_step(qts, 1000000);
+        CHECK(qts, i ? IRQ_ABORT : IRQ_CMDERR, IDLE, RAM + 0x10, 0, 0);
+        g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0);
+    }
+    qtest_quit(qts);
+}
+
+/* A buffer where there is no memory */
+static void test_bus_error(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint32_t buf[] = { OP_JMP | JMP_GO, 0x40000000, 0, 5 };
+
+    run(qts, buf, ARRAY_SIZE(buf), 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_BUSERR);
+    g_assert_cmphex(WORK_STATE(qts), ==, 0);
+    qtest_quit(qts);
+}
+
+/* The core's own interrupt reaches the line unless 0x64 keeps it back */
+static void test_core_gate(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    const uint32_t buf[] = {
+        OP_WREG(1, 0x1004), 1,
+        OP_JMP, 0, 0, 4,
+    };
+
+    qtest_irq_intercept_in(qts, "/machine/soc/intc");
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    g_assert_cmphex(qtest_readl(qts, DEC + 4) & 0x100, ==, 0x100);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+    g_assert_false(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x40, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x64), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    g_assert_true(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x64, 0xffffffff);
+    g_assert_false(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x64, 0xfffffeff);
+    g_assert_true(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x64, 0x100);
+    g_assert_false(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x64, 0);
+    g_assert_true(qtest_get_irq(qts, 42));
+    qtest_writel(qts, DEC + 4, 0);
+    g_assert_false(qtest_get_irq(qts, 42));
+    qtest_quit(qts);
+}
+
+/* A snapshot of a sequencer that waits at a JMP: it goes on after the load */
+static void test_resume_snapshot(void)
+{
+    g_autofree char *path = NULL, *uri = NULL, *args = NULL;
+    const uint32_t buf[] = { OP_JMP, 0, 0, 4 };
+    const uint32_t next[] = { OP_JMP, 0, 0, 6 };
+    const uint32_t link[] = { OP_JMP | JMP_GO, RAM + 0x100, 0, 5 };
+    QTestState *qts = qtest_init("-machine ingenic-a1");
+    int fd = g_file_open_tmp("ingenic-a1-vdec-XXXXXX", &path, NULL);
+
+    close(fd);
+    run(qts, buf, ARRAY_SIZE(buf), 1);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(qts, "{'execute': 'migrate',"
+                             " 'arguments': {'uri': %s}}", uri);
+    qtest_qmp_eventwait(qts, "STOP");
+    for (int i = 0; i < 1000; i++) {
+        QDict *r = qtest_qmp_assert_success_ref(qts,
+                                                "{'execute': 'query-migrate'}");
+        bool ok = !g_strcmp0(qdict_get_try_str(r, "status"), "completed");
+
+        qobject_unref(r);
+        if (ok) {
+            break;
+        }
+        g_usleep(10 * 1000);
+    }
+    qtest_quit(qts);
+
+    args = g_strdup_printf("-machine ingenic-a1 -incoming %s", uri);
+    qts = qtest_init(args);
+    qtest_qmp_eventwait(qts, "RESUME");
+    g_assert_cmphex(WORK_STATE(qts), ==, 3);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    put(qts, RAM + 0x100, next, ARRAY_SIZE(next));
+    put(qts, RAM, link, ARRAY_SIZE(link));
+    qtest_writel(qts, VCMD + 0x60, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x68), ==, 5);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
+    qtest_quit(qts);
+    unlink(path);
 }
 
 /*
@@ -134,8 +444,9 @@ static void test_chain_filled_late(void)
 {
     QTestState *qts = qtest_init("-machine ingenic-a1");
     const uint32_t job1[] = {
+        OP_WREG(1, 0x1004), 1,
         OP_STALL(0x100), 0,
-        OP_JMP | (1 << 26), RAM + 0x100, 0, 5,
+        OP_JMP | JMP_GO, RAM + 0x100, 0, 5,
     };
     const uint32_t job2[] = {
         OP_RREG(1, 0x1000), STATUS, 0, 0,
@@ -146,13 +457,14 @@ static void test_chain_filled_late(void)
     qtest_writel(qts, VCMD + 0x48, 0xffff00ff);
     qtest_writel(qts, VCMD + 0x50, RAM);
     qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(job1) / 2);
+    qtest_writel(qts, VCMD + 0x60, 2);
     qtest_writel(qts, VCMD + 0x40, 0x01);
 
     put(qts, RAM + 0x100, job2, ARRAY_SIZE(job2));
     qtest_clock_step(qts, 1000000);
 
     g_assert_cmphex(qtest_readl(qts, STATUS) >> 16, ==, 0x8001);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x50), ==, RAM + 0x100 + 16);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x68), ==, 5);
     qtest_quit(qts);
@@ -187,7 +499,7 @@ static void test_unpatched_status(void)
     qtest_clock_step(qts, 1000000);
     g_assert_cmphex(qtest_readl(qts, 0), ==, 0x12345678);
     g_assert_cmphex(qtest_readl(qts, STATUS) >> 16, ==, 0x8001);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     qtest_quit(qts);
 }
 
@@ -210,7 +522,7 @@ static void test_unpatched_status_gives_up(void)
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
     qtest_clock_step(qts, 2000000);
     g_assert_cmphex(qtest_readl(qts, 0) >> 16, ==, 0x8001);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     qtest_quit(qts);
 }
 
@@ -236,7 +548,7 @@ static void test_empty_stream(void)
     qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(buf) / 2);
     qtest_writel(qts, VCMD + 0x40, 0x01);
 
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     /* IRQ and buffer empty, the enable bit self-clears, all 64 bytes read */
     g_assert_cmphex(qtest_readl(qts, STATUS) & 0x5101, ==, 0x4100);
     g_assert_cmphex(qtest_readl(qts, STATUS + 4), ==, RAM + 0x2040);
@@ -289,7 +601,7 @@ static void pp_job(QTestState *qts, uint32_t pic, uint32_t crop, uint32_t src,
     qtest_writel(qts, VCMD + 0x50, RAM);
     qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(buf) / 2);
     qtest_writel(qts, VCMD + 0x40, 0x01);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
 }
 
 /* rows x cols of v at the buffer, pitch bytes a row, and nothing else */
@@ -415,12 +727,13 @@ static void job_start(QTestState *qts, uint32_t mode, uint32_t pic,
     qtest_writel(qts, VCMD + 0x48, 0xffff00ff);
     qtest_writel(qts, VCMD + 0x50, RAM);
     qtest_writel(qts, VCMD + 0x58, ARRAY_SIZE(buf) / 2);
+    qtest_writel(qts, VCMD + 0x64, 0xffffffff);
     qtest_writel(qts, VCMD + 0x40, 0x01);
 }
 
 static bool job_done(QTestState *qts)
 {
-    return qtest_readl(qts, VCMD + 0x44) == 2;
+    return qtest_readl(qts, VCMD + 0x44) == IRQ_JMP;
 }
 
 /* The picture and the registers are there with the interrupt; clears it */
@@ -430,7 +743,7 @@ static void job_check(QTestState *qts)
     g_assert_true(qtest_get_irq(qts, 42));
     g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0x1100);
     g_assert_cmphex(qtest_readl(qts, RAM + 0x200000), ==, 0x80808080);
-    qtest_writel(qts, VCMD + 0x44, 2);
+    qtest_writel(qts, VCMD + 0x44, IRQ_JMP);
     g_assert_false(qtest_get_irq(qts, 42));
 }
 
@@ -492,17 +805,23 @@ static void test_halt(void)
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, !=, 0);
     qtest_clock_step(qts, 100000);
     qtest_writel(qts, VCMD + 0x40, 0x20);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 2);
     qtest_clock_step(qts, 100000000);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 0);
     g_assert_cmphex(qtest_readl(qts, STATUS), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_ABORT);
+    g_assert_true(qtest_get_irq(qts, 42));
+    qtest_writel(qts, VCMD + 0x44, IRQ_ABORT);
     g_assert_false(qtest_get_irq(qts, 42));
+    /* stopped once more, there is nothing to stop */
+    qtest_writel(qts, VCMD + 0x40, 0x20);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
 
     put(qts, RAM + 0x800, next, ARRAY_SIZE(next));
     qtest_writel(qts, VCMD + 0x50, RAM + 0x800);
     qtest_writel(qts, VCMD + 0x40, 0x21);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x3c) & 7, ==, 3);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     qtest_quit(qts);
 }
 
@@ -532,7 +851,7 @@ static void test_cache_stall(void)
     qtest_clock_step(qts, 7999);
     g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 0);
     qtest_clock_step(qts, 1);
-    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, 2);
+    g_assert_cmphex(qtest_readl(qts, VCMD + 0x44), ==, IRQ_JMP);
     qtest_quit(qts);
 }
 
@@ -568,7 +887,7 @@ static const uint32_t program[] = {
     0x00009025,         /* 30: or s2, zero, zero */
     0x3c11b310,         /* 34: lui s1, 0xb310 */
     0x24130001,         /* 38: li s3, 1 */
-    0x24150002,         /* 3c: li s5, 2 */
+    0x24150040,         /* 3c: li s5, 0x40 */
     0x3c16b200,         /* 40: lui s6, 0xb200 */
     0x3c0a0100,         /* 44: lui t2, 0x100 */
     0x8ed70010,         /* 48: lw s7, 16(s6) */
@@ -705,12 +1024,13 @@ static void test_thread_late(void)
     for (unsigned i = 0; i < jobs; i++) {
         uint32_t at = RAM + 0x100 * i;
         const uint32_t jmp[] = {
-            OP_JMP | (i < jobs - 1 ? BIT(26) : 0), at + 0x100, 0, i + 1,
+            OP_JMP | (i < jobs - 1 ? JMP_GO : 0), at + 0x100, 0, i + 1,
         };
 
         put(qts, at, buf, ARRAY_SIZE(buf));
         put(qts, at + sizeof(buf), jmp, ARRAY_SIZE(jmp));
     }
+    qtest_writel(qts, VCMD + 0x60, INT32_MAX);
     qtest_writel(qts, MB_PA + MB_ROUNDS, rounds);
     qtest_writel(qts, MB_PA + MB_GO, 1);
     for (int t = 0; t < 6000 && done != rounds; t++) {
@@ -856,6 +1176,13 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-a1-vc8000d/identity", test_identity);
     qtest_add_func("ingenic-a1-vc8000d/chain", test_chain);
+    qtest_add_func("ingenic-a1-vc8000d/ends", test_ends);
+    qtest_add_func("ingenic-a1-vc8000d/resume", test_resume);
+    qtest_add_func("ingenic-a1-vc8000d/resume-snapshot", test_resume_snapshot);
+    qtest_add_func("ingenic-a1-vc8000d/jump-irq", test_jump_irq);
+    qtest_add_func("ingenic-a1-vc8000d/stop-in-stall", test_stop_in_stall);
+    qtest_add_func("ingenic-a1-vc8000d/bus-error", test_bus_error);
+    qtest_add_func("ingenic-a1-vc8000d/core-gate", test_core_gate);
     qtest_add_func("ingenic-a1-vc8000d/chain-filled-late",
                    test_chain_filled_late);
     qtest_add_func("ingenic-a1-vc8000d/unpatched-status",

@@ -1203,6 +1203,21 @@ version is 5. Before the driver's init an A1N reads 0 in +0x08 to +0x38,
 model shows them from the first start of the sequencer (the last write of
 the init), which is an assumption: the bench can say when they appear.
 
+The sequencer ends a chain as an A1N does: at a JMP with no next buffer yet
+it waits, with status (+0x44) bit 6 and +0x3c reading 0x00400073. `vdec.ko`
+fills that JMP in for the next job and raises the count at +0x60, and the
+sequencer goes on: a JMP is taken only while +0x60 is above the buffers run
+so far, +0x0c, which a start keeps. Raised with the JMP still not ready, that
+is a command error (bit 3), as is a word 0. An END gives bit 0, a stop
+through +0x40 adds bit 4, and all of these leave it idle with the start bit
+clear. A JMP with its interrupt bit raises bit 6 as it is taken, unless the
+sequencer waited at it. A STALL on the core waits for bit 8 of the core's
+register 1, for ever if no job sets it; a stop in one takes effect at the
+command after it. +0x64 bit 8 masks the core's own interrupt, which else
+holds the line up. A line `vcmd irq_status=0x..` of `vdec.ko` tells of one of
+the bits 0 to 5. Assumed: bit 1 for a bus error, and that a command after a
+stopped stall, unless it is none, is not run and gives bit 4.
+
 A libimp of the 1.5 series (a stock A1 NVR image's) runs a job in decoding
 mode 0 for every channel it creates. Mode 0 is not modelled (the job only
 completes); the stock libimp is not known to take it in a bare sample, where

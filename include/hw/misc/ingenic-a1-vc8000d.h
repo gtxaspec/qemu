@@ -51,7 +51,10 @@ struct IngenicA1Vc8000dState {
     QEMUTimer *timer;           /* the job's, or the stall's, time is up */
     bool stalled;
     unsigned patch_waits;       /* retries of an unfilled status address */
-    uint64_t resume;            /* the command after the stall */
+    bool parked;                /* at a JMP not ready, or not counted */
+    bool stopping;              /* at the command after the stall */
+    bool uncounted;             /* an older stream's chain is under way */
+    uint64_t resume;            /* the command after the stall, or that JMP */
 
     /*
      * With silicon-time and a clock that runs with the host's: the job is
