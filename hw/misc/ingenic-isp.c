@@ -8338,6 +8338,25 @@ static void isp_scene(IngenicIspState *s, unsigned pipe, int ch,
     }
 }
 
+/*
+ * The frame @w x @h of pipeline 0 as isp_scene() has it for no channel, read
+ * where it lies: NULL where that is nowhere
+ */
+static const uint8_t *isp_scene_ref(IngenicIspState *s,
+                                    ImageSensorState *sensor, uint32_t frame,
+                                    uint32_t w, uint32_t h)
+{
+    if (s->mdns_out && s->mdns_input == sensor->input &&
+        s->mdns_frame == frame) {
+        if (w != s->mdns_w || h != s->mdns_h) {
+            return NULL;
+        }
+        isp_ydns_take(s);
+        return s->mdns_out;
+    }
+    return isp_pic_ref(s, sensor, frame, w, h);
+}
+
 void ingenic_isp_ivdc_coding(IngenicIspState *s, bool on)
 {
     s->ivdc_coding = on;
@@ -8739,10 +8758,15 @@ static void isp_chan_scene(IngenicIspState *s, unsigned p, unsigned n,
             pl = isp_coef_plan(s, n, cw, ch_h, w, h);
         }
         if (pl) {
-            pic = g_malloc((size_t)fw * fh * 3 / 2);
-            isp_scene(s, p, -1, sensor, frame, fw, fh, pic,
-                      pic + (size_t)fw * fh);
-            isp_coef_run(s, pl, pic, fw, fh, x0, y0, cw, ch_h, w, h, luma, uv);
+            const uint8_t *in = p ? NULL :
+                                isp_scene_ref(s, sensor, frame, fw, fh);
+
+            if (!in) {
+                in = pic = g_malloc((size_t)fw * fh * 3 / 2);
+                isp_scene(s, p, -1, sensor, frame, fw, fh, pic,
+                          pic + (size_t)fw * fh);
+            }
+            isp_coef_run(s, pl, in, fw, fh, x0, y0, cw, ch_h, w, h, luma, uv);
             return;
         }
     }
