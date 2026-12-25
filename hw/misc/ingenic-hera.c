@@ -215,8 +215,13 @@ struct IngenicHeraJob {
     IngenicAvpuH264 *avc;
     IngenicAvpuHevc *hevc;
     uint32_t w, h;
-    uint8_t *y, *uv;            /* the source, @w apart */
-    uint8_t *ref_y, *ref_uv;    /* P: the reference, as the ring holds it */
+    uint8_t *y, *uv;            /* the source, @w apart, in one buffer */
+    /*
+     * P: the reference, as the ring holds it, in ref_buf; but an H.265
+     * picture's luma is where its coder takes it from
+     */
+    uint8_t *ref_y, *ref_uv, *ref_buf;
+    const uint8_t *rec_y;       /* the reconstruction's luma */
     HeraPlane recon_y, recon_c;
     GByteArray *data;
     IngenicAvpuStats st;
@@ -231,7 +236,7 @@ struct IngenicHeraJob {
     uint8_t *cap;               /* the source, captured: see "capture" */
 };
 
-/* A channel's last picture, NV12 rows @w apart */
+/* A channel's last picture, NV12 rows @w apart, in one buffer */
 typedef struct HeraRef {
     uint32_t w, h;
     uint8_t *y, *uv;
@@ -242,7 +247,6 @@ static void hera_ref_free(gpointer p)
     HeraRef *r = p;
 
     g_free(r->y);
-    g_free(r->uv);
     g_free(r);
 }
 
@@ -319,9 +323,7 @@ static void hera_job_free(IngenicHeraJob *j)
     ingenic_avpu_h264_free(j->avc);
     ingenic_avpu_hevc_free(j->hevc);
     g_free(j->y);
-    g_free(j->uv);
-    g_free(j->ref_y);
-    g_free(j->ref_uv);
+    g_free(j->ref_buf);
     g_free(j->cap);
     if (j->data) {
         g_byte_array_unref(j->data);
@@ -460,18 +462,18 @@ static inline uint32_t hera_hsum(const hera_v16h *v)
  * differences of neighbours inside the unit) is over 32 or 512, whose range
  * is over 2, which are one value, and in a P picture those that differ from
  * the reference by over 128 in all; with the sums of the gradients, of the
- * units' differences from the reference, and of the source's own.
+ * units' differences from the reference, and of the source's own. @hs takes
+ * those of the rows of units from @u0 to @u1.
  */
-static void hera_h265_stats(IngenicHeraJob *j, const uint8_t *rec)
+static void hera_h265_stats(const IngenicHeraJob *j, const uint8_t *rec,
+                            uint32_t u0, uint32_t u1, HeraStats *hs)
 {
-    uint32_t w = j->w, h = j->h, uw = w / 16, uh = h / 16;
-    HeraStats *hs = &j->hs;
+    uint32_t w = j->w, h = j->h, uw = w / 16;
     const hera_v16b keep = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                              -1, -1, -1, 0 };
 
-    memset(hs, 0, sizeof(*hs));
-    hs->units = uw * uh;
-    for (uint32_t uy = 0; uy < uh; uy++) {
+    hs->units = uw * (u1 - u0);
+    for (uint32_t uy = u0; uy < u1; uy++) {
         for (uint32_t ux = 0; ux < uw; ux++) {
             hera_v16h gacc = { 0 }, sacc = { 0 }, ssacc = { 0 };
             hera_v16b hi = { 0 }, lo = { -1, -1, -1, -1, -1, -1, -1, -1, -1,
@@ -526,10 +528,48 @@ static void hera_h265_stats(IngenicHeraJob *j, const uint8_t *rec)
     }
 }
 
+/* An H.265 picture's work before and after its coder, in bands of rows */
+#define HERA_BAND   128
+
+typedef struct HeraBands {
+    IngenicHeraJob *j;
+    uint8_t *planes;            /* the coder's: luma, Cb, Cr */
+    HeraStats hs[DIV_ROUND_UP(FRAME_MAX, HERA_BAND)];
+} HeraBands;
+
+static void hera_h265_before(void *opaque, uint32_t i)
+{
+    HeraBands *b = opaque;
+    IngenicHeraJob *j = b->j;
+    size_t n = (size_t)j->w * j->h, at = (size_t)i * HERA_BAND * j->w / 4;
+    uint8_t *cb = b->planes + n + at;
+
+    hera_deinterleave(cb, cb + n / 4, j->ref_uv + 2 * at,
+                      MIN(HERA_BAND * j->w / 4, n / 4 - at));
+}
+
+static void hera_h265_after(void *opaque, uint32_t i)
+{
+    HeraBands *b = opaque;
+    IngenicHeraJob *j = b->j;
+    size_t n = (size_t)j->w * j->h, at = (size_t)i * HERA_BAND * j->w / 4;
+    const uint8_t *cb = b->planes + n + at;
+    uint32_t u = i * (HERA_BAND / 16), uh = j->h / 16;
+
+    hera_interleave(j->uv + 2 * at, cb, cb + n / 4,
+                    MIN(HERA_BAND * j->w / 4, n / 4 - at));
+    if (u < uh) {
+        hera_h265_stats(j, b->planes, u, MIN(u + HERA_BAND / 16, uh),
+                        &b->hs[i]);
+    }
+}
+
 static int hera_work(void *opaque)
 {
     IngenicHeraJob *j = opaque;
     size_t cn = (size_t)j->w * j->h / 4;
+    uint32_t nb = DIV_ROUND_UP(j->h, HERA_BAND);
+    HeraBands b = { .j = j };
     uint8_t *qg = NULL;
 
     if (j->h264) {
@@ -546,22 +586,21 @@ static int hera_work(void *opaque)
             ref = ingenic_avpu_h264_ref(j->avc);
             memcpy(j->y, ref[0], (size_t)j->w * j->h);
             hera_interleave(j->uv, ref[1], ref[2], cn);
+            j->rec_y = j->y;
         }
         return 0;
     }
 
     if (j->ref_y) {
-        uint8_t *ref = ingenic_avpu_hevc_ref(j->hevc, j->w, j->h);
-
-        memcpy(ref, j->ref_y, (size_t)j->w * j->h);
-        hera_deinterleave(ref + (size_t)j->w * j->h,
-                          ref + (size_t)j->w * j->h + cn, j->ref_uv, cn);
+        b.planes = j->ref_y;
+        ingenic_avpu_hevc_par(j->pic.threads, nb, hera_h265_before, &b);
     }
     j->pic.intra_split = true;
     if (j->syn.qp_delta_depth >= 0) {
         /* the QP generator: the QP of each 16x16 by its mean deviation */
         qg = g_malloc((size_t)((j->w + 15) / 16) * ((j->h + 15) / 16));
-        ingenic_avpu_hevc_qpg(j->y, j->w, j->w, j->h, j->pic.qp, qg);
+        ingenic_avpu_hevc_qpg(j->y, j->w, j->w, j->h, j->pic.qp, j->pic.threads,
+                              qg);
         j->pic.qg_qp = qg;
         j->pic.qg_stride = (j->w + 15) / 16;
         j->pic.p_intra_round = HERA_P_INTRA_ROUND;
@@ -572,12 +611,23 @@ static int hera_work(void *opaque)
     j->pic.qg_qp = NULL;
     g_free(qg);
     if (j->ok) {
-        const uint8_t *ref = ingenic_avpu_hevc_ref(j->hevc, j->w, j->h);
+        HeraStats *hs = &j->hs;
 
-        hera_h265_stats(j, ref);
-        memcpy(j->y, ref, (size_t)j->w * j->h);
-        hera_interleave(j->uv, ref + (size_t)j->w * j->h,
-                        ref + (size_t)j->w * j->h + cn, cn);
+        /* the coder still has the reference where ref_y is */
+        b.planes = ingenic_avpu_hevc_ref(j->hevc, j->w, j->h);
+        j->rec_y = b.planes;
+        ingenic_avpu_hevc_par(j->pic.threads, nb, hera_h265_after, &b);
+        for (uint32_t i = 0; i < nb; i++) {
+            hs->units += b.hs[i].units;
+            hs->n_g32 += b.hs[i].n_g32;
+            hs->n_g512 += b.hs[i].n_g512;
+            hs->n_r2 += b.hs[i].n_r2;
+            hs->n_flat += b.hs[i].n_flat;
+            hs->grad += b.hs[i].grad;
+            hs->sad_src += b.hs[i].sad_src;
+            hs->n_sad128 += b.hs[i].n_sad128;
+            hs->sad += b.hs[i].sad;
+        }
     }
     return 0;
 }
@@ -653,6 +703,54 @@ static void hera_keep_coder(IngenicHeraState *s, IngenicHeraJob *j)
     ingenic_avpu_h264_free(s->coders[i]);
     s->coders[i] = j->avc;
     j->avc = NULL;
+}
+
+/*
+ * A picture's buffers, kept from one job to the next: at 4K the pages of
+ * fresh ones take as long as the copies into them
+ */
+static uint8_t *hera_frame_get(IngenicHeraState *s, size_t n)
+{
+    for (int i = 0; i < INGENIC_HERA_FRAMES; i++) {
+        if (s->frames[i].buf && s->frames[i].n == n) {
+            return g_steal_pointer(&s->frames[i].buf);
+        }
+    }
+    return g_malloc(n);
+}
+
+static void hera_frame_put(IngenicHeraState *s, uint8_t *buf, size_t n)
+{
+    int i = 0;
+
+    if (!buf) {
+        return;
+    }
+    while (i < INGENIC_HERA_FRAMES - 1 && s->frames[i].buf) {
+        i++;
+    }
+    g_free(s->frames[i].buf);
+    s->frames[i].buf = buf;
+    s->frames[i].n = n;
+}
+
+static void hera_keep_buffers(IngenicHeraState *s, IngenicHeraJob *j)
+{
+    size_t n = (size_t)j->w * j->h;
+    int i = 0;
+
+    hera_frame_put(s, g_steal_pointer(&j->y), n * 3 / 2);
+    hera_frame_put(s, g_steal_pointer(&j->ref_buf),
+                   j->h264 ? n * 3 / 2 : n / 2);
+    if (!j->hevc) {
+        return;
+    }
+    while (i < INGENIC_HERA_CODERS - 1 && s->hevc[i]) {
+        i++;
+    }
+    ingenic_avpu_hevc_free(s->hevc[i]);
+    s->hevc[i] = g_steal_pointer(&j->hevc);
+    ingenic_avpu_hevc_forget(s->hevc[i]);
 }
 
 /*
@@ -753,13 +851,16 @@ static void hera_done(void *opaque, int ret)
     } else if (j->kept) {
         HeraRef *r = g_new(HeraRef, 1);
 
+        if (j->rec_y != j->y) {
+            memcpy(j->y, j->rec_y, (size_t)j->w * j->h);
+        }
         r->w = j->w;
         r->h = j->h;
+        r->uv = j->uv;
         r->y = g_steal_pointer(&j->y);
-        r->uv = g_steal_pointer(&j->uv);
         g_hash_table_replace(s->refs, GUINT_TO_POINTER(j->key), r);
     } else {
-        hera_plane_io(&j->recon_y, j->y, j->w, j->h, true);
+        hera_plane_io(&j->recon_y, (uint8_t *)j->rec_y, j->w, j->h, true);
         hera_plane_io(&j->recon_c, j->uv, j->w, j->h / 2, true);
         if (R(ODMA_CTRL) & ODMA_POS_EN) {
             uint32_t n = 0;
@@ -818,6 +919,7 @@ static void hera_done(void *opaque, int ret)
         ingenic_enc_capture(&s->capture, "hera", "bin", j->data->data,
                             j->data->len, j->cap, j->w, j->h, info);
     }
+    hera_keep_buffers(s, j);
     if (s->silicon_time) {
         /* the host is done; the core, and the jobs behind it, not yet */
         j->due = MAX(j->due, j->ivdc ? s->ivdc_end : 0);
@@ -915,6 +1017,7 @@ static void hera_encode(IngenicHeraState *s)
     uint32_t strd = R(EFE_RAW_STRD);
     bool ok, ring, ref_kept;
     uint32_t stride;
+    size_t n;
 
     j->s = s;
     j->ivdc = R(EFE_RAWY) & IVDC_ADDR;
@@ -959,22 +1062,29 @@ static void hera_encode(IngenicHeraState *s)
             j->avc = ingenic_avpu_h264_new(&j->pic);
         }
     } else {
-        j->hevc = ingenic_avpu_hevc_new();
+        for (int i = 0; i < INGENIC_HERA_CODERS && !j->hevc; i++) {
+            if (s->hevc[i] &&
+                ingenic_avpu_hevc_matches(s->hevc[i], j->w, j->h)) {
+                j->hevc = g_steal_pointer(&s->hevc[i]);
+            }
+        }
+        if (!j->hevc) {
+            j->hevc = ingenic_avpu_hevc_new();
+        }
     }
 
     /*
      * The source; rows past the picture's buffers read 0. Over IVDC the
      * ISP draws it.
      */
-    j->y = g_malloc0((size_t)j->w * j->h);
-    j->uv = g_malloc0((size_t)j->w * j->h / 2);
+    n = (size_t)j->w * j->h;
+    j->y = hera_frame_get(s, n * 3 / 2);
+    j->uv = j->y + n;
     if (R(EFE_RAWY) & IVDC_ADDR) {
-        g_autofree uint8_t *nv12 = g_malloc((size_t)j->w * j->h * 3 / 2);
-
         if (s->isp) {
-            ingenic_isp_render_vpu(s->isp, 0, j->w, j->h, nv12);
-            memcpy(j->y, nv12, (size_t)j->w * j->h);
-            memcpy(j->uv, nv12 + j->w * j->h, (size_t)j->w * j->h / 2);
+            ingenic_isp_render_vpu(s->isp, 0, j->w, j->h, j->y);
+        } else {
+            memset(j->y, 0, n * 3 / 2);
         }
     } else {
         hera_plane_io(&(HeraPlane) { R(EFE_RAWY), 0, 0,
@@ -1004,15 +1114,22 @@ static void hera_encode(IngenicHeraState *s)
     j->kept = !R(ODMA_RECON_Y) && !R(ODMA_RECON_C);
     j->key = R(ODMA_RING);
     ref_kept = !R(JRFD_REF_Y) && !R(JRFD_REF_C);
+    if (!j->pic.intra) {
+        j->ref_buf = hera_frame_get(s, j->h264 ? n * 3 / 2 : n / 2);
+        j->ref_y = j->h264 ? j->ref_buf :
+                             ingenic_avpu_hevc_ref(j->hevc, j->w, j->h);
+        j->ref_uv = j->ref_buf + (j->h264 ? n : 0);
+    }
     if (!j->pic.intra && ref_kept) {
         HeraRef *r = g_hash_table_lookup(s->refs,
                                          GUINT_TO_POINTER(R(JRFD_RING)));
 
-        j->ref_y = g_malloc0((size_t)j->w * j->h);
-        j->ref_uv = g_malloc0((size_t)j->w * j->h / 2);
         if (r && r->w == j->w && r->h == j->h) {
-            memcpy(j->ref_y, r->y, (size_t)j->w * j->h);
-            memcpy(j->ref_uv, r->uv, (size_t)j->w * j->h / 2);
+            memcpy(j->ref_y, r->y, n);
+            memcpy(j->ref_uv, r->uv, n / 2);
+        } else {
+            memset(j->ref_y, 0, n);
+            memset(j->ref_uv, 0, n / 2);
         }
     }
 
@@ -1024,8 +1141,6 @@ static void hera_encode(IngenicHeraState *s)
         stride = ROUND_UP(j->w, ring ? 64 : 16);
         ry = hera_plane(s, R(JRFD_REF_Y), JRFD_RING, 0, ring, stride);
         rc = hera_plane(s, R(JRFD_REF_C), JRFD_RING, 1, ring, stride);
-        j->ref_y = g_malloc((size_t)j->w * j->h);
-        j->ref_uv = g_malloc((size_t)j->w * j->h / 2);
         hera_plane_io(&ry, j->ref_y, j->w, j->h, false);
         hera_plane_io(&rc, j->ref_uv, j->w, j->h / 2, false);
     }
@@ -1177,6 +1292,10 @@ static void ingenic_hera_finalize(Object *obj)
 
     for (int i = 0; i < INGENIC_HERA_CODERS; i++) {
         ingenic_avpu_h264_free(s->coders[i]);
+        ingenic_avpu_hevc_free(s->hevc[i]);
+    }
+    for (int i = 0; i < INGENIC_HERA_FRAMES; i++) {
+        g_free(s->frames[i].buf);
     }
     timer_free(s->hold);
     g_free(s->regs);
@@ -1307,8 +1426,8 @@ static int hera_refs_get(QEMUFile *f, void *pv, size_t size,
             g_free(r);
             return -EINVAL;
         }
-        r->y = g_malloc((size_t)r->w * r->h);
-        r->uv = g_malloc((size_t)r->w * r->h / 2);
+        r->y = g_malloc((size_t)r->w * r->h * 3 / 2);
+        r->uv = r->y + (size_t)r->w * r->h;
         qemu_get_buffer(f, r->y, (size_t)r->w * r->h);
         qemu_get_buffer(f, r->uv, (size_t)r->w * r->h / 2);
         g_hash_table_replace(refs, GUINT_TO_POINTER(key), r);

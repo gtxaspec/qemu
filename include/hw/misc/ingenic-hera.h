@@ -21,6 +21,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicHeraState, INGENIC_HERA)
 typedef struct IngenicHeraJob IngenicHeraJob;
 
 #define INGENIC_HERA_CODERS     4
+#define INGENIC_HERA_FRAMES     4
 
 struct IngenicHeraState {
     /*< private >*/
@@ -36,6 +37,11 @@ struct IngenicHeraState {
     IngenicIspState *isp;       /* whose channel 0 comes over IVDC */
     /* H.264 coders idle between jobs, by picture size: host state */
     struct IngenicAvpuH264 *coders[INGENIC_HERA_CODERS];
+    struct IngenicAvpuHevc *hevc[INGENIC_HERA_CODERS];  /* and H.265 ones */
+    struct {
+        uint8_t *buf;
+        size_t n;
+    } frames[INGENIC_HERA_FRAMES];      /* pictures' buffers, idle too */
     IngenicEncCapture capture;
     IngenicEncTap tap;
     uint32_t h265_threads;      /* host threads for an H.265 picture */

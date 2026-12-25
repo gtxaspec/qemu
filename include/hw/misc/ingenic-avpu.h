@@ -295,6 +295,21 @@ bool ingenic_avpu_hevc_encode_slices(IngenicAvpuHevc *h,
 uint8_t *ingenic_avpu_hevc_ref(IngenicAvpuHevc *h, uint32_t width,
                                uint32_t height);
 void ingenic_avpu_hevc_free(IngenicAvpuHevc *h);
+/*
+ * Forget what @h's last picture left besides the picture itself: its motion,
+ * which the next one's search begins from
+ */
+void ingenic_avpu_hevc_forget(IngenicAvpuHevc *h);
+/* Whether @h's last picture was of this size */
+bool ingenic_avpu_hevc_matches(const IngenicAvpuHevc *h, uint32_t width,
+                               uint32_t height);
+/*
+ * Run @fn for the items from 0 to @items, in no order, on up to @threads of
+ * the coder's threads (0: as many as it codes a picture with) and this one
+ */
+void ingenic_avpu_hevc_par(int threads, uint32_t items,
+                           void (*fn)(void *opaque, uint32_t item),
+                           void *opaque);
 
 /*
  * The QP of each 16x16 of luma of a picture the T32 gives a slice QP of
@@ -302,7 +317,7 @@ void ingenic_avpu_hevc_free(IngenicAvpuHevc *h);
  * deviation of the block's luma. @out has (@w + 15) / 16 bytes a row.
  */
 void ingenic_avpu_hevc_qpg(const uint8_t *y, uint32_t stride, uint32_t w,
-                           uint32_t h, int qp, uint8_t *out);
+                           uint32_t h, int qp, int threads, uint8_t *out);
 /*
  * The motion vector records of the last picture @h encoded with a search,
  * four words a 16x16 unit (IngenicAvpuPic's h265_search), or NULL; @n has
