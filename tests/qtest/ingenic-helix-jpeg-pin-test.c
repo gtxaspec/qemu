@@ -4,7 +4,7 @@
  * One JPEG job at each of several sizes up to 3840x2160, of two pictures
  * (LCG noise, and a smooth gradient with a little noise that has long
  * zero runs and ZRL codes), on the A1's engine (the EL200's DCT) and the
- * T41's (the T32's DCT), libimp's quality 75 quantizers on both. The
+ * T41's and T23's (the T32's DCT), libimp's quality 75 quantizers. The
  * scan's length and CRC32 are what the model gave when the test was
  * written: a regression pin for speeding the encoder up, not a hardware
  * measurement. With HELIX_PIN_PRINT set, the table is printed instead.
@@ -39,6 +39,7 @@ typedef struct {
 static const Part parts[] = {
     { "ingenic-a1", 0x13200000, 0x10008, 0x40000, 0xe0000, 0 },
     { "ingenic-t41", 0x13280000, 0x00084, 0x20000, 0x30000, 0x80000 },
+    { "ingenic-t23", 0x13100000, 0x00084, 0x40000, 0xe0000, 0 },
 };
 
 #define JPGC_STAT_OFF   0x08
@@ -68,6 +69,8 @@ static const Case cases[] = {
     { 1, true, 640, 368, 12833, 0x1dd9d992 },
     { 1, true, 1920, 1088, 109879, 0x7738291d },
     { 1, true, 3840, 2160, 433256, 0x8c516fea },
+    { 2, false, 640, 368, 188150, 0x1093c3d7 },
+    { 2, true, 640, 368, 12833, 0x1dd9d992 },
 };
 
 /* libimp's quantizers for quality 75, luma then chroma, zigzag */

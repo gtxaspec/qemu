@@ -53,7 +53,9 @@
  * bits 4:0 set (libimp's P pictures). It raises its interrupt while
  * 0x34 bit 0 and the end interrupt's enable (0x0 bit 16) are both set.
  * A JPEG job (0x40000 bits 15:14 = 1) codes a scan with the JPEG core's
- * tables, see helix_jpeg(). A source address with bit 31 set (0x40010)
+ * tables, see helix_jpeg(); a T23N's scans are those of the T32's DCT, byte
+ * for byte (1280x720 of noise, in luma, in chroma, in both, and in a
+ * column). A source address with bit 31 set (0x40010)
  * comes over IVDC, straight from the ISP, which draws it (the "isp"
  * link).
  *
@@ -388,6 +390,7 @@ static const IngenicHelixLayout ingenic_helix_t23 = {
     .high = true,
     .jpeg_limit = true,
     .t23 = true,
+    .t32_dct = true,
     .busy = BIT(19),
     .jpgc_e20 = 0xf0, .jpgc_e60 = 0x00250600,
     .reset = helix_t23_reset,
