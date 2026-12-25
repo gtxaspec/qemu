@@ -62,7 +62,7 @@ Memory map of the `ingenic-t30` machine, SoC type `ingenic-t31`, with the `t30x`
 | 0x134f0000 | 4 KiB | ingenic-ddrc window 0 | `ingenic-ddrc` | modelled |  |
 | 0x13500000 | 68 KiB | dwc2-usb | `dwc2-usb` | modelled |  |
 | 0x13600000 | 1 MiB | ingenic-xb1-radix | `unimplemented-device` | stub |  |
-| 0x13600000 | 512 KiB | ingenic-radix | `ingenic-radix` | register-accurate | t30x 72 |
+| 0x13600000 | 512 KiB | ingenic-radix | `ingenic-radix` | register-accurate | t30x 230 |
 | 0x16000000 | 160 MiB | ingenic-nemc window 1 | `ingenic-nemc` | modelled |  |
 | 0x1a000000 | 16 MiB | ingenic-t31.nemc-cs | `memory region (ram)` | helper region |  |
 | 0x1fc00000 | 16 KiB | ingenic-t31.bootrom | `memory region (rom)` | helper region |  |
@@ -101,7 +101,7 @@ A block is listed with the span its device maps. A stub wholly covered by a mode
 
 | Part | Variant | Registers | In a block of this map |
 |---|---|---|---|
-| t30x | t30x | 729 | 717 |
+| t30x | t30x | 887 | 875 |
 
 The registers are counted against the reference variant's map, so a part of another variant may have some outside it.
 

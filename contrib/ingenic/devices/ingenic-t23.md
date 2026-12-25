@@ -39,7 +39,7 @@ Memory map of the `ingenic-t23` machine, SoC type `ingenic-t31`, with the `t23n`
 | 0x13030000 | 4 KiB | ingenic-t31-i2d | `unimplemented-device` | stub |  |
 | 0x13050000 | 64 KiB | ingenic-lcdc | `ingenic-lcdc` | register-accurate | t23n 46, t23dl 46 |
 | 0x13080000 | 4 KiB | ingenic-ipu | `ingenic-ipu` | register-accurate | t23n 77, t23dl 77 |
-| 0x13100000 | 1 MiB | ingenic-helix | `ingenic-helix` | modelled |  |
+| 0x13100000 | 1 MiB | ingenic-helix | `ingenic-helix` | register-accurate | t23n 182 |
 | 0x13200000 | 1 MiB | ingenic-xb1-vpu | `unimplemented-device` | stub |  |
 | 0x13200000 | 64 KiB | ingenic-ivdc | `ingenic-ivdc` | register-accurate | t23n 9, t23dl 49 |
 | 0x132f0000 | 64 KiB | ingenic-lzma #0 | `ingenic-lzma` | modelled |  |
@@ -86,7 +86,7 @@ Memory map of the `ingenic-t23` machine, SoC type `ingenic-t31`, with the `t23n`
 | 0xffffffffffffffff | 0x100 | generic-sdhci #0 | `generic-sdhci` | modelled |  |
 | 0xffffffffffffffff | 0x100 | generic-sdhci #1 | `generic-sdhci` | modelled |  |
 
-77 blocks: 4 helper region, 43 modelled, 23 register-accurate, 7 stub.
+77 blocks: 4 helper region, 42 modelled, 24 register-accurate, 7 stub.
 
 A block is listed with the span its device maps. A stub wholly covered by a model is not listed. A stub or a helper region has the lowest priority, so any block inside its span answers in its place. A census register counts for the smallest block that holds it; the Census column gives, per census part, how many registers of the table are in the block.
 
@@ -94,7 +94,7 @@ A block is listed with the span its device maps. A stub wholly covered by a mode
 
 | Part | Variant | Registers | In a block of this map |
 |---|---|---|---|
-| t23n | t23n | 527 | 507 |
+| t23n | t23n | 709 | 689 |
 | t23dl | t23dl | 565 | 545 |
 
 The registers are counted against the reference variant's map, so a part of another variant may have some outside it.
