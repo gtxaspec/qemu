@@ -1341,6 +1341,10 @@ static void isp_ldc_job(QTestState *qts, uint32_t base, uint32_t type)
     qtest_writel(qts, base + 0x30, 1);
     qtest_writel(qts, base + 0x20, 0xffffffff);
     qtest_writel(qts, base + 0x24, 1);
+    /* Not done at once: the driver sets its completion up after the start */
+    g_assert_cmphex(qtest_readl(qts, base + 0x80), ==, 0);
+    g_assert_false(qtest_get_irq(qts, T32_LDC_IRQ));
+    qtest_clock_step(qts, 1000000);
 }
 
 /* A table whose nodes take the input dx / 16 pixel to their right */
@@ -1409,6 +1413,7 @@ static void test_isp_ldc(const void *data)
     qtest_writel(qts, base + 0x40, 0);
     qtest_writel(qts, base + 0x70, 16);
     qtest_writel(qts, base + 0x24, 1);
+    qtest_clock_step(qts, 1000000);
     g_assert_cmphex(qtest_readl(qts, base + 0x80), ==, 1);
     qtest_memread(qts, DST, out, TLEN);
     for (int y = 0; y < TH / 2; y++) {

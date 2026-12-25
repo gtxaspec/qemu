@@ -16,6 +16,7 @@
 
 typedef struct IngenicIspLdc {
     uint32_t regs[INGENIC_ISP_LDC_SIZE / 4];
+    uint32_t job;       /* the status a job under way will end with */
 } IngenicIspLdc;
 
 extern const VMStateDescription vmstate_ingenic_isp_ldc;
@@ -26,5 +27,9 @@ uint32_t ingenic_isp_ldc_read(IngenicIspLdc *l, hwaddr reg);
 /* A write; returns true when the interrupt's level may have changed */
 bool ingenic_isp_ldc_write(IngenicIspLdc *l, hwaddr reg, uint32_t v);
 bool ingenic_isp_ldc_irq(const IngenicIspLdc *l);
+
+/* How long the job just started takes, and its end */
+int64_t ingenic_isp_ldc_job_ns(const IngenicIspLdc *l);
+void ingenic_isp_ldc_done(IngenicIspLdc *l);
 
 #endif /* HW_MISC_INGENIC_ISP_LDC_H */

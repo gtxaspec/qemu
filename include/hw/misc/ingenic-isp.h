@@ -309,6 +309,7 @@ struct IngenicIspState {
     uint8_t ram_new;                    /* filled, their flags yet to rise */
     bool hldc_stalled;                  /* logged */
     IngenicIspLdc ldc;                  /* T33, T32 Pro */
+    QEMUTimer *ldc_timer;               /* the end of its job */
     IngenicLdcState *ldc_eng;           /* T32: the engine beside it */
     IngenicIspLdcPic ldc_pic;           /* the last frame it corrected */
     IngenicT30NcuState *ncu;            /* T30: the noise reducer before it */

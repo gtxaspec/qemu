@@ -31,9 +31,14 @@
  * buffer does (see ingenic-ldc.c) is not carried over. Both parts' drivers
  * program the same words in the same order and handle the interrupt alike.
  *
- * Not modelled: online jobs (the ISP's own frames; type 1 always is one),
- * the register lists tx-isp also programs the block through, and the
- * time a job takes.
+ * A job takes time: the driver starts it and only then sets up what the
+ * interrupt completes, so one that ended at once would leave it waiting for
+ * its 10 s timeout. The output is written at the start and the status comes
+ * at a pixel of output each 300 MHz clock, a pace of the model's own (the
+ * T30's engine takes about as long).
+ *
+ * Not modelled: online jobs (the ISP's own frames; type 1 always is one)
+ * and the register lists tx-isp also programs the block through.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -42,7 +47,9 @@
 
 #include "qemu/osdep.h"
 #include "qemu/bitops.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "hw/misc/ingenic-isp-ldc.h"
 #include "system/address-spaces.h"
@@ -60,6 +67,8 @@
 #define LDC_STATUS      0x80
 #define LDC_CLEAR       0x84
 #define LDC_MASK        0x88
+
+#define LDC_HZ          300000000
 
 #define ST_DONE         BIT(0)
 #define ST_ERROR        BIT(1)
@@ -302,7 +311,21 @@ static void ldc_run(IngenicIspLdc *l)
     if (!ok) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-isp-ldc: bad job\n");
     }
-    R(LDC_STATUS) |= ok ? ST_DONE : ST_ERROR;
+    l->job = ok ? ST_DONE : ST_ERROR;
+}
+
+int64_t ingenic_isp_ldc_job_ns(const IngenicIspLdc *l)
+{
+    uint32_t w = extract32(R(LDC_OUT_SIZE), 0, 16);
+    uint32_t h = extract32(R(LDC_OUT_SIZE), 16, 16);
+
+    return muldiv64((uint64_t)w * h, NANOSECONDS_PER_SECOND, LDC_HZ);
+}
+
+void ingenic_isp_ldc_done(IngenicIspLdc *l)
+{
+    R(LDC_STATUS) |= l->job;
+    l->job = 0;
 }
 
 void ingenic_isp_ldc_reset(IngenicIspLdc *l)
@@ -322,7 +345,7 @@ bool ingenic_isp_ldc_write(IngenicIspLdc *l, hwaddr reg, uint32_t v)
         if (v & 1) {
             ldc_run(l);
         }
-        return true;
+        return false;
     case LDC_STATUS:
         return false;
     case LDC_CLEAR:

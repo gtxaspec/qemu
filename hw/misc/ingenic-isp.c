@@ -12291,6 +12291,14 @@ static bool isp_cpu_ran(IngenicIspState *s)
     return true;
 }
 
+static void isp_ldc_timer(void *opaque)
+{
+    IngenicIspState *s = opaque;
+
+    ingenic_isp_ldc_done(&s->ldc);
+    qemu_set_irq(s->ldc_irq, ingenic_isp_ldc_irq(&s->ldc));
+}
+
 static void isp_dones_timer(void *opaque)
 {
     IngenicIspState *s = opaque;
@@ -16066,6 +16074,10 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
         if (ingenic_isp_ldc_write(&s->ldc, off - l->ldc, v)) {
             qemu_set_irq(s->ldc_irq, ingenic_isp_ldc_irq(&s->ldc));
         }
+        if (s->ldc.job && !timer_pending(s->ldc_timer)) {
+            timer_mod(s->ldc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      ingenic_isp_ldc_job_ns(&s->ldc));
+        }
         return;
     }
     if (isp_mdns_write(s, off, v)) {
@@ -16713,6 +16725,7 @@ static void ingenic_isp_reset_hold(Object *obj, ResetType type)
     s->hldc_stalled = false;
     s->keep_acc = 0;
     ingenic_isp_ldc_reset(&s->ldc);
+    timer_del(s->ldc_timer);
 }
 
 static void ingenic_isp_reset_exit(Object *obj, ResetType type)
@@ -16850,6 +16863,7 @@ static void ingenic_isp_init(Object *obj)
     s->step_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_step_timer, s);
     s->w32_in_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_raw32_in_timer, s);
     s->dones_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_dones_timer, s);
+    s->ldc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_ldc_timer, s);
     s->step = UINT32_MAX;
     s->start_at = -1;
     s->bh = aio_bh_new(iohandler_get_aio_context(), isp_due_bh, s);
@@ -16939,6 +16953,26 @@ static const VMStateDescription vmstate_ingenic_isp_ldc_sub = {
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(ldc, IngenicIspState, 1, vmstate_ingenic_isp_ldc,
                        IngenicIspLdc),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ingenic_isp_ldc_job_needed(void *opaque)
+{
+    IngenicIspState *s = opaque;
+
+    return s->ldc.job;
+}
+
+static const VMStateDescription vmstate_ingenic_isp_ldc_job = {
+    /* not "/ldc...": the loader would look for it inside that one */
+    .name = TYPE_INGENIC_ISP "/job-ldc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ingenic_isp_ldc_job_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ldc.job, IngenicIspState),
+        VMSTATE_TIMER_PTR(ldc_timer, IngenicIspState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -17664,6 +17698,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_ingenic_isp_hldc_sub,
         &vmstate_ingenic_isp_ldc_sub,
+        &vmstate_ingenic_isp_ldc_job,
         &vmstate_ingenic_isp_latch_sub,
         &vmstate_ingenic_isp_gate_sub,
         &vmstate_ingenic_isp_bus_sub,
