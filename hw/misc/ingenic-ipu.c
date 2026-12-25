@@ -17,9 +17,9 @@
  * only through the global alpha) and 16-bit (type 4: three 5-bit fields,
  * low first, in the order's colour bytes, alpha bit 15); RGB (type 1) and
  * types 5 to 7 draw nothing, nor does a PARA with bit 20 set. With bit 23
- * set the window is filled with the channel's IPU_OSD_CHn_BAK_ARGB as AYUV
- * (not through bit 25) and no picture is read: libimp's COVER; bit 23 is
- * from libimp's job, the vendor driver only passes PARA and BAK_ARGB on.
+ * set the window is filled with the channel's IPU_OSD_CHn_BAK_ARGB and no
+ * picture is read: libimp's COVER; bit 23 is from libimp's job, the vendor
+ * driver only passes PARA and BAK_ARGB on.
  * A pixel blends as (f * a + b * (255 - a) + 128) >> 8, alpha 0 and 255
  * exact, premultiplied as f + that of black; chroma blends each pixel's U
  * and V, then averages the 2x2 block as (sum + 2) >> 2.
@@ -32,7 +32,8 @@
  * Writing IPU_RUN to IPU_TRIGGER runs the job; IPU_STATUS bit 0 (OUT_END)
  * then reads set, and the interrupt is up while it is and IPU_GLB_CTRL
  * enables it. The driver clears OUT_END itself. All as a T31X does at
- * U-Boot, byte for byte; what PARA bits 21, 22 and 24 do is not modelled.
+ * U-Boot, byte for byte, the masks as a T40XP does; what PARA bits 21, 22
+ * and 24 do is not modelled.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -205,7 +206,6 @@ static void ipu_osd_blend(IngenicIpuState *s, uint32_t para, uint32_t ox,
                           uint32_t w, uint32_t h, uint8_t *py, uint8_t *pu,
                           uint8_t *pv, uint8_t *pa)
 {
-    int galpha = extract32(para, 3, 8);
     uint32_t outs = R(IPU_OUT_STRIDE) ? R(IPU_OUT_STRIDE) : w;
     uint32_t nvs = R(IPU_NV_OUT_STRIDE) ? R(IPU_NV_OUT_STRIDE) : w;
     bool prem = para & PARA_PREMULTIPLIED;
@@ -214,14 +214,6 @@ static void ipu_osd_blend(IngenicIpuState *s, uint32_t para, uint32_t ox,
     g_autofree uint8_t *work = g_malloc0((size_t)cw * 7);
     uint8_t *line = work, *out = line + cw, *bg = out + cw;
     uint8_t *fg = bg + cw, *fa = fg + cw, *mixed = fa + cw;
-
-    if (para & PARA_GLOBAL_ALPHA) {
-        memset(pa, galpha, (size_t)ow * oh);
-    } else if (para & PARA_ALPHA_X_GLOBAL) {
-        for (size_t i = 0; i < (size_t)ow * oh; i++) {
-            pa[i] = pa[i] * galpha >> 8;
-        }
-    }
 
     for (uint32_t j = 0; j < oh; j++) {
         hwaddr a = R(IPU_OUT_ADDR) + (hwaddr)(oy + j) * outs + ox;
@@ -386,58 +378,56 @@ static void ipu_osd(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
             }
         }
     }
+    if (para & PARA_GLOBAL_ALPHA) {
+        memset(pa, extract32(para, 3, 8), (size_t)ow * oh);
+    } else if (para & PARA_ALPHA_X_GLOBAL) {
+        for (size_t i = 0; i < (size_t)ow * oh; i++) {
+            pa[i] = pa[i] * extract32(para, 3, 8) >> 8;
+        }
+    }
     ipu_osd_blend(s, para, ox, oy, ow, oh, w, h, py, pu, pv, pa);
 }
 
 /*
- * Mask mode: the window filled with the channel's BAK_ARGB, read as AYUV in
- * the PARA's byte order, through the same alpha rules; nothing is read
+ * Mask mode: the window filled with the channel's BAK_ARGB, always A, Y, U and
+ * V from the top byte down and blended by that A alone. A T40XP and a T32LQ
+ * use neither the PARA's alpha and its bits 1 and 2 nor its byte order here.
+ * The type only says how many bytes of GS make a pixel; types 5 to 7, which
+ * libimp does not send, draw on a T40XP but never end on a T32LQ.
  */
 static void ipu_osd_mask(IngenicIpuState *s, int n, uint32_t w, uint32_t h)
 {
     uint32_t para = R(IPU_OSD_PARA(n));
     uint32_t bak = R(IPU_OSD_BAK_ARGB(n));
-    unsigned type = extract32(para, 11, 3);
     uint32_t gs = R(IPU_OSD_GS(n)), pos = R(IPU_OSD_POS(n));
     uint32_t ow = gs >> 16, oh = gs & 0xffff;
     uint32_t ox = pos >> 16, oy = pos & 0xffff;
     g_autofree uint8_t *p = NULL;
-    uint8_t c[4];
-    int at[4];
+    size_t len;
 
-    if (type == PIC_RGB || type > PIC_1555) {
-        return;
+    switch (extract32(para, 11, 3)) {
+    case PIC_NV12:
+    case PIC_NV21:
+        break;
+    case PIC_1555:
+        ow /= 2;
+        break;
+    default:
+        ow /= 4;
+        break;
     }
-    if (!ipu_argb_order(extract32(para, 14, 4), at)) {
-        qemu_log_mask(LOG_UNIMP, "ingenic-ipu: OSD byte order %u\n",
-                      extract32(para, 14, 4));
-        return;
-    }
-    ow /= type == PIC_ARGB ? 4 : type == PIC_1555 ? 2 : 1;
     ow = MIN(ow, ox < w ? w - ox : 0);
     oh = MIN(oh, oy < h ? h - oy : 0);
     if (!ow || !oh) {
         return;
     }
+    len = (size_t)ow * oh;
+    p = g_malloc(4 * len);
     for (int i = 0; i < 4; i++) {
-        c[i] = bak >> (24 - 8 * at[i]);
+        memset(p + i * len, extract32(bak, 24 - 8 * i, 8), len);
     }
-    p = g_malloc(4 * (size_t)ow * oh);
-    memset(p, c[0], (size_t)ow * oh);
-    memset(p + (size_t)ow * oh, c[1], (size_t)ow * oh);
-    memset(p + 2 * (size_t)ow * oh, c[2], (size_t)ow * oh);
-    memset(p + 3 * (size_t)ow * oh, c[3], (size_t)ow * oh);
-    /*
-     * With bit 2 (alpha x global) libimp sets the channel's alpha in both the
-     * PARA and BAK_ARGB's A; a T41LQ blends a/255 of the colour (0.51, 0.50,
-     * 0.51 for 0x7f and 0x80, not the 0.25 of their product), so the PARA's
-     * alpha alone counts.
-     */
-    if (para & PARA_ALPHA_X_GLOBAL) {
-        para |= PARA_GLOBAL_ALPHA;
-    }
-    ipu_osd_blend(s, para, ox, oy, ow, oh, w, h, p, p + (size_t)ow * oh,
-                  p + 2 * (size_t)ow * oh, p + 3 * (size_t)ow * oh);
+    ipu_osd_blend(s, para, ox, oy, ow, oh, w, h, p + len, p + 2 * len,
+                  p + 3 * len, p);
 }
 
 /* The HSV of a pixel: H in degrees, S and V out of 255 */

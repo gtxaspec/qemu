@@ -10,6 +10,10 @@
  * of type 4; the CSC command to NV21, ARGB and HSV, each plane one row
  * longer than the frame, read from past it.
  *
+ * libimp's COVER and jobs of several channels are checked against a T40XP's
+ * frames for the same jobs, sent through its driver over 48x32 frames of
+ * pseudo-random bytes.
+ *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -286,19 +290,21 @@ static uint8_t mixv(int bg, int fg, int a)
     return a == 255 ? fg : (fg * a + bg * (255 - a) + 128) >> 8;
 }
 
+typedef struct {
+    uint32_t para, bak;
+} Mask;
+
 /*
- * libimp's COVER job: PARA bit 23 with BAK_ARGB 0xff425af0 and no picture
- * fills the window with that AYUV colour; the frame outside it is untouched
+ * libimp's COVER job: PARA bit 23 and no picture fills the window with
+ * BAK_ARGB as AYUV, blended by its A; the frame outside it is untouched
  */
 static void test_mask(const void *data)
 {
-    uint32_t para = GPOINTER_TO_UINT(data);
+    const Mask *m = data;
     QTestState *qts = qtest_init("-machine ingenic-t31");
     uint8_t mem[1024], want[1024], got[1024];
     size_t n = frame(mem, 8);
-    int a = para & 6 ? (para >> 3) & 0xff : 255;
-    /* libimp's T41 job: bit 2, the alpha in the PARA and in BAK_ARGB's A */
-    uint32_t bak = (para & 6) == 4 ? (uint32_t)a << 24 | 0x425af0 : 0xff425af0;
+    int a = m->bak >> 24;
 
     memcpy(want, mem, n + 256);
     for (unsigned y = 2; y < 6; y++) {
@@ -332,8 +338,8 @@ static void test_mask(const void *data)
     w32(qts, IPU_OSD_Y_STRIDE, 32);
     w32(qts, IPU_OSD_GS, 32 << 16 | 4);
     w32(qts, IPU_OSD_POS, 8 << 16 | 2);
-    w32(qts, IPU_OSD_BAK, bak);
-    w32(qts, IPU_OSD_PARA, para);
+    w32(qts, IPU_OSD_BAK, m->bak);
+    w32(qts, IPU_OSD_PARA, m->para);
     w32(qts, IPU_STATUS, 0);
     w32(qts, IPU_TRIGGER, 1);
     g_assert_cmphex(qtest_readl(qts, IPU + IPU_STATUS) & 1, ==, 1);
@@ -366,8 +372,182 @@ static void test_mask_hidden(void)
     qtest_quit(qts);
 }
 
+#define JW              48
+#define JH              32
+#define JLEN            (JW * JH * 3 / 2)
+
+typedef struct {
+    uint32_t para, bak;
+    unsigned x, y, w, h;
+    uint32_t pic;               /* the seed of a 32-bit picture, 0 a cover */
+} Channel;
+
+static void noise(uint8_t *p, size_t n, uint32_t seed)
+{
+    for (size_t i = 0; i < n; i++) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        p[i] = seed >> 11;
+    }
+}
+
+/* One job on a frame of @seed's noise, the frame appended to @out */
+static void run_job(QTestState *qts, GByteArray *out, uint32_t seed,
+                    const Channel *ch, int channels)
+{
+    uint8_t buf[JLEN];
+
+    noise(buf, sizeof(buf), seed);
+    qtest_memwrite(qts, BG, buf, sizeof(buf));
+    w32(qts, IPU_TRIGGER, 2);
+    w32(qts, IPU_TRIGGER, 8);
+    w32(qts, IPU_IN_FM_GS, JW << 16 | JH);
+    w32(qts, IPU_CH_B_BAK, 0xffaa7733);
+    w32(qts, IPU_D_FMT, 2);
+    w32(qts, IPU_OUT_STRIDE, JW);
+    w32(qts, IPU_NV_OUT_STRIDE, JW);
+    w32(qts, IPU_Y_STRIDE, JW);
+    w32(qts, IPU_UV_STRIDE, JW << 16 | JW);
+    w32(qts, IPU_CH_BK_PARA, 2 << 11 | 1 << 18 | 1);
+    w32(qts, IPU_Y_ADDR, BG);
+    w32(qts, IPU_U_ADDR, BG + JW * JH);
+    w32(qts, IPU_OUT_ADDR, BG);
+    w32(qts, IPU_NV_OUT_ADDR, BG + JW * JH);
+    for (int i = 0; i < channels; i++, ch++) {
+        unsigned type = ch->para >> 11 & 7;
+        unsigned bpp = type == 4 ? 2 : type == 2 || type == 3 ? 1 : 4;
+        static const uint32_t rgb2yuv[6] = {
+            0x25a00133, 0x09700075, 0x1bf00128, 0x21000276, 0x67, 0x00800010,
+        };
+
+        w32(qts, IPU_OSD_Y_STRIDE + 16 * i, ch->w * bpp);
+        w32(qts, IPU_OSD_GS + 4 * i, ch->w * bpp << 16 | ch->h);
+        w32(qts, IPU_OSD_POS + 4 * i, ch->x << 16 | ch->y);
+        for (int k = 0; k < 6; k++) {
+            w32(qts, IPU_CSC(k) + 0x18 * i, rgb2yuv[k]);
+        }
+        w32(qts, IPU_OSD_BAK + 4 * i, ch->bak);
+        w32(qts, IPU_OSD_PARA + 4 * i, ch->para);
+        w32(qts, IPU_OSD_Y_ADDR + 16 * i, ch->pic ? OSD : 0);
+        if (bpp == 1) {
+            w32(qts, IPU_OSD_UV_ADDR + 16 * i, OSD + ch->w * ch->h);
+            w32(qts, IPU_OSD_UV_STRIDE + 16 * i, ch->w);
+        }
+        if (ch->pic) {
+            size_t len = ch->w * ch->h * 4;
+            g_autofree uint8_t *pic = g_malloc(len);
+
+            noise(pic, len, ch->pic);
+            qtest_memwrite(qts, OSD, pic, len);
+        }
+    }
+    w32(qts, IPU_STATUS, 0);
+    w32(qts, IPU_REG_CTRL, 0xffffffff);
+    w32(qts, IPU_TRIGGER, 1);
+    g_assert_cmphex(qtest_readl(qts, IPU + IPU_STATUS) & 1, ==, 1);
+    qtest_memread(qts, BG, buf, sizeof(buf));
+    g_byte_array_append(out, buf, sizeof(buf));
+}
+
+/* BAK_ARGB's A is the alpha, whatever the PARA's and its bits 1 and 2 are */
+static void jobs_alpha(QTestState *qts, GByteArray *out)
+{
+    static const uint8_t pa[] = { 0, 0x40, 0xff };
+    static const uint8_t ba[] = { 0, 1, 0x90, 0xff };
+    uint32_t seed = 1;
+
+    for (unsigned bits = 0; bits < 8; bits += 2) {
+        for (int i = 0; i < ARRAY_SIZE(pa); i++) {
+            for (int j = 0; j < ARRAY_SIZE(ba); j++) {
+                Channel ch = { 0x02800001 | bits | pa[i] << 3,
+                               (uint32_t)ba[j] << 24 | 0x36c8e1,
+                               5, 3, 17, 9 };
+
+                run_job(qts, out, seed++, &ch, 1);
+            }
+        }
+    }
+}
+
+/* Odd edges, the frame's corners, a window of one pixel, the whole frame */
+static void jobs_shape(QTestState *qts, GByteArray *out)
+{
+    static const uint8_t win[][4] = {
+        { 0, 0, 1, 1 }, { 47, 31, 1, 1 }, { 0, 0, 48, 32 }, { 1, 1, 46, 30 },
+        { 3, 5, 7, 9 }, { 41, 21, 7, 11 }, { 0, 31, 48, 1 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(win); i++) {
+        Channel ch = { 0x028003fd, 0x7f803622,
+                       win[i][0], win[i][1], win[i][2], win[i][3] };
+
+        run_job(qts, out, 1 + i, &ch, 1);
+    }
+}
+
+/* The byte order does not matter, the type only for the window's width */
+static void jobs_form(QTestState *qts, GByteArray *out)
+{
+    for (unsigned i = 0; i < 24; i++) {
+        Channel ch = { 0x028007fd | (i < 16 ? i << 14 : (i - 16) << 11),
+                       0x9036c8e1, 5, 3, 17, 9 };
+
+        run_job(qts, out, 1 + i, &ch, 1);
+    }
+}
+
+/* Four covers in one job, each over the ones before it */
+static void jobs_overlap(QTestState *qts, GByteArray *out)
+{
+    static const Channel ch[] = {
+        { 0x028007fd, 0xff425af0, 0, 0, 20, 20 },
+        { 0x02800405, 0x80803622, 10, 7, 21, 13 },
+        { 0x02800645, 0xc819f06e, 3, 15, 30, 9 },
+        { 0x0280019d, 0x33db8080, 25, 1, 23, 31 },
+    };
+
+    run_job(qts, out, 1, ch, ARRAY_SIZE(ch));
+}
+
+typedef struct {
+    const char *name;
+    void (*jobs)(QTestState *qts, GByteArray *out);
+    uint32_t crc;               /* of a T40XP's frames, in order */
+} JobSet;
+
+static const JobSet job_sets[] = {
+    { "t40-mask-alpha", jobs_alpha, 0xbd9a029f },
+    { "t40-mask-shape", jobs_shape, 0x0e170e98 },
+    { "t40-mask-form", jobs_form, 0xaa98176d },
+    { "t40-mask-overlap", jobs_overlap, 0xa2ef2e49 },
+};
+
+static void test_jobs(const void *data)
+{
+    const JobSet *set = data;
+    QTestState *qts = qtest_init("-machine ingenic-t40");
+    g_autoptr(GByteArray) out = g_byte_array_new();
+
+    set->jobs(qts, out);
+    g_assert_cmphex(crc32_le(out->data, out->len), ==, set->crc);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
+    /* libimp's jobs: opaque, half (T32, T41), T40 with gAlphaEn 0 */
+    static const struct {
+        const char *name;
+        Mask m;
+    } masks[] = {
+        { "ingenic-ipu/mask", { 0x028007f9, 0xff425af0 } },
+        { "ingenic-ipu/mask-t32-half", { 0x02800403, 0x80425af0 } },
+        { "ingenic-ipu/mask-t41-half", { 0x028003fd, 0x7f425af0 } },
+        { "ingenic-ipu/mask-t41-opaque", { 0x028007fd, 0xff425af0 } },
+        { "ingenic-ipu/mask-colour-alpha", { 0x028007fd, 0x80425af0 } },
+    };
+
     g_test_init(&argc, &argv, NULL);
 
     for (int i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -375,15 +555,14 @@ int main(int argc, char **argv)
                                                 cases[i].name);
         qtest_add_data_func(path, &cases[i], test_case);
     }
-    qtest_add_data_func("ingenic-ipu/mask", GUINT_TO_POINTER(0x028007f9),
-                        test_mask);
-    qtest_add_data_func("ingenic-ipu/mask-global80",
-                        GUINT_TO_POINTER(0x02800403), test_mask);
-    /* T41LQ silicon: 0x7f blends 0.50, not 0.25 */
-    qtest_add_data_func("ingenic-ipu/mask-t41-half",
-                        GUINT_TO_POINTER(0x028003fd), test_mask);
-    qtest_add_data_func("ingenic-ipu/mask-t41-opaque",
-                        GUINT_TO_POINTER(0x028007fd), test_mask);
+    for (int i = 0; i < ARRAY_SIZE(masks); i++) {
+        qtest_add_data_func(masks[i].name, &masks[i].m, test_mask);
+    }
     qtest_add_func("ingenic-ipu/mask-bit20", test_mask_hidden);
+    for (int i = 0; i < ARRAY_SIZE(job_sets); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic-ipu/%s",
+                                                job_sets[i].name);
+        qtest_add_data_func(path, &job_sets[i], test_jobs);
+    }
     return g_test_run();
 }
