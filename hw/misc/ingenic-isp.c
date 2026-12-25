@@ -1741,7 +1741,7 @@ struct IngenicIspLayout {
     bool mdma_fifo;                 /* it takes its buffers from queues */
     hwaddr vic_hold;                /* bit 6 holds its frames from the ISP */
     hwaddr raw_dma;                 /* the raw WDMA, the RDMA 0x1000 on */
-    hwaddr ydns, bcsh;              /* T32: these stages, see isp_ydns() */
+    hwaddr ydns, bcsh, ysp;         /* T32: these stages, see isp_ydns() */
     hwaddr raw32;                   /* T32, T33: their raw WDMA and RDMA */
     const IngenicIspResetVal *raw32_reset;  /* their reset values */
     unsigned raw32_resets;
@@ -2407,6 +2407,7 @@ static const IngenicIspLayout ingenic_t32_isp_layout = {
     .mdns = &ingenic_t32_isp_mdns,
     .ydns = 0xe000,
     .bcsh = 0xf000,
+    .ysp = 0x11000,
     .reset = ingenic_t32_isp_reset,
     .resets = ARRAY_SIZE(ingenic_t32_isp_reset),
     .chan = &ingenic_t23_isp_chan_regs,
@@ -7613,12 +7614,16 @@ static bool isp_mdns_weights(IngenicIspState *s, const IngenicIspMdns *m,
  * correction (a T32LQ with an SC4336P multiplies the chroma by 2.7 and takes
  * 0.48 of Cb and 0.43 of Cr off the Y), made for the pale colours that the
  * raw stages before it put out. The model has none of those (CCM, gamma) and
- * its scene is a finished picture, which it would oversaturate. The other
+ * its scene is a finished picture, which it would oversaturate.
+ *
+ * YSP, the sharpening, only there as well: see isp_t32_ysp(). The scene is
+ * drawn sharp, so it has nothing for the stage to bring back. The other
  * stages are not modelled and pass the picture on.
  */
 #define ISP_TOP_BYPASS      0x40
 #define T32_BYPASS_YDNS     BIT(12)
 #define T32_BYPASS_BCSH     BIT(13)
+#define T32_BYPASS_YSP      BIT(15)
 
 typedef struct IspYdns {
     uint32_t w, h;
@@ -13040,6 +13045,301 @@ static void isp_t32_bcsh(IngenicIspState *s, uint8_t *y, uint8_t *uv,
 }
 
 /*
+ * The T32's YSP on the @w x @h luma in @y (see isp_ydns() for where it is and
+ * is not applied), from the registers a T32LQ runs: on 294912 samples of
+ * noise, cells, stripes and edges at its own settings 99.98 % came out the
+ * same and the others one level off, and 99.9 % at settings like those of the
+ * sensor tunings. All sums run over the 5 x 5 around the sample c.
+ *
+ * - Path 1 is a guided filter: for each of the nine 3 x 3 windows c is in,
+ *   with s its sum and S = sum |9 p - s| / 16, (9 c - s) S / (S + n), added
+ *   up. n is the noise level (+0x1d0, its reciprocal in 8192ths at +0x1e0);
+ *   the ratio of S and n is taken in quarters.
+ *
+ * - Path 2 is what a line through c has over the mean: a blend of the four
+ *   lines (down, across and the diagonals) of three samples, or of five past
+ *   the edge measure in +0x1ac bits 16:8. The curves of +0x22c to +0x240
+ *   give the shares, all read at 144.
+ *
+ * - Each path goes by a curve of the mean deviation from the mean, path 1 by
+ *   +0x108's (1023 is all of it) and path 2 by +0xc8's: 32 values a
+ *   quarter level apart.
+ *
+ * - The edge measure E adds up how far the sums of the outer columns are off
+ *   the middle one's and the same for the rows. Past +0x1bc bits 24:16 path 2
+ *   takes over by +0x1ac bits 2:0.
+ *
+ * - The sum goes by the gain of its sign (rises, dips) from +0x154 and +0x164
+ *   where the mean deviation is over +0x84 bits 8:1 in 32nds, else +0x174 and
+ *   +0x184, doubled +0x84 bits 25:24 times, by the curve of the mean from
+ *   +0x188, and by a share w in 64ths: 64 less +0x64's byte, plus a quarter of
+ *   +0x60's less E times its lopsidedness.
+ *
+ * - The output is held to 0 to 255, and what goes over the largest (under the
+ *   least) sample of the 5 x 5 by more than +0x1f4's byte keeps +0x1f8's share
+ *   in 64ths.
+ *
+ * The tables by block age (+0x148 on, +0x1b0 on, +0x1c4 on) are read at their
+ * last entry, as a T32LQ does for a picture put in behind the reducer. Not
+ * known, and then the picture passes as it is: values that no tuning seen has
+ * in +0x84 bits 23:12, +0x98, +0xc0, +0xc4 and +0x1a8. Assumed: the picture's
+ * edges repeat outwards.
+ */
+typedef struct IspYsp {
+    uint32_t gain[2][2];            /* rises and dips, by class */
+    uint32_t cut[2], add[2], room[2], keep[2];
+    uint32_t deviation, noise, recip, start, limit, shift, five, fade;
+    uint32_t sv, sd, sd1;           /* path 2's shares, in 256ths */
+    uint16_t act[2][33];            /* path 1's and path 2's */
+    uint8_t luma[33];
+    bool capped, faded, full1, full2;
+} IspYsp;
+
+/* A curve of seven nodes 32 apart, from 0 to 255, at 144 */
+static uint32_t isp_ysp_share(uint32_t lo, uint32_t hi)
+{
+    uint32_t a = lo >> 24, b = hi & 0xff;
+
+    return (a * 16 + b * 16 + 16) >> 5;
+}
+
+static bool isp_ysp_setup(IngenicIspState *s, IspYsp *p)
+{
+    hwaddr b = isp_layout(s)->ysp;
+    uint32_t v = R(b + 0x84);
+    bool known = extract32(v, 12, 12) == 0xfff &&
+                 (R(b + 0x98) & 0xffff) == 0xffff && !R(b + 0xc0) &&
+                 !R(b + 0xc4) && (R(b + 0x1a8) & 0xff) == 0xff;
+
+    if (!known) {
+        qemu_log_mask(LOG_UNIMP, "ingenic-isp: YSP settings not modelled\n");
+        return false;
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        p->gain[0][i] = extract32(R(b + 0x174 + i * 0x10), 16, 10);
+        p->gain[1][i] = extract32(R(b + 0x154 + i * 0x10), 16, 10);
+        p->gain[0][i] <<= extract32(v, 24, 2);
+        p->gain[1][i] <<= extract32(v, 24, 2);
+        p->cut[i] = extract32(R(b + 0x64), i * 8, 7);
+        p->add[i] = extract32(R(b + 0x60), i * 8, 8);
+        p->room[i] = extract32(R(b + 0x1f4), i * 16, 8);
+        p->keep[i] = extract32(R(b + 0x1f8), i * 16, 7);
+    }
+    p->capped = extract32(R(b + 0x64), 16, 2) == 3;
+    p->faded = extract32(R(b + 0x5c), 6, 2) == 3;
+    p->fade = 12 + extract32(R(b + 0x5c), 4, 2);
+    p->deviation = extract32(v, 1, 8) * 25;
+    p->noise = R(b + 0x1d0) & 0xffff;
+    p->recip = R(b + 0x1e0) & 0x3fff;
+    p->start = extract32(R(b + 0x1bc), 16, 9);
+    p->shift = extract32(R(b + 0x1ac), 0, 3);
+    p->five = extract32(R(b + 0x1ac), 8, 9);
+    p->sv = isp_ysp_share(R(b + 0x22c), R(b + 0x230));
+    p->sd1 = isp_ysp_share(R(b + 0x234), R(b + 0x238));
+    p->sd = isp_ysp_share(R(b + 0x23c), R(b + 0x240));
+    for (unsigned i = 0; i < 32; i++) {
+        p->act[0][i] = extract32(R(b + 0x108 + i / 2 * 4), i % 2 * 16, 10);
+        p->act[1][i] = extract32(R(b + 0xc8 + i / 2 * 4), i % 2 * 16, 10);
+        p->luma[i] = extract32(R(b + 0x188 + i / 4 * 4), i % 4 * 8, 7);
+    }
+    p->act[0][32] = p->act[0][31];
+    p->act[1][32] = p->act[1][31];
+    p->luma[32] = p->luma[31];
+    v = R(b + 0x244);
+    p->full1 = v & 1;
+    p->full2 = v & 2;
+    return true;
+}
+
+/* S / (S + n) in 256ths */
+static uint32_t isp_ysp_ratio(const IspYsp *p, uint32_t dev)
+{
+    uint32_t a = 4, b = 4;
+
+    if (!dev) {
+        return 0;
+    }
+    if (dev >= p->noise) {
+        a = (dev * p->recip + 1024) >> 11;
+    } else {
+        b = (8 * p->noise + dev) / (2 * dev);
+    }
+    return (512 * a + a + b) / (2 * (a + b));
+}
+
+/* The curve @v at the 5 x 5's summed deviation @dev */
+static uint32_t isp_ysp_act(const uint16_t *v, uint32_t dev)
+{
+    uint32_t x = MIN(dev * 41 >> 4, 32 * 16 - 1), i = x >> 4;
+
+    return (v[i] * 16 + (v[i + 1] - v[i]) * (int32_t)(x & 15)) >> 4;
+}
+
+/* Path 2 at @c, of lines @l apart, in 4 / 81 */
+static int32_t isp_ysp_line(const IspYsp *p, const uint8_t *c, ptrdiff_t l,
+                            int32_t mean, bool five)
+{
+    const ptrdiff_t dir[4] = { l, 1, l + 1, l - 1 };
+    uint32_t t[4], hv, d;
+
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t three = c[-dir[i]] + c[0] + c[dir[i]];
+
+        t[i] = five ? (c[-2 * dir[i]] + 2 * three + c[2 * dir[i]] + 4) >> 3
+                    : (three * 171 + 256) >> 9;
+    }
+    hv = (t[0] * p->sv + t[1] * (256 - p->sv) + 128) >> 8;
+    d = (t[2] * p->sd1 + t[3] * (256 - p->sd1) + 128) >> 8;
+    return (int32_t)((d * p->sd + hv * (256 - p->sd) + 128) >> 8) - mean;
+}
+
+/* The sample at @c, of lines @l apart, whose path 1 adds up to @one */
+static uint8_t isp_ysp_sample(const IspYsp *p, const uint8_t *c, ptrdiff_t l,
+                              int32_t one)
+{
+    uint32_t col[5] = { 0 }, row[5] = { 0 }, side[4], sum = 0, dev = 0;
+    uint32_t lo = 255, hi = 0, edge, lop, over, mean, gain, amp, t;
+    int32_t j;
+    bool dip;
+
+    for (int i = -2; i <= 2; i++) {
+        for (int k = -2; k <= 2; k++) {
+            uint32_t v = c[i * l + k];
+
+            row[i + 2] += v;
+            col[k + 2] += v;
+            lo = MIN(lo, v);
+            hi = MAX(hi, v);
+        }
+        sum += row[i + 2];
+    }
+    mean = (sum * 41 + 512) >> 10;
+    for (int i = -2; i <= 2; i++) {
+        for (int k = -2; k <= 2; k++) {
+            dev += abs((int32_t)c[i * l + k] - (int32_t)mean);
+        }
+    }
+#define YSP_OFF(a, i)       abs((int32_t)(a)[i] - (int32_t)(a)[2])
+    side[0] = YSP_OFF(col, 0) + YSP_OFF(col, 1);
+    side[1] = YSP_OFF(col, 3) + YSP_OFF(col, 4);
+    side[2] = YSP_OFF(row, 0) + YSP_OFF(row, 1);
+    side[3] = YSP_OFF(row, 3) + YSP_OFF(row, 4);
+#undef YSP_OFF
+    edge = MIN((side[0] + side[1] + side[2] + side[3]) >> 1, 511);
+    lop = side[0] + side[1] >= side[2] + side[3]
+          ? abs((int32_t)side[0] - (int32_t)side[1])
+          : abs((int32_t)side[2] - (int32_t)side[3]);
+
+    amp = (abs(one) + 512) >> 10;
+    t = isp_ysp_act(p->act[0], dev);
+    if (t < 1023) {
+        amp = (amp * t + 512) >> 10;
+    }
+    if (!p->full1) {
+        amp = (amp * 63 + 32) >> 6;
+    }
+    j = one < 0 ? -(int32_t)amp : amp;
+    over = edge > p->start ? (edge - p->start) << p->shift >> 7 : 0;
+    if (over) {
+        int32_t two = isp_ysp_line(p, c, l, mean, edge > p->five);
+
+        over = MIN(over, 256);
+        amp = (81 * abs(two) * isp_ysp_act(p->act[1], dev) + 2048) >> 12;
+        j = j * (int32_t)(256 - over) +
+            (two < 0 ? -(int32_t)amp : (int32_t)amp) * (int32_t)over;
+        amp = (abs(j) + 128) >> 8;
+    }
+    dip = j < 0;
+
+    /* the curve's 127 is all of it */
+    t = p->luma[mean >> 3] * 8 +
+        (p->luma[(mean >> 3) + 1] - p->luma[mean >> 3]) * (mean & 7);
+    t >>= 3;
+    gain = p->gain[dev * 32 > p->deviation][dip];
+    gain = (gain * (t + (t == 127)) + 64) >> 7;
+    t = 64;
+    if (p->capped) {
+        uint32_t cut = edge * lop >> p->fade;
+
+        t -= MIN(p->cut[dip], 64);
+        if (p->faded && p->add[dip] > cut) {
+            t += (p->add[dip] - cut) >> 2;
+        }
+        t = MIN(t, 64);
+    }
+    gain = p->full2 ? (gain * t + 32) >> 6 : (gain * t * 7 + 256) >> 9;
+    amp = (amp * gain + 512) >> 10;
+
+    amp = MIN(amp, dip ? *c : 255 - *c);
+    t = p->room[dip] + (dip ? *c - lo : hi - *c);
+    if (amp > t) {
+        amp = t + (((amp - t) * p->keep[dip] + 32) >> 6);
+    }
+    return dip ? MAX((int32_t)(*c - amp), 0) : MIN(*c + amp, 255);
+}
+
+static void isp_t32_ysp(IngenicIspState *s, uint8_t *y, uint32_t w,
+                        uint32_t h)
+{
+    size_t l = w + 4;               /* two samples more all round */
+    g_autofree uint8_t *in = NULL;
+    g_autofree uint32_t *sum = NULL, *ratio = NULL;
+    IspYsp p;
+
+    if (!isp_ysp_setup(s, &p)) {
+        return;
+    }
+    in = g_malloc(l * (h + 4));
+    for (uint32_t i = 0; i < h + 4; i++) {
+        const uint8_t *r = y + (size_t)MIN(MAX(i, 2) - 2, h - 1) * w;
+        uint8_t *o = in + i * l;
+
+        memcpy(o + 2, r, w);
+        o[0] = o[1] = r[0];
+        o[w + 2] = o[w + 3] = r[w - 1];
+    }
+
+    /* each 3 x 3 window's sum and ratio, three rows of them at a time */
+    sum = g_new0(uint32_t, l * 3);
+    ratio = g_new0(uint32_t, l * 3);
+    for (uint32_t i = 1; i < h + 3; i++) {
+        uint32_t *ws = sum + i % 3 * l, *wr = ratio + i % 3 * l;
+        const uint8_t *c = in + i * l;
+
+        for (uint32_t x = 1; x < w + 3; x++) {
+            uint32_t t = 0, dev = 0;
+
+            for (int k = -1; k <= 1; k++) {
+                t += c[k * (ptrdiff_t)l + x - 1] + c[k * (ptrdiff_t)l + x] +
+                     c[k * (ptrdiff_t)l + x + 1];
+            }
+            for (int k = -1; k <= 1; k++) {
+                for (int m = -1; m <= 1; m++) {
+                    dev += abs(9 * c[k * (ptrdiff_t)l + x + m] - (int32_t)t);
+                }
+            }
+            ws[x] = t;
+            wr[x] = isp_ysp_ratio(&p, (dev + 8) >> 4);
+        }
+        if (i < 3) {
+            continue;
+        }
+        for (uint32_t x = 2; x < w + 2; x++) {
+            const uint8_t *q = in + (i - 1) * l + x;
+            int32_t one = 0;
+
+            for (size_t k = x - 1; k <= x + 1; k++) {
+                for (unsigned m = 0; m < 3; m++) {
+                    one += (9 * *q - (int32_t)sum[m * l + k]) *
+                           (int32_t)ratio[m * l + k];
+                }
+            }
+            y[(size_t)(i - 3) * w + x - 2] = isp_ysp_sample(&p, q, l, one);
+        }
+    }
+}
+
+/*
  * The RDMA's NV12 frame, in at module @inj, through the stages the model has
  * and out by the WDMA where that takes a module behind it: the Y at +0x104c
  * (its lines +0x1054 bits 15:0 apart), the Cb and Cr at +0x1050 (+0x1058),
@@ -13088,6 +13388,9 @@ static void isp_raw32_nv12(IngenicIspState *s, unsigned inj)
         }
         if (l->bcsh && inj <= 40 && tap >= 40 && !(top & T32_BYPASS_BCSH)) {
             isp_t32_bcsh(s, pic, pic + n, w, h);
+        }
+        if (l->ysp && inj <= 49 && tap >= 49 && !(top & T32_BYPASS_YSP)) {
+            isp_t32_ysp(s, pic, w, h);
         }
         if (!extract32(ctl, 24, 1)) {
             for (size_t i = n; i < n * 3 / 2; i += 2) {

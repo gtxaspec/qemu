@@ -3,7 +3,7 @@
  *
  * NV12 pictures put in by the raw RDMA behind the reducer and taken by the
  * raw WDMA behind each stage, against what a T32LQ made of the same ones.
- * The pictures are noise and blocks made here.
+ * The pictures are noise and blocks made here; the YSP's are in the data.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -25,6 +25,7 @@
 #define BYPASS          0x007ffe04      /* every stage passed by */
 #define YDNS            (1 << 12)
 #define BCSH            (1 << 13)
+#define YSP             (1 << 15)
 
 typedef struct T32Stage {
     const char *name;
@@ -35,6 +36,14 @@ typedef struct T32Stage {
     const char *y, *uv;
     unsigned corner;            /* 1: the picture's first, 2: its last */
 } T32Stage;
+
+typedef struct T32Ysp {
+    const char *name;
+    struct {
+        uint32_t off, val;
+    } regs[48];
+    const char *in, *out;       /* 36 x 12 and, of these, the middle 32 x 8 */
+} T32Ysp;
 
 #include "ingenic-isp-stage-data.inc"
 
@@ -108,9 +117,8 @@ static uint8_t *picture(unsigned n)
     return p;
 }
 
-static QTestState *start(unsigned pic, unsigned module)
+static QTestState *start_with(const uint8_t *p, unsigned module)
 {
-    g_autofree uint8_t *p = picture(pic);
     QTestState *qts = qtest_init("-machine ingenic-t32 -device image-sensor,"
                                  "model=sc4336p,bus=i2c0,fps=30");
 
@@ -134,6 +142,13 @@ static QTestState *start(unsigned pic, unsigned module)
     qtest_writel(qts, WDMA + 0x5c, OUT + W * H);
     qtest_writel(qts, WDMA + 0x64, 1);
     return qts;
+}
+
+static QTestState *start(unsigned pic, unsigned module)
+{
+    g_autofree uint8_t *p = picture(pic);
+
+    return start_with(p, module);
 }
 
 static void run(QTestState *qts)
@@ -175,6 +190,44 @@ static void test_stage(const void *data)
     run(qts);
     check(qts, OUT + at[t->corner][0], t->y, 8);
     check(qts, OUT + W * H + at[t->corner][1], t->uv, 4);
+    qtest_quit(qts);
+}
+
+/* The YSP on a patch of its own in flat grey */
+static void test_ysp(const void *data)
+{
+    const T32Ysp *t = data;
+    g_autofree uint8_t *p = g_malloc(W * H * 3 / 2), *got = NULL;
+    const uint32_t at = 420 * W + 640;
+    QTestState *qts;
+
+    memset(p, 128, W * H * 3 / 2);
+    for (unsigned i = 0; i < 36 * 12; i++) {
+        p[at - 2 * W - 2 + i / 36 * W + i % 36] =
+            g_ascii_xdigit_value(t->in[2 * i]) << 4 |
+            g_ascii_xdigit_value(t->in[2 * i + 1]);
+    }
+    qts = start_with(p, 38);
+    for (unsigned i = 0; i < ARRAY_SIZE(t32_ysp_regs); i++) {
+        qtest_writel(qts, ISP + 0x11040 + i * 4, t32_ysp_regs[i]);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(t->regs) && t->regs[i].off; i++) {
+        qtest_writel(qts, ISP + t->regs[i].off, t->regs[i].val);
+    }
+    qtest_writel(qts, ISP + 0x40, BYPASS & ~YSP);
+    run(qts);
+    check(qts, OUT + at, t->out, 8);
+    /* nothing to do in the flat, and none of the chroma's business */
+    got = g_malloc(W * H * 3 / 2);
+    qtest_bufread(qts, OUT, got, W * H * 3 / 2);
+    g_assert(!memcmp(got, p, 400 * W));
+    g_assert(!memcmp(got + 440 * W, p + 440 * W, W * H * 3 / 2 - 440 * W));
+
+    /* a setting that isn't modelled: the picture as it is */
+    qtest_writel(qts, ISP + 0x11098, 0x00000400);
+    run(qts);
+    qtest_bufread(qts, OUT, got, W * H * 3 / 2);
+    g_assert(!memcmp(got, p, W * H * 3 / 2));
     qtest_quit(qts);
 }
 
@@ -313,6 +366,12 @@ int main(int argc, char **argv)
                                                 t32_stages[i].name);
 
         qtest_add_data_func(path, &t32_stages[i], test_stage);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(t32_ysps); i++) {
+        g_autofree char *path = g_strdup_printf("ingenic-isp-stage/t32/ysp/%s",
+                                                t32_ysps[i].name);
+
+        qtest_add_data_func(path, &t32_ysps[i], test_ysp);
     }
     return g_test_run();
 }
