@@ -953,6 +953,12 @@ static void test_busy_el200(void)
     g_assert_cmphex(qtest_readl(qts, busy), ==, 0);
     /* the JPEG core's word reads 0 idle too */
     g_assert_cmphex(qtest_readl(qts, el200.base + 0x201c), ==, 0);
+    /*
+     * 0x840 counts the bursts written down: 19, a 32x32 block, 384 bytes of
+     * reconstruction by 256, less than 128 of stream
+     */
+    g_assert_cmphex(qtest_readl(qts, el200.base + 0x840), ==,
+                    (0x10000u - 21) << 16);
     qtest_quit(qts);
 }
 

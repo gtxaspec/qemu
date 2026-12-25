@@ -155,6 +155,7 @@ struct IngenicAvpuLayout {
     uint32_t busy_en_bit;
     unsigned cores;
     unsigned irq_stride;            /* interrupt bits per core */
+    hwaddr writes;                  /* counts the memory writes down */
     hwaddr axi, mirror;             /* the AXI identity; where the zone */
     unsigned axi_ver, mirror_words; /* shows the first entry, its words */
     size_t entry;                   /* bytes of a command list entry */
@@ -831,6 +832,30 @@ static void avpu_jpeg_done(IngenicAvpuState *s, IngenicAvpuJob *j)
 
 static bool avpu_due_cancel(IngenicAvpuState *s, unsigned core);
 
+/*
+ * The bursts a video job writes to memory, which the EL200's 0x840 counts
+ * down in its high half; it holds between jobs and wraps. MEASURED on a
+ * T41NQ, 240 jobs, twice, through libimp's YUV encoder, 256x128 to
+ * 1280x720, H.264 and H.265, I and P, QP 25 and 45, of flat, noisy and ramp
+ * pictures: the reconstruction in 256 bytes, one for each macroblock or
+ * 32x32 block, the stream in 128 bytes (to one burst) and 19 more. Reads do
+ * not count. Not checked on a camera's streams (2507 to 2515 for 640x360,
+ * their lengths not noted), nor for the JPEG core.
+ */
+static uint32_t avpu_writes(const IngenicAvpuJob *j)
+{
+    uint32_t block = j->pic.hevc ? 32 : 16, unit = j->pic.hevc ? 8 : 16;
+    uint32_t w = ROUND_UP(j->pic.width, unit);
+    uint32_t h = ROUND_UP(j->pic.height, unit);
+    uint32_t n = 19 + w * h * 3 / 2 / 256 +
+                 DIV_ROUND_UP(w, block) * DIV_ROUND_UP(h, block);
+
+    for (int k = 0; k < j->nsl; k++) {
+        n += avpu_kept(j, &j->sl[k]) / 128;
+    }
+    return n;
+}
+
 /* The job's results reach the guest and its interrupt rises */
 static void avpu_complete(IngenicAvpuJob *j)
 {
@@ -943,6 +968,9 @@ static void avpu_complete(IngenicAvpuJob *j)
                                 CL_STATUS * 4,
                                 MEMTXATTRS_UNSPECIFIED, st, sizeof(st));
         }
+    }
+    if (avpu_layout(s)->writes && j->ok) {
+        R(avpu_layout(s)->writes) -= avpu_writes(j) << 16;
     }
     s->job[j->core] = NULL;
     R(AVPU_INT) |= BIT(j->core * avpu_layout(s)->irq_stride);
@@ -2032,12 +2060,10 @@ static const IngenicAvpuLayout ingenic_avpu_el200 = {
     .cores = 2,
     .irq_stride = 2,
     /*
-     * Not modelled, as a T41NQ reads them: +0x840's high half counts down
-     * while core 0 codes and holds idle, by an amount that follows the
-     * job's work, not its time (jobs of one size fell 38049 to 38367 over
-     * 13.2 to 14.0 ms; a 640x360 job 2507 to 2515), likely the AXI
-     * block's transfers; +0x808 holds small codes only while it codes
+     * Not modelled, as a T41NQ reads it: +0x808 holds small codes only
+     * while a core codes
      */
+    .writes = 0x840,
     .axi = 0x800,
     .axi_ver = 3,
     .mirror = 0x40,
