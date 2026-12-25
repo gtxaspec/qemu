@@ -7687,6 +7687,13 @@ static uint32_t isp_ydns_weights(const IspYdns *p, uint32_t y, unsigned step,
     return end;
 }
 
+/* Whether row @y takes its weights from other blocks than row @y - @step */
+static bool isp_ydns_block_row(const IspYdns *p, uint32_t y, unsigned step)
+{
+    return p->age && isp_mdns_blk(p->gy, p->bsz, p->bh, y) !=
+                     isp_mdns_blk(p->gy, p->bsz, p->bh, y - step);
+}
+
 /* The rows above, at and below @y, the outer ones repeated */
 static void isp_ydns_rows(const IspYdns *p, uint32_t y, const uint8_t *r[3])
 {
@@ -7766,15 +7773,18 @@ static void isp_ydns_y_band(void *arg, unsigned i, unsigned n)
     unsigned sh = 4 - extract32(p->edge, 12, 2);
     unsigned lw = 3 + extract32(p->edge, 8, 2);
     int32_t thr = extract32(p->edge, 0, 8);
+    uint32_t y0 = p->h * i / n, x0 = 0, x1 = 0;
 
     /* 0xff: no edge is one */
     thr = thr == 0xff ? 0x4000 : thr;
     memset(e, 0, w * sizeof(*e));
-    for (uint32_t y = p->h * i / n; y < p->h * (i + 1) / n; y++) {
+    for (uint32_t y = y0; y < p->h * (i + 1) / n; y++) {
         const uint8_t *r[3];
         uint8_t *o = p->oy + (size_t)y * w;
-        uint32_t x0, x1 = isp_ydns_weights(p, y, 1, p->wt, wt, &x0);
 
+        if (y == y0 || isp_ydns_block_row(p, y, 1)) {
+            x1 = isp_ydns_weights(p, y, 1, p->wt, wt, &x0);
+        }
         isp_ydns_rows(p, y, r);
         if (x1 - x0 < w) {
             memcpy(o, r[1], w);
@@ -7900,10 +7910,10 @@ static void ISPK_OPT isp_ydns_along(const uint8_t *restrict c,
 static void isp_ydns_uv_band(void *arg, unsigned i, unsigned n)
 {
     const IspYdns *p = arg;
-    uint32_t w = p->w, ch = p->h / 2, y1 = ch * (i + 1) / n;
+    uint32_t w = p->w, ch = p->h / 2, y0 = ch * i / n, y1 = ch * (i + 1) / n;
     uint8_t *t = p->tmp + i * p->tmp_len, *wt = t + 8 * w;
 
-    for (uint32_t y = ch * i / n; y < y1; ) {
+    for (uint32_t y = y0; y < y1; ) {
         unsigned rows = MIN(8, y1 - y);
         size_t off = (size_t)y * w;
 
@@ -7911,7 +7921,9 @@ static void isp_ydns_uv_band(void *arg, unsigned i, unsigned n)
         for (unsigned r = 0; r < rows; r++, y++, off += w) {
             uint32_t x0;
 
-            isp_ydns_weights(p, y * 2, 2, p->wt_uv, wt, &x0);
+            if (y == y0 || isp_ydns_block_row(p, y * 2, 2)) {
+                isp_ydns_weights(p, y * 2, 2, p->wt_uv, wt, &x0);
+            }
             ISP_KERNEL(ydns_uv, p->uv + off, p->down + off,
                        t + (size_t)r * w, wt, p->ouv + off, w);
         }
