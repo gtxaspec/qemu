@@ -349,10 +349,50 @@ static void test_first(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * A T31's 0x110, which blocks 0x00c leaves out, in the order a T31X was
+ * written and read (register writes from user space, no driver loaded)
+ */
+static void test_blocks(const void *data)
+{
+    static const struct {
+        uint32_t off, val, shown;
+    } steps[] = {
+        { 0x00c, 0xb5740249, 0x80007522 }, { 0x01c, 0x00003f00, 0x80007522 },
+        { 0x01c, 0x00000008, 0x80007523 },
+        /* the start takes the upper half, which then holds */
+        { 0x800, 0x00000001, 0x92017523 }, { 0x00c, 0xb5741249, 0x92417523 },
+        { 0x00c, 0xb57c0249, 0x9201f523 }, { 0x00c, 0xb5740049, 0x92017523 },
+        { 0x00c, 0x80000000, 0x92010001 }, { 0x00c, 0x00000000, 0x20210000 },
+        { 0x00c, 0x00008000, 0x00290000 }, { 0x00c, 0x00002008, 0x80200001 },
+        { 0x00c, 0x00000028, 0xa0000001 }, { 0x00c, 0xb5740249, 0x92017523 },
+        { 0x010, 0x00001133, 0x92017573 }, { 0x010, 0x00002133, 0x9201752f },
+        { 0x010, 0x00004133, 0x920177a3 }, { 0x010, 0x00000133, 0x92017523 },
+        /* started again it follows, to the next 0 */
+        { 0x800, 0x00000001, 0x92017523 }, { 0x00c, 0xb5742249, 0x92217523 },
+        { 0x00c, 0xb5748249, 0x92097523 }, { 0x00c, 0xb5740241, 0x32217522 },
+        { 0x00c, 0x80ff1000, 0x2067f800 }, { 0x00c, 0xb5740249, 0x92017523 },
+        { 0x800, 0x00000000, 0x92017523 }, { 0x00c, 0xb5742249, 0x92017523 },
+    };
+    QTestState *qts = start(data);
+
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x110), ==, 0x80007000);
+    for (int i = 0; i < ARRAY_SIZE(steps); i++) {
+        g_test_message("step %d", i);
+        qtest_writel(qts, ISP + steps[i].off, steps[i].val);
+        g_assert_cmphex(qtest_readl(qts, ISP + 0x110), ==, steps[i].shown);
+    }
+    qtest_writel(qts, CPM_SRBC, SRBC_ISP_SR);
+    qtest_writel(qts, CPM_SRBC, 0);
+    g_assert_cmphex(qtest_readl(qts, ISP + 0x110), ==, 0x80007000);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_data_func("/ingenic-isp-gate/t31/first", &t31, test_first);
+    qtest_add_data_func("/ingenic-isp-gate/t31/blocks", &t31, test_blocks);
     qtest_add_data_func("/ingenic-isp-gate/t21/gate", &t21, test_gate);
     qtest_add_data_func("/ingenic-isp-gate/t23/gate", &t23, test_gate);
     qtest_add_data_func("/ingenic-isp-gate/t31/gate", &t31, test_gate);

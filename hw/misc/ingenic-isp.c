@@ -1703,6 +1703,7 @@ struct IngenicIspLayout {
     hwaddr first_frame, first_done; /* read 1 from the VIC's first frame */
                                     /* and the channels' first done after */
                                     /* a reset */
+    hwaddr blocks;                  /* shows what TOP_BYPASS leaves out */
     uint32_t start_us;              /* the core's frame start comes this */
                                     /* long after the VIC's bit; 0: with it */
     uint32_t end_stats;             /* statistics bits that come at the */
@@ -1946,7 +1947,7 @@ static const IngenicIspResetVal ingenic_t31_isp_reset[] = {
     { 0x000c8, 0x00400040 }, { 0x000cc, 0x00000100 },
     { 0x000d4, 0x0000000c }, { 0x000d8, 0x00ffffff },
     { 0x000e0, 0x00000100 }, { 0x000e4, 0x00400040 },
-    { 0x000f0, 0xff808000 }, { 0x00110, 0x80007000 },
+    { 0x000f0, 0xff808000 }, { 0x00110, 0x00700008 }, /* isp_blocks_read() */
     { 0x00114, 0x00777111 },
 };
 
@@ -2027,6 +2028,7 @@ static const IngenicIspLayout ingenic_t31_isp_layout = {
      * within about 0.1 ms of the driver taking it (what sets it there is
      * not shown: no ISP word the driver writes moves with it)
      */
+    .blocks = 0x110,
     .first_frame = 0x060,
     .first_done = 0x064,
     /*
@@ -15299,6 +15301,70 @@ static bool isp_idle_waits(IngenicIspState *s)
     return false;
 }
 
+/*
+ * A T31's 0x110 shows, bit by bit, which blocks the bypass register 0x00c
+ * leaves out. MEASURED on a T31X with no driver loaded, by turning each bit
+ * of 0x00c, 0x010 and 0x01c (763 writes, each as this rule has it). The
+ * lower half and bit 22 follow at once. The upper half and bit 0, with 0x00c
+ * bit 31 set, are those of the 0x00c the core's start (0x800 = 1) took;
+ * started again without a 0 between, they follow too. Streaming, two cameras
+ * read 0x92017523 and 0x92217523 for their 0x00c of 0xb5740249 and
+ * 0xb5742249. R(l->blocks) keeps the 0x00c taken, and in bit 31 whether they
+ * follow.
+ */
+#define BLOCKS_BYPASS       0x00c
+#define BLOCKS_010          0x010
+#define BLOCKS_01C          0x01c
+#define BLOCKS_START        0x800
+#define BLOCKS_FOLLOW       BIT(31)
+
+static uint32_t isp_blocks_read(IngenicIspState *s)
+{
+    static const uint8_t now[][2] = {       /* bit of 0x00c, of 0x110 */
+        { 12, 22 }, { 19, 15 }, { 20, 14 }, { 21, 13 }, { 22, 12 },
+        { 23, 11 }, { 24, 10 }, { 25, 7 }, { 26, 8 }, { 27, 4 }, { 28, 5 },
+        { 29, 1 }, { 30, 2 },
+    }, taken[][2] = {
+        { 3, 31 }, { 4, 30 }, { 5, 29 }, { 6, 28 }, { 7, 27 }, { 8, 26 },
+        { 9, 25 }, { 10, 24 }, { 11, 23 }, { 13, 21 }, { 14, 20 },
+        { 15, 19 }, { 16, 18 }, { 17, 17 }, { 18, 16 },
+    };
+    uint32_t top = R(BLOCKS_BYPASS), top10 = R(BLOCKS_010), v = 0;
+    uint32_t held = R(isp_layout(s)->blocks);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(now); i++) {
+        v |= extract32(top, now[i][0], 1) << now[i][1];
+    }
+    v |= (top10 & BIT(12) ? 7u << 4 : 0) | (top10 & BIT(13) ? 7u << 1 : 0) |
+         (top10 & BIT(14) ? 7u << 7 : 0);
+    if (!(top & BIT(31)) || held & BLOCKS_FOLLOW) {
+        held = top;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(taken); i++) {
+        v |= extract32(held, taken[i][0], 1) << taken[i][1];
+    }
+    if (held & BIT(3)) {
+        v |= extract32(R(BLOCKS_01C), 3, 1);
+    } else {
+        v |= BIT(21) | BIT(16) | (held & BIT(15) ? 0 : BIT(29));
+    }
+    return v;
+}
+
+/* True for a write to 0x110 itself, dropped (not tried on the part) */
+static bool isp_blocks_write(IngenicIspState *s, hwaddr off, uint32_t v)
+{
+    hwaddr blocks = isp_layout(s)->blocks;
+
+    if (off == BLOCKS_START && v & 1) {
+        R(blocks) = (R(BLOCKS_BYPASS) & ~BLOCKS_FOLLOW) |
+                    (R(BLOCKS_START) & 1 ? BLOCKS_FOLLOW : 0);
+    } else if (off == BLOCKS_START) {
+        R(blocks) &= ~BLOCKS_FOLLOW;
+    }
+    return off == blocks;
+}
+
 static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
 {
     const IngenicIspLayout *l = isp_layout(s);
@@ -15307,6 +15373,9 @@ static uint32_t isp_reg_read(IngenicIspState *s, hwaddr off)
     int vic;
     uint32_t v;
 
+    if (l->blocks && off == l->blocks) {
+        return isp_blocks_read(s);
+    }
     if (l->core_next && off == l->core_next) {
         return deposit32(R(off), 8, 4, isp_next_turn(s));
     }
@@ -16012,6 +16081,10 @@ static void isp_reg_write(IngenicIspState *s, hwaddr off, uint32_t v)
     char name[ISP_NAME_LEN];
     hwaddr reg;
     int vic;
+
+    if (l->blocks && isp_blocks_write(s, off, v)) {
+        return;
+    }
 
     if (l->next_set && off == l->next_set && !s->ready_at) {
         s->ready_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
