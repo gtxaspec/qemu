@@ -86,6 +86,7 @@ static void nds32_cpu_reset_hold(Object *obj, ResetType type)
     memset(env, 0, offsetof(CPUNDS32State, end_reset_fields));
     memset(env->sr, 0, sizeof(env->sr));
     env->swi_pend = false;
+    env->irq_latch = 0;
     memset(env->pri_at_level, 4, sizeof(env->pri_at_level));
 
     env->sr[SR_CPU_VER] = cpu->cpu_ver;
