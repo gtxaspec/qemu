@@ -195,6 +195,7 @@ struct AtbmHeraMachine {
     bool wire_cpu;
     bool flash_boot;
     bool rom_stopped;
+    bool resetting;             /* the devices are being reset */
 };
 
 static void atbm_hera_connect(AtbmHeraMachine *m, DeviceState *dev, int n,
@@ -434,6 +435,7 @@ static void atbm_hera_cpu_restart(AtbmHeraMachine *m)
 {
     uint32_t boot = 0;
 
+    m->rom_stopped = false;
     cpu_reset(m->cpu);
     address_space_read(&address_space_memory, SMU_BOOT_RST,
                        MEMTXATTRS_UNSPECIFIED, &boot, sizeof(boot));
@@ -450,7 +452,12 @@ static void atbm_hera_cpu_restart(AtbmHeraMachine *m)
 
 static void atbm_hera_restart_work(CPUState *cs, run_on_cpu_data data)
 {
-    atbm_hera_cpu_restart(data.host_ptr);
+    AtbmHeraMachine *m = data.host_ptr;
+
+    atbm_hera_cpu_restart(m);
+    if (m->held) {
+        cpu_pause(cs);
+    }
 }
 
 /*
@@ -464,20 +471,34 @@ static void atbm_hera_restart_later(AtbmHeraMachine *m)
     async_run_on_cpu(m->cpu, atbm_hera_restart_work, RUN_ON_CPU_HOST_PTR(m));
 }
 
-static void atbm_hera_cpu_reset(void *opaque)
+/*
+ * A system reset resumes every core: one that is held,
+ * or that the ROM refused to boot, is stopped again before it runs
+ */
+static void atbm_hera_keep_stopped(AtbmHeraMachine *m)
 {
-    AtbmHeraMachine *m = opaque;
+    if (m->held || m->rom_stopped) {
+        atbm_hera_restart_later(m);
+    }
+}
+
+/*
+ * A system reset restarts the core here, after the devices: it reads what
+ * they reset (BOOT_RST, the flash). The chip's own holds (CPU_CTRL, HIF,
+ * sleep) go with the devices' reset; the camera SoC's is on its line and
+ * stays.
+ */
+static void atbm_hera_machine_reset(MachineState *machine, ResetType type)
+{
+    AtbmHeraMachine *m = ATBM_HERA_MACHINE(machine);
+
+    m->resetting = true;
+    qemu_devices_reset(type);
+    m->resetting = false;
 
     if (m->cpu) {
-        if (m->rom_stopped) {
-            m->rom_stopped = false;
-            cpu_resume(m->cpu);
-        }
-        if (m->held) {
-            m->held = 0;
-            cpu_resume(m->cpu);
-        }
         atbm_hera_cpu_restart(m);
+        atbm_hera_keep_stopped(m);
     }
 }
 
@@ -518,6 +539,10 @@ static void atbm_hera_ctl(void *opaque, int n, int level)
         return;
     }
     m->held = deposit32(m->held, n, 1, !!level);
+    if (m->resetting) {
+        /* the machine's reset restarts the core */
+        return;
+    }
     if (!was && m->held) {
         cpu_pause(m->cpu);
         atbm_hera_restart_later(m);
@@ -550,7 +575,7 @@ static void atbm_hera_sleep(void *opaque, int n, int level)
      * wake. A core without the line is held like line 0 holds it.
      */
     if (atbm_hera_has_in(DEVICE(m->cpu), "power-hold", 1)) {
-        if (!level) {
+        if (!level && !m->resetting) {
             atbm_hera_restart_later(m);
         }
         qemu_set_irq(qdev_get_gpio_in_named(DEVICE(m->cpu), "power-hold", 0),
@@ -794,7 +819,6 @@ static void atbm_hera_init(MachineState *machine)
     } else if (dinfo) {
         m->flash_boot = true;
     }
-    qemu_register_reset(atbm_hera_cpu_reset, m);
 }
 
 static bool atbm_hera_get_wire(Object *obj, Error **errp)
@@ -902,6 +926,7 @@ static void atbm_hera_machine_class_init(ObjectClass *oc, const void *data)
     mc->desc = "ATBM6441 Hera Wi-Fi/IoT MCU";
     mc->default_cpu_type = NDS32_CPU_TYPE_NAME("n9");
     mc->init = atbm_hera_init;
+    mc->reset = atbm_hera_machine_reset;
     mc->no_floppy = 1;
     mc->no_cdrom = 1;
     mc->no_parallel = 1;
