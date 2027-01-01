@@ -1483,6 +1483,29 @@ The pin follows the card: the monitor's `eject sd0` lets it go high and
 card removed and inserted. Without a card drive the machine has no socket
 and no pin is wired.
 
+### Host I/O errors
+
+A read or write that fails on the host reaches the guest as a failed
+transfer, on an SD card or an eMMC. The card sets CARD_ECC_FAILED for a
+read and ERROR for a write; SDHCI and the SigmaStar FCIE report a data
+timeout or CRC error, the MSC a data CRC error. The blocks before the failed
+one are transferred. blkdebug injects one:
+
+```bash
+-drive "if=sd,format=raw,file=blkdebug:errors.conf:card.img"
+```
+
+```
+[inject-error]
+event = "none"
+iotype = "read"
+sector = "200000"
+```
+
+The drive's `werror=` and `rerror=` are refused for `if=sd`; with
+`if=none` they are accepted and have no effect, and the VM is never
+stopped.
+
 ## Test inputs
 
 Buttons, card-detect switches and light sensors are inputs a test drives

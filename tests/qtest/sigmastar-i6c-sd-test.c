@@ -518,6 +518,52 @@ static void test_card_end(void)
     qtest_quit(qts);
 }
 
+/* The host fails block 100 for reads and block 200 for writes */
+static void test_host_error(void)
+{
+    QTestState *qts = qtest_initf(
+        "-machine ssc377d -drive if=sd,format=raw,file.driver=blkdebug,"
+        "file.image.driver=file,file.image.filename=%s,"
+        "file.inject-error.0.event=none,file.inject-error.0.iotype=read,"
+        "file.inject-error.0.sector=100,"
+        "file.inject-error.1.event=none,file.inject-error.1.iotype=write,"
+        "file.inject-error.1.sector=200", card_path);
+    uint8_t got[BLK];
+    uint16_t rca;
+
+    rca = sd_card_up(qts);
+    /* two good blocks, then the data timeout; nothing of the third */
+    qtest_memset(qts, DRAM + BUF, 0xee, 4 * BLK);
+    sd_dma(qts, BUF, 4 * BLK, 4);
+    g_assert_cmphex(sd_job(qts, 18, 98 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_RD_TOUT);
+    check_blocks(qts, 98, 2);
+    qtest_memread(qts, DRAM + BUF + 2 * BLK, got, BLK);
+    for (int i = 0; i < BLK; i++) {
+        g_assert_cmphex(got[i], ==, 0xee);
+    }
+    sd_job(qts, 12, 0, 5, 0);
+    /* CARD_ECC_FAILED */
+    g_assert_cmphex(rsp_status(qts) & (1 << 21), ==, 1 << 21);
+
+    /* a failed write: data timeout, then ERROR in the status */
+    sd_dma(qts, BUF, BLK, 1);
+    sd_job(qts, 24, 200 * BLK, 5, 0);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR |
+                 CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END | EV_ERR_STS);
+    g_assert_cmphex(sd_error(qts), ==, STS_DAT_WR_TOUT);
+    sd_job(qts, 13, rca << 16, 5, 0);
+    g_assert_cmphex(rsp_status(qts) & (1 << 19), ==, 1 << 19);
+
+    sd_dma(qts, BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 3 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks(qts, 3, 1);
+    qtest_quit(qts);
+}
+
 /* The card is taken out while a long job runs */
 static void test_eject(void)
 {
@@ -805,6 +851,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/job-over", test_job_over);
     qtest_add_func("sigmastar-i6c/sd/migrate", test_migrate);
     qtest_add_func("sigmastar-i6c/sd/eject", test_eject);
+    qtest_add_func("sigmastar-i6c/sd/host-error", test_host_error);
     qtest_add_func("sigmastar-i6c/sd/card-end", test_card_end);
     qtest_add_func("sigmastar-i6c/sd/card-end-large", test_card_end_large);
     qtest_add_func("sigmastar-i6c/sd/status", test_status);
