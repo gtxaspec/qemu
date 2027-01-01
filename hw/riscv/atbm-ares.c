@@ -495,6 +495,23 @@ static const MemoryRegionOps plicsw_ops = {
 
 #define PADS_BASE         0x17400000
 
+/* On the core's own thread, which alone may reset it while it can run */
+static void ares_restart_work(CPUState *cs, run_on_cpu_data data)
+{
+    Atbm6461State *s = data.host_ptr;
+
+    cpu_reset(cs);
+    if (s->held) {
+        cpu_pause(cs);
+    }
+}
+
+static void ares_restart_later(Atbm6461State *s)
+{
+    async_run_on_cpu(CPU(&s->cpus.harts[0]), ares_restart_work,
+                     RUN_ON_CPU_HOST_PTR(s));
+}
+
 /*
  * Lines into the core: 0 the SDIO host's hold of the CPU in reset (HIF
  * CONFIG[14]) and 3 its hold through the SMU's CPU_CTRL, 1 the camera SoC's
@@ -524,9 +541,9 @@ static void ares_ctl(void *opaque, int n, int level)
     s->held = deposit32(s->held, n, 1, !!level);
     if (!was && s->held) {
         cpu_pause(CPU(&s->cpus.harts[0]));
-        cpu_reset(CPU(&s->cpus.harts[0]));
+        ares_restart_later(s);
     } else if (was && !s->held) {
-        cpu_reset(CPU(&s->cpus.harts[0]));
+        ares_restart_later(s);
         cpu_resume(CPU(&s->cpus.harts[0]));
     }
 }
@@ -555,6 +572,10 @@ static void ares_reset(void *opaque)
     for (int i = 0; i < ARRAY_SIZE(ram); i++) {
         address_space_set(&address_space_memory, ram[i]->addr, 0,
                           memory_region_size(ram[i]), MEMTXATTRS_UNSPECIFIED);
+    }
+    /* a system reset resumes every core, one the SoC holds included */
+    if (s->held) {
+        ares_restart_later(s);
     }
 }
 
