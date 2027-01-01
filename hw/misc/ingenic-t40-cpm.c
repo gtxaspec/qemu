@@ -71,6 +71,7 @@
 #define CGU_CE              (1 << 29)
 #define CGU_MUX             (3u << 30)
 #define CGU_BUSY            (1u << 28)
+#define MSC_CDR_EXCLK       (1u << 21)
 #define CPM_MSC0CDR         0x68
 #define CPM_MSC1CDR         0x6c
 /* The USBRDT bits that hold a write, as on the T31 */
@@ -339,18 +340,25 @@ static void ingenic_t40_cpm_uart_clocks(IngenicT40CpmState *s)
 
 /*
  * Whether an MSC divider's source runs: its PLL on, which the register
- * reads in bit 3. Source 3 never does. As a T41LQ's MSC1CDR behaves
+ * reads in bit 3. Source 3 is EXCLK where bit 21 is set, as the vendor
+ * U-Boot selects it for the card's identification clock, and otherwise
+ * never runs. As a T41LQ's MSC1CDR behaves
  * (VPLL gated through the clock framework, VPLL, APLL on): a CE write that
  * changes the divider reads back busy while the source written is the VPLL
- * and it is off, or is 3, and keeps it, whatever is written without CE,
- * until the PLL comes on or a CE write names a running source. A source
- * change that leaves the divider alone, and a source that runs, never set it.
+ * and it is off, or is 3 without bit 21, and keeps it, whatever is written
+ * without CE, until the PLL comes on or a CE write names a running source.
+ * A source change that leaves the divider alone, and a source that runs,
+ * never set it.
  */
-static bool ingenic_t40_cpm_msc_src_on(IngenicT40CpmState *s, unsigned sel)
+static bool ingenic_t40_cpm_msc_src_on(IngenicT40CpmState *s, uint32_t cdr)
 {
     static const hwaddr pll[] = { CPM_CPAPCR, CPM_CPMPCR, CPM_CPVPCR };
+    unsigned sel = extract32(cdr, 30, 2);
 
-    return sel < 3 && (s->regs[REG_INDEX(pll[sel])] & PLL_ON);
+    if (sel == 3) {
+        return cdr & MSC_CDR_EXCLK;
+    }
+    return s->regs[REG_INDEX(pll[sel])] & PLL_ON;
 }
 
 static bool ingenic_t40_cpm_is_msc(IngenicT40CpmState *s, hwaddr offset)
@@ -365,7 +373,7 @@ static void ingenic_t40_cpm_msc_pll_on(IngenicT40CpmState *s)
         uint32_t idx = REG_INDEX(r);
 
         if (ingenic_t40_cpm_is_msc(s, r) && (s->regs[idx] & CGU_BUSY) &&
-            ingenic_t40_cpm_msc_src_on(s, extract32(s->regs[idx], 30, 2))) {
+            ingenic_t40_cpm_msc_src_on(s, s->regs[idx])) {
             s->regs[idx] &= ~CGU_BUSY;
             s->latch[idx] = s->regs[idx];
         }
@@ -489,7 +497,7 @@ static void ingenic_t40_cpm_write(void *opaque, hwaddr offset,
             s->regs[idx] = value & ingenic_t40_cpm_wmask(s, offset) &
                            ~CGU_BUSY;
             if (value & CGU_CE) {
-                if (ingenic_t40_cpm_msc_src_on(s, extract32(value, 30, 2))) {
+                if (ingenic_t40_cpm_msc_src_on(s, value)) {
                     busy = 0;
                 } else if ((value ^ s->latch[idx]) & keep) {
                     busy = CGU_BUSY;

@@ -277,6 +277,10 @@ static void test_t41_msc_busy(const void *data)
     g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xf010801d);
     qtest_writel(qts, msc1, 0xa0108007);
     g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xa0108007);
+    /* source 3 with bit 21 is EXCLK, which runs */
+    qtest_writel(qts, msc1, 0xe030801d);
+    g_assert_cmphex(qtest_readl(qts, msc1), ==, 0xe030801d);
+    qtest_writel(qts, msc1, 0xa0108007);
 
     /*
      * the VPLL gated again: a divider change toward the APLL's source 0 is
