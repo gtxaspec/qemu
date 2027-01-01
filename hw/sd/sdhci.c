@@ -417,6 +417,26 @@ static void sdhci_data_transfer(void *opaque);
 
 #define BLOCK_SIZE_MASK (4 * KiB - 1)
 
+/* SET_BLOCK_COUNT ahead of the data command, its argument in register 0 */
+static bool sdhci_auto_cmd23(SDHCIState *s)
+{
+    SDRequest request = { .cmd = 23, .arg = s->sdmasysad };
+    uint8_t response[16];
+
+    trace_sdhci_send_command(request.cmd, request.arg);
+    if (sdbus_do_command(&s->sdbus, &request, response,
+                         sizeof(response)) == 4) {
+        return true;
+    }
+    trace_sdhci_error("timeout waiting for Auto CMD23 response");
+    s->acmd12errsts |= R_SDHC_ACMD12ERRSTS_TIMEOUT_ERR_MASK;
+    if (s->errintstsen & SDHC_EISEN_CMD12ERR) {
+        s->errintsts |= SDHC_EIS_CMD12ERR;
+        s->norintsts |= SDHC_NIS_ERR;
+    }
+    return false;
+}
+
 static void sdhci_send_command(SDHCIState *s)
 {
     SDRequest request;
@@ -428,6 +448,13 @@ static void sdhci_send_command(SDHCIState *s)
     s->acmd12errsts = 0;
     request.cmd = s->cmdreg >> 8;
     request.arg = s->argument;
+
+    if ((s->trnmod & (SDHC_TRNS_ACMD12 | SDHC_TRNS_ACMD23)) ==
+        SDHC_TRNS_ACMD23 && (s->trnmod & SDHC_TRNS_MULTI) &&
+        (s->cmdreg & SDHC_CMD_DATA_PRESENT) && !sdhci_auto_cmd23(s)) {
+        sdhci_update_irq(s);
+        return;
+    }
 
     trace_sdhci_send_command(request.cmd, request.arg);
     rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
@@ -1455,6 +1482,9 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             mask |= 0xffff;
         }
 
+        if (s->sd_spec_version < 3) {
+            value &= ~SDHC_TRNS_ACMD23;
+        }
         MASKED_WRITE(s->trnmod, mask, value & SDHC_TRNMOD_MASK);
         MASKED_WRITE(s->cmdreg, mask >> 16, value >> 16);
 

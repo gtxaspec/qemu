@@ -37,6 +37,7 @@
 #define STAT_TIMEOUT    (1u << 1)
 
 /* SDHCI */
+#define SDHC_ARG2       0x00
 #define SDHC_BLKSIZE    0x04
 #define SDHC_BLKCNT     0x06
 #define SDHC_ARG        0x08
@@ -458,6 +459,34 @@ static void test_tuning(const void *opaque)
     unlink(path);
 }
 
+/* Auto CMD23 ends a multi-block read by count, with no CMD12 */
+static void test_auto_cmd23(const void *opaque)
+{
+    const EmmcCase *c = opaque;
+    g_autofree char *path = image_file(4 * GiB);
+    QTestState *qts = qtest_initf("-machine %s,msc0=emmc "
+                                  "-drive file=%s,if=sd,format=raw",
+                                  c->machine, path);
+    Host h;
+
+    host_init(&h, qts, true, 0);
+    emmc_init(&h);
+
+    qtest_writel(qts, h.base + SDHC_INT, ~0u);
+    qtest_writew(qts, h.base + SDHC_BLKSIZE, 512);
+    qtest_writew(qts, h.base + SDHC_BLKCNT, 2);
+    qtest_writel(qts, h.base + SDHC_ARG2, 2);
+    qtest_writew(qts, h.base + SDHC_TRNMOD, 0x3a);
+    qtest_writel(qts, h.base + SDHC_ARG, 0);
+    qtest_writew(qts, h.base + SDHC_CMD, 18 << 8 | 0x3a);
+    for (int i = 0; i < 2 * 512; i += 4) {
+        qtest_readl(qts, h.base + SDHC_DATA);
+    }
+    g_assert_cmpuint(CSR_STATE(status(&h)), ==, STATE_TRANSFER);
+    qtest_quit(qts);
+    unlink(path);
+}
+
 /* A 5.0 part, the newest an older 3.10 kernel accepts */
 static void test_rev7(const void *opaque)
 {
@@ -537,6 +566,7 @@ int main(int argc, char **argv)
         { "rev5", test_rev5 },
         { "rev7", test_rev7 },
         { "tuning", test_tuning },
+        { "auto-cmd23", test_auto_cmd23 },
     };
 
     g_test_init(&argc, &argv, NULL);
@@ -551,7 +581,8 @@ int main(int argc, char **argv)
                 strcmp(m, "a1")) {
                 continue;
             }
-            if (tests[j].fn == test_tuning && !cases[i].sdhci) {
+            if ((tests[j].fn == test_tuning ||
+                 tests[j].fn == test_auto_cmd23) && !cases[i].sdhci) {
                 continue;
             }
             name = g_strdup_printf("ingenic-emmc/%s/%s", tests[j].name, m);
