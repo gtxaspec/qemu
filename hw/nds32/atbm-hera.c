@@ -472,13 +472,20 @@ static void atbm_hera_restart_later(AtbmHeraMachine *m)
 }
 
 /*
- * A system reset resumes every core: one that is held,
+ * Starting or resetting the machine resumes every core: one that is held,
  * or that the ROM refused to boot, is stopped again before it runs
  */
 static void atbm_hera_keep_stopped(AtbmHeraMachine *m)
 {
     if (m->held || m->rom_stopped) {
         atbm_hera_restart_later(m);
+    }
+}
+
+static void atbm_hera_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        atbm_hera_keep_stopped(opaque);
     }
 }
 
@@ -548,7 +555,10 @@ static void atbm_hera_ctl(void *opaque, int n, int level)
         atbm_hera_restart_later(m);
     } else if (was && !m->held) {
         atbm_hera_restart_later(m);
-        cpu_resume(m->cpu);
+        /* in a stopped VM the core runs again when the VM does */
+        if (runstate_is_running()) {
+            cpu_resume(m->cpu);
+        }
     }
 }
 
@@ -818,6 +828,9 @@ static void atbm_hera_init(MachineState *machine)
         atbm_hera_load_elf(m, machine->kernel_filename);
     } else if (dinfo) {
         m->flash_boot = true;
+    }
+    if (m->cpu) {
+        qemu_add_vm_change_state_handler(atbm_hera_vm_state, m);
     }
 }
 

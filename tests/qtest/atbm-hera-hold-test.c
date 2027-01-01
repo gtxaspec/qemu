@@ -323,6 +323,59 @@ static void test_reset(const void *accel)
     chip_done(&c);
 }
 
+static void vm_stop_cont(QTestState *qts, bool run)
+{
+    qtest_qmp_assert_success(qts, run ? "{'execute': 'cont'}"
+                                      : "{'execute': 'stop'}");
+    qtest_qmp_eventwait(qts, run ? "RESUME" : "STOP");
+}
+
+static void test_stop_cont(const void *accel)
+{
+    uint32_t boots = 1;
+    Chip c;
+
+    chip_start(&c, accel, true, "");
+    for (int by = BY_SMU; by < N_BY; by++) {
+        hold(&c, by, true);
+        vm_stop_cont(c.qts, false);
+        vm_stop_cont(c.qts, true);
+        assert_stands_still(&c);
+
+        /* let go while the VM is stopped: runs when the VM does */
+        vm_stop_cont(c.qts, false);
+        hold(&c, by, false);
+        assert_stands_still(&c);
+        vm_stop_cont(c.qts, true);
+        assert_runs(&c, ++boots);
+    }
+    chip_done(&c);
+}
+
+/* a ROM that refuses the flash leaves the core stopped */
+static void test_rom_stopped(const void *accel)
+{
+    g_autofree char *flash = make_flash(false);
+    g_autofree char *before = NULL, *after = NULL;
+    QTestState *qts;
+
+    qts = qtest_initf("-machine atbm-hera -cpu n9 %s -S "
+                      "-drive if=mtd,format=raw,file=%s,snapshot=on",
+                      (const char *)accel, flash);
+    before = qtest_hmp(qts, "info registers");
+    vm_stop_cont(qts, true);
+    g_usleep(100 * 1000);
+    after = qtest_hmp(qts, "info registers");
+    g_assert_cmpstr(before, ==, after);
+    system_reset(qts);
+    g_usleep(100 * 1000);
+    g_free(after);
+    after = qtest_hmp(qts, "info registers");
+    g_assert_cmpstr(before, ==, after);
+    qtest_quit(qts);
+    unlink(flash);
+}
+
 int main(int argc, char **argv)
 {
     static const char * const accels[][2] = {
@@ -335,6 +388,8 @@ int main(int argc, char **argv)
     } tests[] = {
         { "hold", test_hold },
         { "reset", test_reset },
+        { "stop-cont", test_stop_cont },
+        { "rom-stopped", test_rom_stopped },
     };
 
     g_test_init(&argc, &argv, NULL);
