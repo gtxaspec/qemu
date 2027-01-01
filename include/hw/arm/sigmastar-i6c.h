@@ -38,6 +38,8 @@
 #include "qom/object.h"
 
 /* CPU physical map */
+#define I6C_BOOTROM_BASE    0x00000000
+#define I6C_BOOTROM_SIZE    0x00008000
 #define I6C_NOR_BASE        0x14000000
 #define I6C_NOR_SIZE        0x02000000
 #define I6C_GICD_BASE       0x16000000
@@ -116,13 +118,16 @@ struct SigmaStarI6CMachineState {
     SStarBachState bach;
     SStarIpuState ipu;
     OrIRQState miic_irq;
+    MemoryRegion bootrom;
+    MemoryRegion bootrom_again;
     MemoryRegion imi;
     MemoryRegion *dram_alias;
     MemoryRegion uart_usr[I6C_NUM_UARTS];
     SStarUrdmaState urdma[I6C_NUM_UARTS];
     struct arm_boot_info binfo;
     uint32_t flash_jedec;
-    bool rom_boot;              /* the boot ROM loads the IPL at reset */
+    bool chip_rom;              /* -bios is the chip's own boot ROM */
+    bool rom_boot;              /* without it: load the IPL at reset */
 };
 
 #endif /* HW_ARM_SIGMASTAR_I6C_H */

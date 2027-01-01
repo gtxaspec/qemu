@@ -12,7 +12,8 @@
  * extension is absent and CRC32 present, as the silicon reports.
  *
  * Physical map:
- *   0x00000000  not known (the boot ROM?): reads 0, ignores writes
+ *   0x00000000  the boot ROM, 32 KiB, seen again at 0x00008000; it is
+ *               there with -bios ROM, and reads 0 without
  *   0x14000000  SPI NOR read window, 32 MiB
  *   0x16000000  GICv3: distributor, one redistributor at +0x40000
  *   0x19000000  IPU (DLA) engine aperture: the registers of its jobs,
@@ -44,10 +45,14 @@
  * chain does, after a stub in the IMI makes the Secure set-up the IPL
  * leaves for a kernel that turns itself Non-secure.
  *
- * Without -kernel, the boot ROM's effect: -bios loads a raw image into
- * the IMI; else, with a flash drive, the ROM reads the boot straps and
- * copies the IPL from the flash into the IMI. Either way the CPU leaves
- * reset at the IMI's first word, in ARM state, Monitor mode, MMU off.
+ * -bios with the chip's own boot ROM, a 32 KiB file, runs that: the CPU
+ * leaves reset at 0, in Secure SVC, and nothing is done in the ROM's
+ * stead. A file with the IPL's magic is no ROM, whatever its size.
+ *
+ * With neither, the boot ROM's effect: -bios loads a raw image into the
+ * IMI; else, with a flash drive, the ROM reads the boot straps and copies
+ * the IPL from the flash into the IMI. Either way the CPU leaves reset at
+ * the IMI's first word, in ARM state, Monitor mode, MMU off.
  * -kernel and -bios together are refused.
  */
 
@@ -90,8 +95,10 @@ static void i6c_cpu_init(SigmaStarI6CMachineState *s)
     object_property_set_bool(cpuobj, "has_el2", true, &error_fatal);
     object_property_set_uint(cpuobj, "midr", I6C_MIDR, &error_fatal);
     object_property_set_int(cpuobj, "cntfrq", I6C_CNTFRQ_HZ, &error_fatal);
-    /* Where the boot ROM starts the IPL */
-    object_property_set_uint(cpuobj, "rvbar", I6C_IMI_BASE, &error_fatal);
+    /* The boot ROM, or without it where it starts the IPL */
+    object_property_set_uint(cpuobj, "rvbar",
+                             s->chip_rom ? I6C_BOOTROM_BASE : I6C_IMI_BASE,
+                             &error_fatal);
 
     /* No AES, PMULL, SHA1 or SHA2; CRC32 stays */
     FIELD_DP32_IDREG(isar, ID_ISAR5, AES, 0);
@@ -924,7 +931,7 @@ static void i6c_reset(MachineState *machine, ResetType type)
     if (s->rom_boot) {
         i6c_rom_boot(s);
     }
-    if (s->rom_boot || machine->firmware) {
+    if (s->rom_boot || (machine->firmware && !s->chip_rom)) {
         i6c_rom_enter(s);
     }
     if (i6c_nothing_to_boot(s, machine)) {
@@ -955,6 +962,45 @@ static void i6c_dram_alias_init(SigmaStarI6CMachineState *s,
                                     I6C_DRAM_BASE + i * size,
                                     &s->dram_alias[i]);
     }
+}
+
+/*
+ * The chip's own boot ROM, if -bios gives one: a file of the ROM's size
+ * that does not have the IPL's magic where a raw IPL has it. Any other
+ * file goes to the IMI, later. One that can not be opened ends it here,
+ * before anything that depends on what it holds.
+ */
+static void i6c_bootrom_init(SigmaStarI6CMachineState *s,
+                             MachineState *machine)
+{
+    g_autofree uint8_t *rom = g_malloc(I6C_BOOTROM_SIZE);
+    int64_t size;
+
+    if (!machine->firmware) {
+        return;
+    }
+    size = get_image_size(machine->firmware, NULL);
+    if (size < 0) {
+        error_report("could not read '%s' (-bios)", machine->firmware);
+        exit(1);
+    }
+    if (size != I6C_BOOTROM_SIZE ||
+        load_image_size(machine->firmware, rom, I6C_BOOTROM_SIZE) !=
+        I6C_BOOTROM_SIZE || ldl_le_p(rom + 4) == IPL_MAGIC) {
+        return;
+    }
+    s->chip_rom = true;
+    memory_region_init_rom(&s->bootrom, NULL, "sigmastar.bootrom",
+                           I6C_BOOTROM_SIZE, &error_fatal);
+    memcpy(memory_region_get_ram_ptr(&s->bootrom), rom, I6C_BOOTROM_SIZE);
+    memory_region_add_subregion(get_system_memory(), I6C_BOOTROM_BASE,
+                                &s->bootrom);
+    memory_region_init_alias(&s->bootrom_again, OBJECT(s),
+                             "sigmastar.bootrom-again", &s->bootrom, 0,
+                             I6C_BOOTROM_SIZE);
+    memory_region_add_subregion(get_system_memory(),
+                                I6C_BOOTROM_BASE + I6C_BOOTROM_SIZE,
+                                &s->bootrom_again);
 }
 
 static void i6c_init(MachineState *machine)
@@ -989,6 +1035,7 @@ static void i6c_init(MachineState *machine)
                                false);
     object_register_sugar_prop(TYPE_IMAGE_SENSOR, "soc", sc->part, false);
 
+    i6c_bootrom_init(s, machine);
     object_initialize_child(OBJECT(machine), "cpu", &s->cpu,
                             machine->cpu_type);
     i6c_cpu_init(s);
@@ -1025,9 +1072,10 @@ static void i6c_init(MachineState *machine)
     i6c_bach_init(s, machine);
     i6c_ipu_init(s);
     /*
-     * Below the flash window the bus answers: the vendor U-Boot reads
-     * address 0 (a NULL string) and goes on. What is there, the boot
-     * ROM or nothing, is not known; it reads 0 here.
+     * The vendor U-Boot reads address 0 (a NULL string) and goes on: on a
+     * camera it reads the boot ROM there. Without a ROM it reads 0 here.
+     * So does the rest up to the flash window, where a camera takes a bus
+     * error.
      */
     create_unimplemented_device("sigmastar.low", 0, I6C_NOR_BASE);
     /*
@@ -1054,14 +1102,14 @@ static void i6c_init(MachineState *machine)
         s->binfo.secure_boot = !qtest_enabled();
         s->binfo.board_setup_addr = I6C_IMI_BASE;
         s->binfo.write_board_setup = i6c_write_ipl_state;
-    } else if (machine->firmware) {
+    } else if (machine->firmware && !s->chip_rom) {
         if (load_image_targphys(machine->firmware, I6C_IMI_BASE,
                                 I6C_IMI_SIZE, NULL) < 0) {
             error_report("could not load '%s' into the IMI",
                          machine->firmware);
             exit(1);
         }
-    } else if (drive_get(IF_MTD, 0, 0)) {
+    } else if (!s->chip_rom && drive_get(IF_MTD, 0, 0)) {
         s->rom_boot = true;
     }
     /*
