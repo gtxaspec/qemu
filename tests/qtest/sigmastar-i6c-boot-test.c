@@ -12,7 +12,8 @@
  * instructions of the test's own under TCG: an image for the boot ROM's
  * place in Monitor mode with TIMER0 running, a kernel in Secure SVC with
  * what the IPL leaves, a 32 KiB file as the boot ROM itself in the CPU's
- * reset state; and what it says with nothing to boot.
+ * reset state; the boot types that need that ROM; and what it says with
+ * nothing to boot.
  */
 
 #include "qemu/osdep.h"
@@ -29,6 +30,7 @@
 #define TIMER0_CTRL         REG(0x0030, 0x10)
 #define TIMER0_CNT_L        REG(0x0030, 0x14)
 #define TIMER0_CNT_H        REG(0x0030, 0x15)
+#define BOOT_TYPE           REG(0x0038, 0x70)
 #define MS                  1000000LL
 
 #define IMI                 0xA0000000
@@ -290,6 +292,63 @@ static void test_bootrom_map(void)
     unlink(path);
 }
 
+/*
+ * The boot types but SPI NOR's two need the chip's own ROM, and take it; a
+ * kernel started by itself takes any. A file that is no ROM does not do, and
+ * the message says what would; one that is not there is what it speaks of
+ */
+static void test_boot_type(void)
+{
+    static const uint16_t nor[] = {
+        0x0a02, 0x0a20, 0x0002, 0x0020, 0x0a03,
+        0xab43,         /* with every bit that the ROM does not compare */
+    };
+    static const uint16_t other[] = {
+        0x4a00, 0x1a00, 0x0a04, 0x0a10, 0x0e08, 0x0a00, 0x0a08, 0x0a22,
+        /* NOR's with each other bit that the ROM compares */
+        0x0a06, 0x0a0a, 0x0a12, 0x0a82, 0x0e02, 0x1a02, 0x4a02,
+    };
+    const uint32_t ipl[4] = { 0xeafffffe, IPL_MAGIC, 16 };
+    g_autofree char *rom = write_padded(bootrom_code, 1, BOOTROM_SIZE);
+    g_autofree char *flash = write_padded(ipl, ARRAY_SIZE(ipl), 16 * MIB);
+    g_autofree char *dump = write_padded(bootrom_code, 1, 2 * BOOTROM_SIZE);
+    g_autofree char *dump_args = g_strdup_printf(
+        "-machine ssc377d -global sstar-riu.boot-strap=0x4a00 -bios %s", dump);
+
+    for (int i = 0; i < ARRAY_SIZE(nor); i++) {
+        QTestState *qts = qtest_initf("-machine ssc377d "
+                                      "-drive if=mtd,format=raw,file=%s "
+                                      "-global sstar-riu.boot-strap=0x%x",
+                                      flash, nor[i]);
+
+        g_assert_cmphex(qtest_readw(qts, BOOT_TYPE), ==, nor[i]);
+        g_assert_cmphex(qtest_readl(qts, IMI + 4), ==, IPL_MAGIC);
+        qtest_quit(qts);
+    }
+    for (int i = 0; i < ARRAY_SIZE(other); i++) {
+        g_autofree char *strap = g_strdup_printf(
+            "-machine ssc377d -global sstar-riu.boot-strap=0x%x", other[i]);
+        g_autofree char *text = g_strdup_printf(
+            "boot type 0x%04x is not SPI NOR: it needs the chip's boot ROM",
+            other[i]);
+        QTestState *qts = qtest_initf("%s -bios %s", strap, rom);
+
+        g_assert_cmphex(qtest_readw(qts, BOOT_TYPE), ==, other[i]);
+        qtest_quit(qts);
+        qts = qtest_initf("%s -kernel %s", strap, rom);
+        g_assert_cmphex(qtest_readw(qts, BOOT_TYPE), ==, other[i]);
+        qtest_quit(qts);
+        i6c_refused(strap, text);
+    }
+    i6c_refused(dump_args, "a file of exactly 32 KiB for -bios");
+    i6c_refused("-machine ssc377d -global sstar-riu.boot-strap=0x4a00 "
+                "-bios /nonexistent/rom.bin",
+                "could not read '/nonexistent/rom.bin' (-bios)");
+    unlink(rom);
+    unlink(flash);
+    unlink(dump);
+}
+
 /* With the IPL's magic, or of another size, it is an image for the IMI */
 static void test_bootrom_raw(void)
 {
@@ -445,6 +504,7 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/boot/bootrom-map", test_bootrom_map);
     qtest_add_func("sigmastar-i6c/boot/bootrom-raw", test_bootrom_raw);
     qtest_add_func("sigmastar-i6c/boot/bios-missing", test_bios_missing);
+    qtest_add_func("sigmastar-i6c/boot/boot-type", test_boot_type);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("sigmastar-i6c/boot/rom-mode", test_rom_mode);
         qtest_add_func("sigmastar-i6c/boot/kernel-entry", test_kernel_entry);

@@ -81,6 +81,7 @@ struct SStarRiuState {
     MemoryRegion iomem;
     uint64_t dram_size;         /* the part's DRAM, for the MIU registers */
     uint32_t package;           /* 0: QFN88, 1: QFN128 */
+    uint16_t boot_strap;        /* the boot type register's reset value */
 
     uint64_t pad_in;            /* levels of pads 0-41, bit n pad n */
     uint16_t regs[SSTAR_RIU_NUM_REGS];

@@ -107,6 +107,24 @@ static void test_chip_id(void)
     qtest_quit(qts);
 }
 
+/*
+ * The boot type is the strap's at each reset, whatever was written since.
+ * Only the chip's own ROM, which no test has, boots from other than SPI NOR.
+ */
+static void test_boot_strap(void)
+{
+    QTestState *qts = start("-global sstar-riu.boot-strap=0x0a20");
+
+    for (int i = 0; i < 2; i++) {
+        g_assert_cmphex(qtest_readw(qts, DIDKEY_STRAP), ==, 0x0a20);
+        qtest_writew(qts, DIDKEY_STRAP, 0x1234);
+        g_assert_cmphex(qtest_readw(qts, DIDKEY_STRAP), ==, 0x1234);
+        qtest_system_reset(qts);
+    }
+    g_assert_cmphex(qtest_readw(qts, DIDKEY_STRAP), ==, 0x0a20);
+    qtest_quit(qts);
+}
+
 /* The parts: their DRAM size code and package (bits 12:11, 1 = QFN128) */
 static void test_parts(void)
 {
@@ -707,6 +725,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sigmastar-i6c/chip-id", test_chip_id);
+    qtest_add_func("sigmastar-i6c/boot-strap", test_boot_strap);
     qtest_add_func("sigmastar-i6c/parts", test_parts);
     qtest_add_func("sigmastar-i6c/riu-widths", test_riu_widths);
     qtest_add_func("sigmastar-i6c/riu-w1c", test_riu_w1c);

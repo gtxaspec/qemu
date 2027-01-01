@@ -799,10 +799,13 @@ static void i6c_write_ipl_state(ARMCPU *cpu,
                           arm_boot_address_space(cpu, info));
 }
 
-/* DIDKEY register 0x70: the boot source the ROM latched from the straps */
-#define I6C_BOOT_TYPE       (0x0038 * SSTAR_RIU_BANK_REGS + 0x70)
-#define BOOT_NOR_SKIP_SD    BIT(1)
-#define BOOT_NOR            BIT(5)
+/*
+ * The boot type, DIDKEY register 0x70, as the straps set it: the bits the
+ * ROM compares, as one value, and the two values that lead to the SPI NOR
+ */
+#define BOOT_TYPE_MASK      0x54be
+#define BOOT_TYPE_NOR       0x0002
+#define BOOT_TYPE_SD_NOR    0x0020
 
 /*
  * The IPU (DLA) engine aperture, in the gap below the RIU window. Core
@@ -836,22 +839,18 @@ static void i6c_ipu_init(SigmaStarI6CMachineState *s)
 
 /*
  * The boot ROM, as its effect: copy the IPL from flash offset 0 into the
- * IMI. The size is the IPL header's. No ROM image is run. Whether the
- * ROM checks the IPL's CRC-16 is not known; this one does not.
+ * IMI. The size is the IPL header's. No ROM image is run. The chip's ROM
+ * checks a mark at the IPL's end too, and no CRC-16; this one checks
+ * neither, and looks at no SD card where the boot type has SD first.
  */
 static void i6c_rom_boot(SigmaStarI6CMachineState *s)
 {
-    uint16_t boot = s->riu.regs[I6C_BOOT_TYPE];
     uint8_t hdr[IPL_HDR_SIZE];
     g_autofree uint8_t *ipl = NULL;
     uint32_t size;
 
     if (s->fsp.nand) {
         error_report("boot ROM: booting from SPI NAND is not modelled");
-        return;
-    }
-    if (!(boot & (BOOT_NOR | BOOT_NOR_SKIP_SD))) {
-        error_report("boot ROM: boot type 0x%04x is not SPI NOR", boot);
         return;
     }
     if (!sstar_fsp_rom_read(&s->fsp, 0, hdr, sizeof(hdr))) {
@@ -1003,6 +1002,25 @@ static void i6c_bootrom_init(SigmaStarI6CMachineState *s,
                                 &s->bootrom_again);
 }
 
+/*
+ * Only the chip's own ROM knows the other boot sources. A kernel given with
+ * -kernel starts without a boot source, and may read the type to find its
+ * storage, as the vendor's does: it may have any.
+ */
+static void i6c_check_boot_type(SigmaStarI6CMachineState *s,
+                                MachineState *machine, const char *part)
+{
+    uint16_t type = s->riu.boot_strap & BOOT_TYPE_MASK;
+
+    if (!s->chip_rom && !machine->kernel_filename &&
+        type != BOOT_TYPE_NOR && type != BOOT_TYPE_SD_NOR) {
+        error_report("%s: boot type 0x%04x is not SPI NOR: it needs the "
+                     "chip's boot ROM, a file of exactly 32 KiB for -bios",
+                     part, s->riu.boot_strap);
+        exit(1);
+    }
+}
+
 static void i6c_init(MachineState *machine)
 {
     SigmaStarI6CMachineState *s = SIGMASTAR_I6C_MACHINE(machine);
@@ -1052,6 +1070,7 @@ static void i6c_init(MachineState *machine)
     qdev_prop_set_uint64(DEVICE(&s->riu), "dram-size", machine->ram_size);
     qdev_prop_set_uint32(DEVICE(&s->riu), "package", sc->package);
     sysbus_realize(SYS_BUS_DEVICE(&s->riu), &error_fatal);
+    i6c_check_boot_type(s, machine, sc->part);
     /* Storage for every bank; blocks with a model of their own go on top */
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(&s->riu), 0, I6C_RIU_BASE, -1);
     i6c_timer_init(s);
