@@ -47,6 +47,9 @@
 #define AHL_CHIP_RESET_REQUEST  2   /* a reset the chip's firmware asked for */
 #define AHL_CHIP_RESET_WDT      3   /* the watchdog's all-reset stage */
 
+/* in b of a PAD from the chip: let go by the SoC's hold, not driven */
+#define AHL_PAD_RESET           1
+
 /* The chip's pads, as the GPIO block numbers them */
 #define ATBM_HERA_LINK_PADS     28
 
@@ -70,7 +73,7 @@ enum {
     AHL_POWER,              /* c: 1 the chip is powered, 0 it is off */
     AHL_RESET,              /* c: 1 the reset pin is held, 0 it is let go */
     /* both ways */
-    AHL_PAD,                /* a: pad number, c: the level the sender drives */
+    AHL_PAD,                /* a: pad number, b: AHL_PAD_RESET, c: the level */
     /* chip to SoC, with ATBM_HERA_LINK_CAP_CHIP_RESET */
     AHL_CHIP_RESET,         /* a: AHL_CHIP_RESET_* */
 };

@@ -676,6 +676,8 @@ static void test_host_power(void)
     qtest_writeb(qts, SDHCI + SD_POWER, 0x0b);
     /* another pad does nothing to it */
     chip_send(c, AHL_PAD, 24, 0, 0, NULL, 0);
+    /* nor does its own, let go by the SoC's hold of the chip */
+    chip_send(c, AHL_PAD, 25, AHL_PAD_RESET, 0, NULL, 0);
     chip_sync(qts, c);
     g_assert_true(soc_running(qts, 1));
     chip_send(c, AHL_PAD, 25, 0, 0, NULL, 0);
@@ -693,6 +695,31 @@ static void test_host_power(void)
     wait_until(qts, power_is, 0);
     qtest_quit(qts);
     fake_chip_stop(c);
+}
+
+/*
+ * The same with a real chip: the SoC that holds it in reset keeps running
+ * though the pad falls
+ */
+static void test_pair_host_power(void)
+{
+    Pair p = pair_start_ext(",host-power-pad=25", "");
+
+    qtest_irq_intercept_out_named(p.host, "/machine/peripheral/h", "pad-out");
+    sdio_enumerate(p.host);
+    qtest_writel(p.chip, HERA_GPIO + G_DIR0, BIT(25));
+    qtest_writel(p.chip, HERA_GPIO + G_DOUT, BIT(25));
+    hif_read(p.host, F_CONFIG);
+    g_assert_true(qtest_get_irq(p.host, 25));
+    g_assert_true(soc_running(p.host, 1));
+
+    qtest_set_irq_in(p.host, "/machine/peripheral/h", "reset", 0, 0);
+    /* answered after the pads' messages */
+    hif_read(p.host, F_CONFIG);
+    g_assert_false(qtest_get_irq(p.host, 25));
+    g_assert_true(soc_running(p.host, 1));
+    qtest_set_irq_in(p.host, "/machine/peripheral/h", "reset", 0, 1);
+    pair_stop(&p);
 }
 
 /*
@@ -795,6 +822,7 @@ int main(int argc, char **argv)
         qtest_add_func("atbm-hera-link/pair/uart", test_pair_uart);
         qtest_add_func("atbm-hera-link/pair/power", test_pair_power);
         qtest_add_func("atbm-hera-link/pair/wdt", test_pair_wdt);
+        qtest_add_func("atbm-hera-link/pair/host-power", test_pair_host_power);
         qtest_add_func("atbm-hera-link/pair/pir", test_pair_pir);
     }
     ret = g_test_run();

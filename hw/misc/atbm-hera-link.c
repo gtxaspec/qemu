@@ -99,6 +99,12 @@ static void link_host_irq(void *opaque, int n, int level)
     }
 }
 
+/* The bus reaches the chip: powered, and its reset pin let go */
+static bool link_chip_live(AtbmHeraLinkState *s)
+{
+    return s->powered && !s->reset_held;
+}
+
 static void link_pad_out(void *opaque, int n, int level)
 {
     AtbmHeraLinkState *s = opaque;
@@ -106,7 +112,8 @@ static void link_pad_out(void *opaque, int n, int level)
     s->pad_seen |= BIT(n);
     s->pad_level = deposit32(s->pad_level, n, 1, !!level);
     if (link_up(s)) {
-        link_send(s, AHL_PAD, n, 0, !!level, NULL, 0);
+        link_send(s, AHL_PAD, n, link_chip_live(s) ? 0 : AHL_PAD_RESET,
+                  !!level, NULL, 0);
     }
 }
 
@@ -143,12 +150,6 @@ static void link_hello(AtbmHeraLinkState *s)
         }
     }
     link_chip_reset(s, 0, AHL_CHIP_RESET_COLD);
-}
-
-/* The bus reaches the chip: powered, and its reset pin let go */
-static bool link_chip_live(AtbmHeraLinkState *s)
-{
-    return s->powered && !s->reset_held;
 }
 
 static void link_sdio(AtbmHeraLinkState *s, const AtbmHeraLinkMsg *m,

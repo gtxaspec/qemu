@@ -233,7 +233,9 @@ static void hl_message(AtbmHeraLinkSdioState *s, const AtbmHeraLinkMsg *m)
         if (a < ATBM_HERA_LINK_PADS) {
             qemu_set_irq(s->pad_out[a], !!c);
         }
-        if ((int)a == s->host_power_pad) {
+        /* not when our own hold let go of it: a stopped SoC never ends that */
+        if ((int)a == s->host_power_pad &&
+            !(le32_to_cpu(m->b) & AHL_PAD_RESET)) {
             hl_host_power(s, c);
         }
         break;
