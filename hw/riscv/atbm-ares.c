@@ -50,6 +50,7 @@
 #include "hw/core/cpu.h"
 #include "system/reset.h"
 #include "system/runstate.h"
+#include "migration/vmstate.h"
 #include "system/watchdog.h"
 #include "hw/intc/sifive_plic.h"
 #include "hw/riscv/riscv_hart.h"
@@ -108,6 +109,7 @@ struct Atbm6461State {
     qemu_irq plicsw_irq, yield_irq, *uart_irq;
     uint32_t uart_lvl;
     uint32_t held;
+    bool resetting;             /* the devices are being reset */
     qemu_irq *ctl;
     qemu_irq chip_reset;        /* tells the link that the chip restarts */
     DeviceState *uart[3];
@@ -539,6 +541,10 @@ static void ares_ctl(void *opaque, int n, int level)
         return;
     }
     s->held = deposit32(s->held, n, 1, !!level);
+    if (s->resetting) {
+        /* the harts' reset restarts the core */
+        return;
+    }
     if (!was && s->held) {
         cpu_pause(CPU(&s->cpus.harts[0]));
         ares_restart_later(s);
@@ -548,21 +554,6 @@ static void ares_ctl(void *opaque, int n, int level)
         if (runstate_is_running()) {
             cpu_resume(CPU(&s->cpus.harts[0]));
         }
-    }
-}
-
-/* Starting or resetting the machine resumes every core, a held one too */
-static void ares_keep_stopped(Atbm6461State *s)
-{
-    if (s->held) {
-        ares_restart_later(s);
-    }
-}
-
-static void ares_vm_state(void *opaque, bool running, RunState state)
-{
-    if (running) {
-        ares_keep_stopped(opaque);
     }
 }
 
@@ -591,8 +582,55 @@ static void ares_reset(void *opaque)
         address_space_set(&address_space_memory, ram[i]->addr, 0,
                           memory_region_size(ram[i]), MEMTXATTRS_UNSPECIFIED);
     }
+}
+
+/* Starting or resetting the machine resumes every core, a held one too */
+static void ares_keep_stopped(Atbm6461State *s)
+{
+    if (s->held) {
+        ares_restart_later(s);
+    }
+}
+
+static void ares_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        ares_keep_stopped(opaque);
+    }
+}
+
+/*
+ * The chip's own holds (HIF, CPU_CTRL) go with the devices' reset; the
+ * camera SoC's is on its line and stays
+ */
+static void ares_machine_reset(MachineState *machine, ResetType type)
+{
+    Atbm6461State *s = ATBM6461_MACHINE(machine);
+
+    s->resetting = true;
+    qemu_devices_reset(type);
+    s->resetting = false;
     ares_keep_stopped(s);
 }
+
+/* Saved only when the core does not run: older snapshots have no section */
+static bool ares_held_needed(void *opaque)
+{
+    Atbm6461State *s = opaque;
+
+    return s->held;
+}
+
+static const VMStateDescription vmstate_ares_held = {
+    .name = "atbm6461/held",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ares_held_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(held, Atbm6461State),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static void ares_uart_irq(void *opaque, int n, int level)
 {
@@ -802,6 +840,7 @@ static void ares_init(MachineState *machine)
     ares_load_rom(s);
     qemu_register_reset(ares_reset, s);
     qemu_add_vm_change_state_handler(ares_vm_state, s);
+    vmstate_register(NULL, 0, &vmstate_ares_held, s);
 }
 
 static void ares_class_init(ObjectClass *oc, const void *data)
@@ -814,6 +853,7 @@ static void ares_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "ATBM6461 Wi-Fi/IoT MCU (Andes V5), with the user's flash";
     mc->init = ares_init;
+    mc->reset = ares_machine_reset;
     mc->default_cpu_type = TYPE_RISCV_CPU_ANDES_ARES;
     mc->valid_cpu_types = valid_cpu_types;
     mc->no_floppy = 1;

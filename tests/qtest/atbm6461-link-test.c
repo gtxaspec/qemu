@@ -557,6 +557,69 @@ static void test_hold_stop_cont(const void *accel)
     counting_chip_done(&c);
 }
 
+static void hmp_ok(QTestState *qts, const char *cmd)
+{
+    g_autofree char *out = qtest_hmp(qts, "%s", cmd);
+
+    g_assert_cmpstr(out, ==, "");
+}
+
+static void test_snapshot(const void *accel)
+{
+    const char *img = g_getenv("QTEST_QEMU_IMG");
+    g_autofree char *disk = NULL, *cmd = NULL, *args = NULL;
+    g_autoptr(GError) err = NULL;
+    int fd, status;
+    Chip c;
+
+    if (!img) {
+        g_test_skip("no QTEST_QEMU_IMG");
+        return;
+    }
+    fd = g_file_open_tmp("atbm6461-snap-XXXXXX", &disk, &err);
+    g_assert_no_error(err);
+    close(fd);
+    cmd = g_strdup_printf("%s create -q -f qcow2 %s 16M", img, disk);
+    g_assert(g_spawn_command_line_sync(cmd, NULL, NULL, &status, &err));
+    g_assert_cmpint(status, ==, 0);
+    args = g_strdup_printf("-drive if=none,format=qcow2,file=%s", disk);
+    /* without the link, which blocks a snapshot */
+    counting_chip(&c, accel, false, args);
+
+    hmp_ok(c.qts, "savevm running");
+    for (int by = BY_HIF; by < BY_LINK; by++) {
+        g_autofree char *save = g_strdup_printf("savevm held%d", by);
+        g_autofree char *load = g_strdup_printf("loadvm held%d", by);
+        uint32_t boots;
+
+        hold(c.qts, c.fd, by, true);
+        assert_stands_still(c.qts);
+        boots = qtest_readl(c.qts, BOOTS);
+        hmp_ok(c.qts, save);
+        hold(c.qts, c.fd, by, false);
+        assert_runs(c.qts, boots + 1);
+
+        hmp_ok(c.qts, load);
+        assert_stands_still(c.qts);
+        g_assert_cmpuint(qtest_readl(c.qts, BOOTS), ==, boots);
+        hold(c.qts, c.fd, by, false);
+        assert_runs(c.qts, boots + 1);
+
+        /* a running core's snapshot, loaded while the core is held */
+        hold(c.qts, c.fd, by, true);
+        hmp_ok(c.qts, "loadvm running");
+        assert_runs(c.qts, 1);
+        hmp_ok(c.qts, load);
+        assert_stands_still(c.qts);
+        hold(c.qts, c.fd, by, false);
+        assert_runs(c.qts, boots + 1);
+        hmp_ok(c.qts, "loadvm running");
+        assert_runs(c.qts, 1);
+    }
+    counting_chip_done(&c);
+    unlink(disk);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -570,5 +633,7 @@ int main(int argc, char **argv)
                         test_hold_reset);
     qtest_add_data_func("/atbm6461-link/hold/stop-cont", "-accel tcg",
                         test_hold_stop_cont);
+    qtest_add_data_func("/atbm6461-link/hold/snapshot", "-accel tcg",
+                        test_snapshot);
     return g_test_run();
 }
