@@ -26,6 +26,7 @@ struct AtbmHeraNorState {
     uint8_t *data;
     uint8_t *pristine;          /* "restore-on-reset": the array as loaded */
     bool restore_on_reset;
+    bool keep_data;             /* this reset is not one that restores */
     BlockBackend *blk;
     QEMUTimer *timer;
 

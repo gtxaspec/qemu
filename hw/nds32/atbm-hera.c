@@ -473,6 +473,23 @@ static void atbm_hera_restart_later(AtbmHeraMachine *m)
 }
 
 /*
+ * The camera SoC's reset pin (or the chip's supply) resets the chip's
+ * devices as well as its core. RAM and the flash keep what they hold. Run
+ * on the core's thread, so the core is not in the middle of using them.
+ */
+static void atbm_hera_pin_reset_work(CPUState *cs, run_on_cpu_data data)
+{
+    AtbmHeraMachine *m = data.host_ptr;
+
+    m->resetting = true;
+    m->nor->keep_data = true;
+    bus_cold_reset(sysbus_get_default());
+    m->nor->keep_data = false;
+    m->resetting = false;
+    atbm_hera_restart_work(cs, data);
+}
+
+/*
  * Starting or resetting the machine resumes every core: one that is held,
  * or that the ROM refused to boot, is stopped again before it runs
  */
@@ -516,10 +533,11 @@ static void atbm_hera_machine_reset(MachineState *machine, ResetType type)
  * it from the entry when released; 2 is the watchdogs' reset stage, a
  * restart. A flash boot runs the ROM stand-in again after each restart.
  * 3 is the camera SoC's hold (the chip off or its reset pin, from the
- * link) and 4 the power-up that follows it, a reset of every device. 5 is
- * the watchdogs' last stage, which resets the machine: the link tells the
- * SoC first. 6 is the power controller's sleep: it holds the core while
- * the chip sleeps and restarts it on the wake, like 0.
+ * link), which resets the devices too, and 4 the power-up that follows it,
+ * a reset of every device. 5 is the watchdogs' last stage, which resets the
+ * machine: the link tells the SoC first. 6 is the power controller's sleep:
+ * it holds the core while the chip sleeps and restarts it on the wake,
+ * like 0.
  */
 
 static void atbm_hera_ctl(void *opaque, int n, int level)
@@ -549,6 +567,12 @@ static void atbm_hera_ctl(void *opaque, int n, int level)
     m->held = deposit32(m->held, n, 1, !!level);
     if (m->resetting) {
         /* the machine's reset restarts the core */
+        return;
+    }
+    if (n == 3 && level && !(was & BIT(3))) {
+        cpu_pause(m->cpu);
+        /* done before the link takes the SoC's next message */
+        run_on_cpu(m->cpu, atbm_hera_pin_reset_work, RUN_ON_CPU_HOST_PTR(m));
         return;
     }
     if (!was && m->held) {

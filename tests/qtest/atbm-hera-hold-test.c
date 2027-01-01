@@ -23,6 +23,11 @@
 #define HIF             0x0ab00000
 #define H_CONFIG        0x134
 #define CFG_CPU_RESET   0x4000
+#define H_INT_ENABLE    0x120
+#define DESC_ARMED      0x20000
+#define F_AHB           0x0c
+#define F_QUEUE         0x08
+#define F_BASE          0x10
 #define SMU             0x16100000
 #define SMU_CPU_CTRL    0x1000
 #define CPU_CTRL_HOLD   0x100
@@ -323,6 +328,48 @@ static void test_reset(const void *accel)
     chip_done(&c);
 }
 
+/* the host writes a word into function 1 */
+static void host_write(int fd, uint32_t reg, uint32_t val)
+{
+    uint32_t data = cpu_to_le32(val);
+
+    msg_put(fd, AHL_SDIO_WRITE, 1, reg, 4 | ATBM_HERA_LINK_INCR);
+    g_assert_cmpint(write(fd, &data, 4), ==, 4);
+    while (msg_get(fd) != AHL_ACK) {
+    }
+}
+
+/*
+ * The camera SoC's reset pin resets the chip's devices: what the last run
+ * armed takes no more of the host's writes, during the hold or after it
+ */
+static void test_pin_reset(const void *accel)
+{
+    const uint32_t buf = SRAM + 0x1000;
+    Chip c;
+
+    chip_start(&c, accel, true, "");
+    qtest_writel(c.qts, HIF + H_INT_ENABLE, 0xf);
+    qtest_writel(c.qts, HIF, DESC_ARMED | 0x1000);
+    host_write(c.fd, F_QUEUE, 0xaaaaaaaa);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+
+    qtest_writel(c.qts, HIF, DESC_ARMED | 0x1000);
+    hold(&c, BY_LINK, true);
+    g_assert_cmphex(qtest_readl(c.qts, HIF), ==, 0);
+    g_assert_cmphex(qtest_readl(c.qts, HIF + H_INT_ENABLE), ==, 0);
+    host_write(c.fd, F_QUEUE, 0x55555555);
+    host_write(c.fd, F_BASE, buf);
+    host_write(c.fd, F_AHB, 0x55555555);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+
+    hold(&c, BY_LINK, false);
+    assert_runs(&c, 2);
+    host_write(c.fd, F_QUEUE, 0x55555555);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+    chip_done(&c);
+}
+
 static void vm_stop_cont(QTestState *qts, bool run)
 {
     qtest_qmp_assert_success(qts, run ? "{'execute': 'cont'}"
@@ -452,6 +499,7 @@ int main(int argc, char **argv)
     } tests[] = {
         { "hold", test_hold },
         { "reset", test_reset },
+        { "pin-reset", test_pin_reset },
         { "stop-cont", test_stop_cont },
         { "rom-stopped", test_rom_stopped },
         { "snapshot", test_snapshot },

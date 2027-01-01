@@ -404,7 +404,7 @@ static void nor_reset_hold(Object *obj, ResetType type)
     qemu_set_irq(s->powered_down, 0);
     s->wsr_volatile = false;
     timer_del(s->timer);
-    if (s->pristine && memcmp(s->data, s->pristine, s->size)) {
+    if (s->pristine && !s->keep_data && memcmp(s->data, s->pristine, s->size)) {
         memcpy(s->data, s->pristine, s->size);
         memory_region_set_dirty(&s->array, 0, s->size);
         if (s->blk && blk_pwrite(s->blk, 0, s->size, s->data, 0) < 0) {
