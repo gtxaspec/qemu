@@ -1269,6 +1269,7 @@ typedef struct ImageSensorLineMode {
 
 typedef struct ImageSensorLineTime {
     uint16_t hts[2];            /* the line length's registers, high first */
+    uint16_t hts_reset;         /* what the part starts with in hts, 0: 0 */
     uint16_t vts[2];            /* the frame length's, 0: not modelled */
     uint8_t vts_mul;            /* lines to a count of it, 0: 1 */
     /*
@@ -4590,6 +4591,12 @@ static void image_sensor_reset_hold(Object *obj, ResetType type)
     for (int i = 0; i < ARRAY_SIZE(s->model->id) &&
                     (s->model->id[i].reg || s->model->id[i].val); i++) {
         s->regs[s->model->id[i].reg] = s->model->id[i].val;
+    }
+    if (s->model->line_time && s->model->line_time->hts_reset) {
+        const ImageSensorLineTime *lt = s->model->line_time;
+
+        s->regs[lt->hts[0]] = lt->hts_reset >> 8;
+        s->regs[lt->hts[1]] = lt->hts_reset & 0xff;
     }
 }
 

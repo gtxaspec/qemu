@@ -665,6 +665,35 @@ static void test_bound(void)
     g_assert_cmpfloat(fabs((double)got - 60 * SECONDS), <=, 3);
 }
 
+static uint8_t read_reg(QTestState *qts, uint16_t reg)
+{
+    qtest_writel(qts, I2C0 + 0x10, reg >> 8);
+    qtest_writel(qts, I2C0 + 0x10, reg & 0xff);
+    qtest_writel(qts, I2C0 + 0x10, 0x300);
+    return qtest_readl(qts, I2C0 + 0x10) & 0xff;
+}
+
+/*
+ * The SC4336P's T31 table writes no line length: the driver reads the
+ * part's own and takes the frame length for a rate from it
+ */
+static void test_sc4336p_own_length(void)
+{
+    const Write sig = { 0x36e9, 0x44 };
+    QTestState *qts = sensor_up("ingenic-t31", "sc4336p", 0x30, 2, &sig, 1, 0);
+    unsigned hts = read_reg(qts, 0x320c) << 8 | read_reg(qts, 0x320d);
+    unsigned vts;
+
+    g_assert_cmpuint(hts, ==, 2800);
+    vts = 126000000 / (hts * 15);
+    write_reg(qts, 2, 0x320e, vts >> 8);
+    write_reg(qts, 2, 0x320f, vts & 0xff);
+    write_reg(qts, 2, 0x0100, 1);
+    qtest_clock_step(qts, 100000000);
+    g_assert_cmpfloat(fabs((double)frames_in(qts, 2) - 30), <=, 1.5);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -679,5 +708,6 @@ int main(int argc, char **argv)
     qtest_add_func("sensor-line/follows-registers", test_follow);
     qtest_add_func("sensor-line/no-line-time", test_no_line_time);
     qtest_add_func("sensor-line/bound", test_bound);
+    qtest_add_func("sensor-line/sc4336p-own-length", test_sc4336p_own_length);
     return g_test_run();
 }
