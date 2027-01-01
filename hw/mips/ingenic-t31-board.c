@@ -198,40 +198,14 @@ static void ingenic_t31_board_init(MachineState *machine)
         const char *mname = MACHINE_GET_CLASS(machine)->name;
         bool is_sdhci = strstr(mname, "t32") || strstr(mname, "t33");
 
-        for (int i = 0; i < 2; i++) {
-            DriveInfo *di = drive_get(IF_SD, 0, i);
-            BlockBackend *blk = di ? blk_by_legacy_dinfo(di) : NULL;
-            DeviceState *card;
-            BusState *bus;
+        BusState *bus[2];
 
-            if (!blk) {
-                continue;
-            }
-            if (is_sdhci) {
-                bus = qdev_get_child_bus(DEVICE(&s->sdhci[i]), "sd-bus");
-            } else {
-                bus = BUS(&s->msc[i].sdbus);
-            }
-            if (!bus) {
-                error_report("ingenic-t31: msc%d sd-bus not found", i);
-                exit(1);
-            }
-            /*
-             * Default to an SD card. Setting INGENIC_EMMC in the environment
-             * attaches an eMMC instead, so the bootrom's MMC (vs SD) init path
-             * can be exercised for analysis. eMMC and SD-card both derive from
-             * sdmmc-common and bind to the same sd-bus.
-             */
-            if (getenv("INGENIC_EMMC")) {
-                card = qdev_new(TYPE_EMMC);
-            } else {
-                card = qdev_new(TYPE_SD_CARD);
-                /* Busy on the first ACMD41, as real cards: ROMs poll twice */
-                qdev_prop_set_uint8(card, "acmd41-busy", 1);
-            }
-            qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
-            qdev_realize_and_unref(card, bus, &error_fatal);
+        for (int i = 0; i < 2; i++) {
+            bus[i] = is_sdhci
+                     ? qdev_get_child_bus(DEVICE(&s->sdhci[i]), "sd-bus")
+                     : BUS(&s->msc[i].sdbus);
         }
+        ingenic_attach_cards(machine, bus);
     }
 
     /* SDRAM */
@@ -513,7 +487,7 @@ static void ingenic_t31_machine_init(MachineClass *mc)
  * discoverability (-M ingenic-t20, -M ingenic-t10) but they all run
  * the same board_init and SoC model.
  */
-DEFINE_MACHINE("ingenic-t31", ingenic_t31_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t31", ingenic_t31_machine_init)
 
 static void ingenic_t20_machine_init(MachineClass *mc)
 {
@@ -528,7 +502,7 @@ static void ingenic_t20_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t20", ingenic_t20_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t20", ingenic_t20_machine_init)
 
 static void ingenic_t21_machine_init(MachineClass *mc)
 {
@@ -543,7 +517,7 @@ static void ingenic_t21_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t21", ingenic_t21_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t21", ingenic_t21_machine_init)
 
 static void ingenic_t23_machine_init(MachineClass *mc)
 {
@@ -558,7 +532,7 @@ static void ingenic_t23_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t23", ingenic_t23_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t23", ingenic_t23_machine_init)
 
 static void ingenic_t30_machine_init(MachineClass *mc)
 {
@@ -573,7 +547,7 @@ static void ingenic_t30_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t30", ingenic_t30_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t30", ingenic_t30_machine_init)
 
 static void ingenic_t32_machine_init(MachineClass *mc)
 {
@@ -588,7 +562,7 @@ static void ingenic_t32_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t32", ingenic_t32_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t32", ingenic_t32_machine_init)
 
 static void ingenic_t33_machine_init(MachineClass *mc)
 {
@@ -603,7 +577,7 @@ static void ingenic_t33_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t33", ingenic_t33_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t33", ingenic_t33_machine_init)
 
 static void ingenic_t10_machine_init(MachineClass *mc)
 {
@@ -618,4 +592,4 @@ static void ingenic_t10_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t10", ingenic_t10_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t10", ingenic_t10_machine_init)

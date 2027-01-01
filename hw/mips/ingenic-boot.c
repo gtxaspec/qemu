@@ -25,6 +25,8 @@
 #include "hw/mips/ingenic-boot.h"
 #include "hw/misc/ingenic-nemc.h"
 #include "hw/sensor/image-sensor.h"
+#include "hw/sd/sd.h"
+#include "hw/core/qdev-properties.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -553,6 +555,114 @@ void ingenic_bus_floor(Object *owner, hwaddr base)
     memory_region_add_subregion_overlap(get_system_memory(), base, mr, -100);
 }
 
+static bool ingenic_slot_is_emmc(int slot)
+{
+    IngenicMachineState *ms;
+
+    ms = (IngenicMachineState *)object_dynamic_cast(qdev_get_machine(),
+                                                    TYPE_INGENIC_MACHINE);
+    return ms && ms->emmc[slot];
+}
+
+void ingenic_attach_cards(MachineState *machine, BusState *const bus[2])
+{
+    IngenicMachineState *ms = INGENIC_MACHINE(machine);
+
+    for (int i = 0; i < 2; i++) {
+        DriveInfo *di = drive_get(IF_SD, 0, i);
+        BlockBackend *blk = di ? blk_by_legacy_dinfo(di) : NULL;
+        DeviceState *card;
+
+        if (!blk) {
+            if (ms->emmc[i]) {
+                error_report("msc%d=emmc needs its contents: "
+                             "-drive file=<image>,format=raw,if=sd,index=%d",
+                             i, i);
+                exit(1);
+            }
+            continue;
+        }
+        if (ms->emmc[i]) {
+            card = qdev_new(TYPE_EMMC);
+        } else {
+            card = qdev_new(TYPE_SD_CARD);
+            /* Busy on the first ACMD41, as real cards: ROMs poll twice */
+            qdev_prop_set_uint8(card, "acmd41-busy", 1);
+        }
+        qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
+        qdev_realize_and_unref(card, bus[i], &error_fatal);
+    }
+}
+
+static char *ingenic_get_slot(Object *obj, int slot)
+{
+    return g_strdup(INGENIC_MACHINE(obj)->emmc[slot] ? "emmc" : "sd");
+}
+
+static void ingenic_set_slot(Object *obj, int slot, const char *value,
+                             Error **errp)
+{
+    if (strcmp(value, "sd") && strcmp(value, "emmc")) {
+        error_setg(errp, "msc%d: '%s' is neither sd nor emmc", slot, value);
+        return;
+    }
+    INGENIC_MACHINE(obj)->emmc[slot] = !strcmp(value, "emmc");
+}
+
+static char *ingenic_get_msc0(Object *obj, Error **errp)
+{
+    return ingenic_get_slot(obj, 0);
+}
+
+static void ingenic_set_msc0(Object *obj, const char *value, Error **errp)
+{
+    ingenic_set_slot(obj, 0, value, errp);
+}
+
+static char *ingenic_get_msc1(Object *obj, Error **errp)
+{
+    return ingenic_get_slot(obj, 1);
+}
+
+static void ingenic_set_msc1(Object *obj, const char *value, Error **errp)
+{
+    ingenic_set_slot(obj, 1, value, errp);
+}
+
+void ingenic_machine_compat(MachineClass *mc)
+{
+    /* a current part: eMMC 5.1 */
+    static GlobalProperty compat[] = {
+        { TYPE_EMMC, "ext-csd-rev", "8" },
+    };
+
+    compat_props_add(mc->compat_props, compat, G_N_ELEMENTS(compat));
+}
+
+static void ingenic_machine_class_init(ObjectClass *oc, const void *data)
+{
+    object_class_property_add_str(oc, "msc0", ingenic_get_msc0,
+                                  ingenic_set_msc0);
+    object_class_property_set_description(oc, "msc0",
+        "What is on the first MMC controller: sd (default) or emmc");
+    object_class_property_add_str(oc, "msc1", ingenic_get_msc1,
+                                  ingenic_set_msc1);
+    object_class_property_set_description(oc, "msc1",
+        "What is on the second MMC controller: sd (default) or emmc");
+}
+
+static const TypeInfo ingenic_machine_types[] = {
+    {
+        .name          = TYPE_INGENIC_MACHINE,
+        .parent        = TYPE_MACHINE,
+        .abstract      = true,
+        .instance_size = sizeof(IngenicMachineState),
+        .class_init    = ingenic_machine_class_init,
+    },
+};
+
+DEFINE_TYPES(ingenic_machine_types)
+
 bool ingenic_sd_cd_connect(DeviceState *slot, DeviceState *gpio,
                            const char *pin, int ref, Error **errp)
 {
@@ -561,7 +671,8 @@ bool ingenic_sd_cd_connect(DeviceState *slot, DeviceState *gpio,
     int n;
 
     if (!pin || !pin[0] || !strcmp(pin, "auto")) {
-        n = drive_get(IF_SD, 0, 0) ? ref : -1;
+        /* a soldered eMMC has no socket, so no switch */
+        n = drive_get(IF_SD, 0, 0) && !ingenic_slot_is_emmc(0) ? ref : -1;
     } else if (!strcmp(pin, "none") || !strcmp(pin, "-1")) {
         n = -1;
     } else if (qemu_toupper(pin[0]) == 'P' && pin[1] &&

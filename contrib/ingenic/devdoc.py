@@ -4,7 +4,7 @@
 # model itself.
 #
 # What it reads:
-#   - the machine names (DEFINE_MACHINE in hw/mips/ingenic-*-board.c) and
+#   - the machine names (DEFINE_INGENIC_MACHINE in hw/mips/ingenic-*-board.c) and
 #     the variant tables of hw/mips/ingenic-*-soc.c
 #   - the census table tests/qtest/ingenic-census-regs.inc
 #   - the built qemu-system-mipsel: for each machine and variant, "info
@@ -62,8 +62,9 @@ def machines_and_socs():
         m = re.fullmatch(r"ingenic-(t31|t40|a1)-board\.c", fn)
         if not m:
             continue
-        for name in re.findall(r'DEFINE_MACHINE\("(ingenic-[a-z0-9]+)"',
-                               read("hw/mips/" + fn)):
+        for name in re.findall(
+                r'DEFINE_INGENIC_MACHINE\("(ingenic-[a-z0-9]+)"',
+                read("hw/mips/" + fn)):
             out[name] = "ingenic-" + m.group(1)
     return out
 

@@ -213,25 +213,13 @@ static void ingenic_t40_board_init(MachineState *machine)
                                     s->cpu[i]->env.irq[4]);
     }
 
-    /* Attach SD/MMC cards */
-    for (int i = 0; i < 2; i++) {
-        DriveInfo *di = drive_get(IF_SD, 0, i);
-        BlockBackend *blk = di ? blk_by_legacy_dinfo(di) : NULL;
-        BusState *bus;
+    {
+        BusState *const bus[2] = {
+            qdev_get_child_bus(DEVICE(&s->sdhci[0]), "sd-bus"),
+            qdev_get_child_bus(DEVICE(&s->sdhci[1]), "sd-bus"),
+        };
 
-        if (!blk) {
-            continue;
-        }
-        bus = qdev_get_child_bus(DEVICE(&s->sdhci[i]), "sd-bus");
-        if (!bus) {
-            error_report("ingenic-t40: msc%d sd-bus not found", i);
-            exit(1);
-        }
-        DeviceState *card = qdev_new(TYPE_SD_CARD);
-        /* Busy on the first ACMD41, as real cards: the ROM polls twice */
-        qdev_prop_set_uint8(card, "acmd41-busy", 1);
-        qdev_prop_set_drive_err(card, "drive", blk, &error_fatal);
-        qdev_realize_and_unref(card, bus, &error_fatal);
+        ingenic_attach_cards(machine, bus);
     }
 
     memory_region_init_alias(ram_low, OBJECT(machine), "ingenic-t40.sdram-low",
@@ -443,7 +431,7 @@ static void ingenic_t40_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t40", ingenic_t40_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t40", ingenic_t40_machine_init)
 
 static void ingenic_t41_machine_init(MachineClass *mc)
 {
@@ -459,4 +447,4 @@ static void ingenic_t41_machine_init(MachineClass *mc)
     machine_add_audiodev_property(mc);
 }
 
-DEFINE_MACHINE("ingenic-t41", ingenic_t41_machine_init)
+DEFINE_INGENIC_MACHINE("ingenic-t41", ingenic_t41_machine_init)

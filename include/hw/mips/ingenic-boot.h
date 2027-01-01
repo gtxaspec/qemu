@@ -13,6 +13,31 @@
 #include "hw/core/boards.h"
 #include "target/mips/cpu.h"
 
+#define TYPE_INGENIC_MACHINE MACHINE_TYPE_NAME("ingenic-base")
+
+typedef struct {
+    MachineState parent_obj;
+    bool emmc[2];       /* msc0= and msc1=: soldered eMMC, else an SD card */
+} IngenicMachineState;
+
+DECLARE_INSTANCE_CHECKER(IngenicMachineState, INGENIC_MACHINE,
+                         TYPE_INGENIC_MACHINE)
+
+/* The defaults every Ingenic machine adds to its own */
+void ingenic_machine_compat(MachineClass *mc);
+
+#define DEFINE_INGENIC_MACHINE(namestr, initfn) \
+    static void initfn##_ingenic(MachineClass *mc) \
+    { \
+        initfn(mc); \
+        ingenic_machine_compat(mc); \
+    } \
+    DEFINE_MACHINE_EXTENDED(namestr, INGENIC_MACHINE, IngenicMachineState, \
+                            initfn##_ingenic, false, false, NULL)
+
+/* A card or an eMMC for each slot that has a drive, -drive if=sd,index= */
+void ingenic_attach_cards(MachineState *machine, BusState *const bus[2]);
+
 typedef struct {
     bool camera;    /* thingino reserves rmem for media; not on an NVR */
     bool ispmem;    /* T10 and T20 reserve 8 MiB more, below rmem */
