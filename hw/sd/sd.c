@@ -166,6 +166,7 @@ struct SDState {
     uint64_t rpmb_part_size;
     BlockBackend *blk;
     uint8_t boot_config;
+    uint8_t ext_csd_rev;    /* of an eMMC: 5 (4.41), 7 (5.0) or 8 (5.1) */
 
     const SDProto *proto;
 
@@ -341,6 +342,11 @@ static void sd_set_voltage(SDState *sd, uint16_t millivolts)
     case 3001 ... 3600: /* SD_VOLTAGE_3_3V */
     case 2001 ... 3000: /* SD_VOLTAGE_3_0V */
         break;
+    case 1700 ... 1950: /* an eMMC's 1.8 V I/O, for HS200 and HS400 */
+        if (sd_is_emmc(sd)) {
+            break;
+        }
+        /* fall through */
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "SD card voltage not supported: %.3fV",
                       millivolts / 1000.f);
@@ -543,6 +549,19 @@ static void emmc_set_ext_csd(SDState *sd, uint64_t size)
     sd->ext_csd[EXT_CSD_REV] = 5;
     sd->ext_csd[EXT_CSD_RPMB_MULT] = sd->rpmb_part_size / (128 * KiB);
     sd->ext_csd[EXT_CSD_PARTITION_SUPPORT] = 0b111;
+    if (sd->ext_csd_rev >= 7) {
+        /* HS26, HS52, DDR52, and HS200 and HS400 at 1.8 V */
+        sd->ext_csd[EXT_CSD_CARD_TYPE] = 0x57;
+        sd->ext_csd[EXT_CSD_REV] = sd->ext_csd_rev;
+        sd->ext_csd[EXT_CSD_DRIVER_STRENGTH] = 0x01; /* type 0 only */
+        sd->ext_csd[EXT_CSD_PART_SWITCH_TIME] = 0x01; /* 10 ms units */
+        sd->ext_csd[EXT_CSD_GENERIC_CMD6_TIME] = 0x0a;
+        sd->ext_csd[EXT_CSD_POWER_OFF_LONG_TIME] = 0x3c;
+        sd->ext_csd[EXT_CSD_SEC_FEATURE_SUPPORT] = EXT_CSD_SEC_GB_CL_EN;
+        sd->ext_csd[EXT_CSD_TRIM_MULT] = 0x01;
+        /* in KiB */
+        stl_le_p(&sd->ext_csd[EXT_CSD_CACHE_SIZE], 4096);
+    }
 
     /* Mode segment (RW) */
     sd->ext_csd[EXT_CSD_PART_CONFIG] = sd->boot_config;
@@ -998,6 +1017,9 @@ static const BlockDevOps sd_block_ops = {
     .change_media_cb = sd_cardchange,
 };
 
+/* soldered: without a change_media_cb its medium cannot be ejected */
+static const BlockDevOps emmc_block_ops;
+
 static bool sd_ocr_vmstate_needed(void *opaque)
 {
     SDState *sd = opaque;
@@ -1355,7 +1377,72 @@ exit:
     trace_sdcard_rpmb_write_block(req, lduw_be_p(&sd->rpmb.result.result));
 }
 
-static void sd_erase(SDState *sd)
+/* An erase group, in sectors */
+static uint32_t emmc_erase_group(SDState *sd)
+{
+    if (sd->ext_csd[EXT_CSD_ERASE_GROUP_DEF] & 1) {
+        return sd->ext_csd[EXT_CSD_HC_ERASE_GRP_SIZE] * (512 * KiB / 512);
+    }
+    /* the CSD's ERASE_GRP_SIZE and ERASE_GRP_MULT */
+    return (extract32(sd->csd[10], 2, 5) + 1) *
+           ((extract32(sd->csd[10], 0, 2) << 3 |
+             extract32(sd->csd[11], 5, 3)) + 1);
+}
+
+/*
+ * CMD38 of an eMMC (JESD84-B51 6.6.9 to 6.6.11): an argument of 0 erases
+ * whole erase groups, TRIM (1) and DISCARD (3) single sectors. Either reads
+ * as 0 afterwards, as ERASED_MEM_CONT says.
+ */
+static void emmc_erase(SDState *sd, uint32_t arg)
+{
+    uint64_t start = sd->erase_start, end = sd->erase_end;
+    bool sectors = arg == 1 || arg == 3;
+    uint64_t len;
+
+    if (start == INVALID_ADDRESS || end == INVALID_ADDRESS) {
+        sd->card_status |= ERASE_SEQ_ERROR;
+        goto out;
+    }
+    if (arg && !(sectors && sd->ext_csd_rev >= 6)) {
+        sd->card_status |= R_CSR_ERASE_PARAM_MASK;
+        goto out;
+    }
+    if (!FIELD_EX32(sd->ocr, OCR, CARD_CAPACITY)) {
+        start >>= HWBLOCK_SHIFT;
+        end >>= HWBLOCK_SHIFT;
+    }
+    if (!sectors) {
+        uint32_t group = emmc_erase_group(sd);
+
+        start = QEMU_ALIGN_DOWN(start, group);
+        end = QEMU_ALIGN_DOWN(end, group) + group - 1;
+        end = MIN(end, (sd->size >> HWBLOCK_SHIFT) - 1);
+    }
+    if (end < start || end >= sd->size >> HWBLOCK_SHIFT) {
+        sd->card_status |= OUT_OF_RANGE;
+        goto out;
+    }
+    sd->csd[14] |= 0x40;
+
+    len = (end - start + 1) << HWBLOCK_SHIFT;
+    start = (start << HWBLOCK_SHIFT) + sd_part_offset(sd);
+    while (sd->blk && len) {
+        uint64_t n = MIN(len, 1 * GiB);
+
+        if (blk_pwrite_zeroes(sd->blk, start, n, BDRV_REQ_MAY_UNMAP) < 0) {
+            sd->card_status |= R_CSR_ERROR_MASK;
+            break;
+        }
+        start += n;
+        len -= n;
+    }
+out:
+    sd->erase_start = INVALID_ADDRESS;
+    sd->erase_end = INVALID_ADDRESS;
+}
+
+static void sd_erase(SDState *sd, uint32_t arg)
 {
     uint64_t erase_start = sd->erase_start;
     uint64_t erase_end = sd->erase_end;
@@ -1365,6 +1452,10 @@ static void sd_erase(SDState *sd)
     int erase_len = 1 << HWBLOCK_SHIFT;
 
     trace_sdcard_erase(sd->erase_start, sd->erase_end);
+    if (sd_is_emmc(sd)) {
+        emmc_erase(sd, arg);
+        return;
+    }
     if (sd->erase_start == INVALID_ADDRESS
             || sd->erase_end == INVALID_ADDRESS) {
         sd->card_status |= ERASE_SEQ_ERROR;
@@ -1466,6 +1557,25 @@ static void emmc_function_switch(SDState *sd, uint32_t arg)
     case EXT_CSD_ACCESS_MODE_WRITE_BYTE:
         b = value;
         break;
+    }
+
+    /* a mode or a width the card type does not list is refused */
+    if (index == EXT_CSD_HS_TIMING && (b & 0xf) > (sd->ext_csd_rev >= 7 ?
+                                                   3 : 1)) {
+        sd->card_status |= R_CSR_SWITCH_ERROR_MASK;
+        return;
+    }
+    if (index == EXT_CSD_BUS_WIDTH && b != 0 && b != 1 && b != 2 &&
+        !(sd->ext_csd_rev >= 7 && (b == 5 || b == 6))) {
+        sd->card_status |= R_CSR_SWITCH_ERROR_MASK;
+        return;
+    }
+    if (index == EXT_CSD_FLUSH_CACHE && sd->ext_csd_rev >= 6) {
+        /* write-only: it flushes and reads 0 */
+        if ((b & 1) && sd->blk && blk_flush(sd->blk) < 0) {
+            sd->card_status |= R_CSR_ERROR_MASK;
+        }
+        return;
     }
 
     if (index == EXT_CSD_PART_CONFIG) {
@@ -2042,6 +2152,45 @@ static sd_rsp_type_t sd_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
                                  sizeof(sd_tuning_block_pattern4));
 }
 
+/* JESD84-B51's HS200 tuning block for an 8-bit bus */
+static const uint8_t emmc_tuning_block_pattern8[128] = {
+    0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0x00,
+    0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc, 0xcc,
+    0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff, 0xff,
+    0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee, 0xff,
+    0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd, 0xdd,
+    0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff, 0xbb,
+    0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff, 0xff,
+    0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee, 0xff,
+    0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00,
+    0x00, 0xff, 0xff, 0xcc, 0xcc, 0xcc, 0x33, 0xcc,
+    0xcc, 0xcc, 0x33, 0x33, 0xcc, 0xcc, 0xcc, 0xff,
+    0xff, 0xff, 0xee, 0xff, 0xff, 0xff, 0xee, 0xee,
+    0xff, 0xff, 0xff, 0xdd, 0xff, 0xff, 0xff, 0xdd,
+    0xdd, 0xff, 0xff, 0xff, 0xbb, 0xff, 0xff, 0xff,
+    0xbb, 0xbb, 0xff, 0xff, 0xff, 0x77, 0xff, 0xff,
+    0xff, 0x77, 0x77, 0xff, 0x77, 0xbb, 0xdd, 0xee,
+};
+
+/* CMD21: HS200's tuning block, as wide as the bus */
+static sd_rsp_type_t emmc_cmd_SEND_TUNING_BLOCK(SDState *sd, SDRequest req)
+{
+    uint8_t width = sd->ext_csd[EXT_CSD_BUS_WIDTH];
+
+    if (sd->ext_csd_rev < 7 || (width != 1 && width != 2)) {
+        return sd_cmd_illegal(sd, req);
+    }
+    if (sd->state != sd_transfer_state) {
+        return sd_invalid_state_for_cmd(sd, req);
+    }
+    if (width == 2) {
+        return sd_cmd_to_sendingdata(sd, req, 0, emmc_tuning_block_pattern8,
+                                     sizeof(emmc_tuning_block_pattern8));
+    }
+    return sd_cmd_to_sendingdata(sd, req, 0, sd_tuning_block_pattern4,
+                                 sizeof(sd_tuning_block_pattern4));
+}
+
 /* CMD23 */
 static sd_rsp_type_t sd_cmd_SET_BLOCK_COUNT(SDState *sd, SDRequest req)
 {
@@ -2200,7 +2349,7 @@ static sd_rsp_type_t sd_cmd_ERASE(SDState *sd, SDRequest req)
     }
 
     sd->state = sd_programming_state;
-    sd_erase(sd);
+    sd_erase(sd, req.arg);
     /* Bzzzzzzztt .... Operation complete.  */
     sd->state = sd_transfer_state;
     return sd_r1b;
@@ -2903,6 +3052,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
     case 13: /* ACMD13: SD_STATUS */
     case 17: /* CMD17:  READ_SINGLE_BLOCK */
     case 19: /* CMD19:  SEND_TUNING_BLOCK (SD) */
+    case 21: /* CMD21:  SEND_TUNING_BLOCK (eMMC) */
     case 22: /* ACMD22: SEND_NUM_WR_BLOCKS */
     case 30: /* CMD30:  SEND_WRITE_PROT */
     case 51: /* ACMD51: SEND_SCR */
@@ -3098,6 +3248,7 @@ static const SDProto sd_proto_emmc = {
         [17] = {2,  sd_adtc, "READ_SINGLE_BLOCK", sd_cmd_READ_SINGLE_BLOCK},
         [19] = {0,  sd_adtc, "BUSTEST_W", sd_cmd_unimplemented},
         [20] = {3,  sd_adtc, "WRITE_DAT_UNTIL_STOP", sd_cmd_unimplemented},
+        [21] = {2,  sd_adtc, "SEND_TUNING_BLOCK", emmc_cmd_SEND_TUNING_BLOCK},
         [23] = {2,  sd_ac,   "SET_BLOCK_COUNT", sd_cmd_SET_BLOCK_COUNT},
         [24] = {4,  sd_adtc, "WRITE_SINGLE_BLOCK", sd_cmd_WRITE_SINGLE_BLOCK},
         [26] = {4,  sd_adtc, "PROGRAM_CID", emmc_cmd_PROGRAM_CID},
@@ -3210,7 +3361,8 @@ static void sd_realize(DeviceState *dev, Error **errp)
         if (ret < 0) {
             return;
         }
-        blk_set_dev_ops(sd->blk, &sd_block_ops, sd);
+        blk_set_dev_ops(sd->blk, sd_is_emmc(sd) ? &emmc_block_ops
+                                                : &sd_block_ops, sd);
     }
     if (!QEMU_IS_ALIGNED(sd->boot_part_size, 128 * KiB) ||
         sd->boot_part_size > 255 * 128 * KiB) {
@@ -3259,6 +3411,11 @@ static void emmc_realize(DeviceState *dev, Error **errp)
     SDState *sd = SDMMC_COMMON(dev);
 
     sd->spec_version = SD_PHY_SPECv3_01_VERS; /* Actually v4.5 */
+    if (sd->ext_csd_rev != 5 && sd->ext_csd_rev != 7 && sd->ext_csd_rev != 8) {
+        error_setg(errp, "ext-csd-rev is 5 (eMMC 4.41), 7 (5.0) or 8 (5.1), "
+                   "not %u", sd->ext_csd_rev);
+        return;
+    }
 
     sd_realize(dev, errp);
 }
@@ -3276,6 +3433,7 @@ static const Property sd_properties[] = {
 static const Property emmc_properties[] = {
     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
+    DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 5),
     DEFINE_PROP_UINT64("rpmb-partition-size", SDState, rpmb_part_size, 0),
     DEFINE_PROP_STRING("auth-key", SDState, preset_auth_key),
 };

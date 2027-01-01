@@ -111,6 +111,7 @@ DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SDMMC_COMMON, TYPE_SDMMC_COMMON)
 #define EXT_CSD_HPI_FEATURES            503
 #define EXT_CSD_S_CMD_SET               504
 
+#define EXT_CSD_SEC_GB_CL_EN                    (1 << 4) /* TRIM */
 #define EXT_CSD_WR_REL_PARAM_EN                 (1 << 2)
 #define EXT_CSD_WR_REL_PARAM_EN_RPMB_REL_WR     (1 << 4)
 
