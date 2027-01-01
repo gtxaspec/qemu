@@ -397,8 +397,10 @@ typedef struct {
     int fd;
 } Chip;
 
-static void counting_chip(Chip *c, const char *accel)
+static void counting_chip(Chip *c, const char *accel, bool with_link,
+                          const char *args)
 {
+    g_autofree char *link = NULL;
     AtbmHeraLinkMsg m;
 
     c->flash = g_strdup_printf("%s/atbm6461-hold-%d.bin", g_get_tmp_dir(),
@@ -406,21 +408,29 @@ static void counting_chip(Chip *c, const char *accel)
     c->sock = g_strdup_printf("%s/atbm6461-hold-%d.sock", g_get_tmp_dir(),
                               getpid());
     make_counting_flash(c->flash);
+    if (with_link) {
+        link = g_strdup_printf("-chardev socket,id=hl,path=%s,server=on,"
+                               "wait=off -global atbm-hera-link.chardev=hl",
+                               c->sock);
+    }
     c->qts = qtest_initf("-machine atbm6461 -serial null -serial null %s "
-                         "-drive if=mtd,format=raw,file=%s,snapshot=on "
-                         "-chardev socket,id=hl,path=%s,server=on,wait=off "
-                         "-global atbm-hera-link.chardev=hl",
-                         accel, c->flash, c->sock);
-    c->fd = unix_connect(c->sock, &error_abort);
-    get(c->fd, &m);
-    g_assert_cmpint(m.type, ==, AHL_HELLO);
-    put(c->fd, AHL_HELLO, 0, 0, ATBM_HERA_LINK_VERSION, NULL, 0);
+                         "-drive if=mtd,format=raw,file=%s,snapshot=on %s %s",
+                         accel, c->flash, link ?: "", args);
+    c->fd = -1;
+    if (with_link) {
+        c->fd = unix_connect(c->sock, &error_abort);
+        get(c->fd, &m);
+        g_assert_cmpint(m.type, ==, AHL_HELLO);
+        put(c->fd, AHL_HELLO, 0, 0, ATBM_HERA_LINK_VERSION, NULL, 0);
+    }
     assert_runs(c->qts, 1);
 }
 
 static void counting_chip_done(Chip *c)
 {
-    close(c->fd);
+    if (c->fd >= 0) {
+        close(c->fd);
+    }
     qtest_quit(c->qts);
     unlink(c->sock);
     unlink(c->flash);
@@ -433,7 +443,7 @@ static void test_hold(const void *accel)
     uint32_t boots = 1;
     Chip c;
 
-    counting_chip(&c, accel);
+    counting_chip(&c, accel, true, "");
     for (int i = 0; i < 20; i++) {
         hold(c.qts, c.fd, i % N_BY, true);
         assert_stands_still(c.qts);
@@ -492,7 +502,7 @@ static void test_hold_reset(const void *accel)
 {
     Chip c;
 
-    counting_chip(&c, accel);
+    counting_chip(&c, accel, true, "");
     for (int by = BY_HIF; by < BY_LINK; by++) {
         hold(c.qts, c.fd, by, true);
         system_reset(c.qts);
@@ -518,6 +528,35 @@ static void test_hold_reset(const void *accel)
     counting_chip_done(&c);
 }
 
+static void vm_stop_cont(QTestState *qts, bool run)
+{
+    qtest_qmp_assert_success(qts, run ? "{'execute': 'cont'}"
+                                      : "{'execute': 'stop'}");
+    qtest_qmp_eventwait(qts, run ? "RESUME" : "STOP");
+}
+
+static void test_hold_stop_cont(const void *accel)
+{
+    uint32_t boots = 1;
+    Chip c;
+
+    counting_chip(&c, accel, true, "");
+    for (int by = BY_HIF; by < N_BY; by++) {
+        hold(c.qts, c.fd, by, true);
+        vm_stop_cont(c.qts, false);
+        vm_stop_cont(c.qts, true);
+        assert_stands_still(c.qts);
+
+        /* let go while the VM is stopped: runs when the VM does */
+        vm_stop_cont(c.qts, false);
+        hold(c.qts, c.fd, by, false);
+        assert_stands_still(c.qts);
+        vm_stop_cont(c.qts, true);
+        assert_runs(c.qts, ++boots);
+    }
+    counting_chip_done(&c);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -529,5 +568,7 @@ int main(int argc, char **argv)
                         "-accel tcg -icount shift=auto,sleep=on", test_hold);
     qtest_add_data_func("/atbm6461-link/hold/reset", "-accel tcg",
                         test_hold_reset);
+    qtest_add_data_func("/atbm6461-link/hold/stop-cont", "-accel tcg",
+                        test_hold_stop_cont);
     return g_test_run();
 }

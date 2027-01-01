@@ -544,7 +544,25 @@ static void ares_ctl(void *opaque, int n, int level)
         ares_restart_later(s);
     } else if (was && !s->held) {
         ares_restart_later(s);
-        cpu_resume(CPU(&s->cpus.harts[0]));
+        /* in a stopped VM the core runs again when the VM does */
+        if (runstate_is_running()) {
+            cpu_resume(CPU(&s->cpus.harts[0]));
+        }
+    }
+}
+
+/* Starting or resetting the machine resumes every core, a held one too */
+static void ares_keep_stopped(Atbm6461State *s)
+{
+    if (s->held) {
+        ares_restart_later(s);
+    }
+}
+
+static void ares_vm_state(void *opaque, bool running, RunState state)
+{
+    if (running) {
+        ares_keep_stopped(opaque);
     }
 }
 
@@ -573,10 +591,7 @@ static void ares_reset(void *opaque)
         address_space_set(&address_space_memory, ram[i]->addr, 0,
                           memory_region_size(ram[i]), MEMTXATTRS_UNSPECIFIED);
     }
-    /* a system reset resumes every core, one the SoC holds included */
-    if (s->held) {
-        ares_restart_later(s);
-    }
+    ares_keep_stopped(s);
 }
 
 static void ares_uart_irq(void *opaque, int n, int level)
@@ -786,6 +801,7 @@ static void ares_init(MachineState *machine)
     s->plicsw_irq = qdev_get_gpio_in(DEVICE(qemu_get_cpu(0)), IRQ_M_SOFT);
     ares_load_rom(s);
     qemu_register_reset(ares_reset, s);
+    qemu_add_vm_change_state_handler(ares_vm_state, s);
 }
 
 static void ares_class_init(ObjectClass *oc, const void *data)
