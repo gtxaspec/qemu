@@ -22,7 +22,9 @@
  * hold what is written, reset to 0 except:
  *
  *   PMTOP (0x001E) 0x00     device ID 0xF9
- *   DIDKEY (0x0038) 0x70    boot strap: SPI NOR, skip SD (0x0A02)
+ *   DIDKEY (0x0038) 0x70    the boot type the straps select, the
+ *                           "boot-strap" property: SPI NOR, skip SD
+ *                           (0x0A02) unless it says otherwise
  *   MAILBOX (0x1004) 0x0F   package in bits 12:11
  *   ATOP (0x1010), MIUPLL (0x1031), MIU_DIG (0x1012), MIU protect
  *   (0x1659): the DRAM set-up the IPL leaves
@@ -97,6 +99,7 @@
 #define L3_FLUSH_STATUS_VAL     0x7f00      /* bit 12: done */
 #define CPUPLL_LPF_STATUS       IDX(BANK_CPUPLL, 0x5d)
 #define CPUPLL_LPF_DONE         0x0001
+#define DIDKEY_BOOT_TYPE        IDX(BANK_DIDKEY, 0x70)
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
 #define FCIE0_RST               IDX(BANK_FCIE0, 0x3f)
@@ -144,7 +147,6 @@ static const struct {
     { IDX(BANK_PMTOP, 0x00), 0x00f9 },          /* soc_id 249 */
     { IDX(BANK_PMTOP, 0x01), 0x0000 },          /* chip version U01 */
     { IDX(BANK_PMTOP, 0x67), 0x0000 },          /* revision 1 */
-    { IDX(BANK_DIDKEY, 0x70), 0x0a02 },
     /* One unit's trim values; they differ from part to part */
     { IDX(BANK_OTP2, 0x0a), 0x011e },
     { IDX(BANK_OTP2, 0x0b), 0x00e4 },
@@ -248,6 +250,7 @@ static void sstar_riu_reset_hold(Object *obj, ResetType type)
     for (int i = 0; i < ARRAY_SIZE(riu_presets); i++) {
         s->regs[riu_presets[i].idx] = riu_presets[i].value;
     }
+    s->regs[DIDKEY_BOOT_TYPE] = s->boot_strap;
     s->regs[MAILBOX_PARTNAME] = deposit32(0, 11, 2, s->package);
     /* DRAM size = 2^(20 + n) bytes */
     s->regs[MIU_PROTECT_DDR_SIZE] = ctz64(s->dram_size) - 20;
@@ -301,6 +304,7 @@ static const VMStateDescription vmstate_sstar_riu = {
 static const Property sstar_riu_props[] = {
     DEFINE_PROP_UINT64("dram-size", SStarRiuState, dram_size, 128 * MiB),
     DEFINE_PROP_UINT32("package", SStarRiuState, package, 0),
+    DEFINE_PROP_UINT16("boot-strap", SStarRiuState, boot_strap, 0x0a02),
 };
 
 static void sstar_riu_class_init(ObjectClass *oc, const void *data)

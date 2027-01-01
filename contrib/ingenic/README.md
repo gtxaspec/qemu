@@ -3415,7 +3415,7 @@ qemu-system-aarch64 -M ssc377d -nographic \
 ```
 
 With a flash drive and neither `-kernel` nor `-bios`, the machine does
-what the boot ROM does: it reads the boot straps (SPI NOR), copies the
+what the boot ROM does for SPI NOR, the cameras' boot type: it copies the
 IPL from the flash into the IMI SRAM and starts it in Monitor mode. The
 IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
 image has to hold them where a camera's flash does. Only a SPI NOR boots
@@ -3525,16 +3525,66 @@ python3 -c "import struct, sys; sys.stdout.buffer.write(b''.join(
 ```
 
 The ROMs read from cameras with an SSC377, an SSC377D and an SSC378DE are
-the same file, and it starts on all six machines. From SPI NOR:
+the same file, and it starts on all six machines. It picks its source by
+the boot type, which the straps set on a board and
+`-global sstar-riu.boot-strap=` sets here, for every reset:
+
+| Boot type | The ROM tries | Here |
+|---|---|---|
+| `0x0a02`, the default | SPI NOR, then USB | boots |
+| `0x4a00` | UART, then USB | boots, see below |
+| `0x1a00` | USB | waits: the USB controller's device side is not modelled |
+| `0x0a04`, `0x0a10` | SPI NAND; SD, then SPI NAND | not tried |
+| `0x0e08` | SD, then eMMC | stops: an eMMC's boot mode is not modelled |
+
+The ROM picks by the bits under the mask `0x54be`. With any other value of
+these, `0x0a00` say, it prints `undefined! [HALT]` and stops. Bit 0 is
+secure boot, which a part with an empty OTP fails. Cameras read `0x0a02`;
+the others are that value with the bits under the mask changed, not read
+on a board. The software after the ROM reads the boot type too: a vendor
+kernel looks for its SPI NOR only with one of NOR's.
+
+Without the ROM the machine itself knows SPI NOR alone. It takes `0x0a02`
+and `0x0a20`, boots from the SPI NOR with either and looks at no card, and
+refuses the other types. With `-kernel` it takes every type, as nothing is
+booted from there: `0x0a04`, say, for a vendor kernel with a SPI NAND.
+
+From SPI NOR:
 
 ```sh
 qemu-system-aarch64 -M ssc377d -nographic -bios bootrom.bin \
     -drive if=mtd,format=raw,file=flash.bin -nic user
 ```
 
-A flash without an IPL gets `SPI HDR ERR` on the console. The ROM then
-waits for a USB host for ever, and the machine has no device side of the
-USB controller.
+A flash without an IPL gets `SPI HDR ERR` on the console, and the ROM
+goes on to wait for a USB host, for ever.
+
+Over UART0, the first `-serial`:
+
+```sh
+qemu-system-aarch64 -M ssc377d -display none -bios bootrom.bin \
+    -global sstar-riu.boot-strap=0x4a00 \
+    -drive if=mtd,format=raw,file=flash.bin -nic user \
+    -serial unix:uart.sock,server=on,wait=off -monitor stdio
+```
+
+The host at the other end sends the boot stages as raw bytes, each as it
+lies in a NOR image, and there is no handshake on the wire. It must send
+each stage when it is asked for, not before: what comes too early is lost
+or taken for a part of the wrong stage.
+
+1. The IPL, a second after the start; the ROM says nothing until it has
+   it, then `IPL size:`. Without the IPL's magic in the first 16 bytes it
+   says `Uart HDR ERR`, and only a reset gives another try.
+2. IPL_CUST, after the IPL's `SPI ..M` line.
+3. U-Boot's uImage with its header, after IPL_CUST's banner.
+
+A program need not guess: while a stage is waited for, the register at
+0x1f200804 reads 0x10 (`xp /1hx 0x1f200804` in the monitor), the length
+of the header that comes first.
+
+U-Boot then loads the kernel from the flash. A vendor kernel finds no SPI
+NOR with this boot type, and panics for want of its root file system.
 
 ### The neural networks
 
