@@ -11,7 +11,8 @@
  * takes and refuses, and the state it starts software in, read by a few
  * instructions of the test's own under TCG: an image for the boot ROM's
  * place in Monitor mode with TIMER0 running, a kernel in Secure SVC with
- * what the IPL leaves; and what it says with nothing to boot.
+ * what the IPL leaves, a 32 KiB file as the boot ROM itself in the CPU's
+ * reset state; and what it says with nothing to boot.
  */
 
 #include "qemu/osdep.h"
@@ -25,9 +26,14 @@
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
+#define TIMER0_CTRL         REG(0x0030, 0x10)
 #define TIMER0_CNT_L        REG(0x0030, 0x14)
 #define TIMER0_CNT_H        REG(0x0030, 0x15)
 #define MS                  1000000LL
+
+#define IMI                 0xA0000000
+#define BOOTROM_SIZE        0x8000
+#define IPL_MAGIC           0x5f4c5049
 
 #define OUT                 (DRAM + 0x00100000)
 #define DONE_MAGIC          0xc0de
@@ -74,25 +80,31 @@ static void test_cpu_type(void)
                 "Invalid CPU model: cortex-a72");
 }
 
-static char *write_code(const uint32_t *insn, int n)
+/* A file of @size bytes: the @n instructions, then zeroes */
+static char *write_padded(const uint32_t *insn, int n, int size)
 {
-    g_autofree uint32_t *code = g_new(uint32_t, n);
+    g_autofree uint32_t *code = g_malloc0(size);
     char *path = NULL;
     int fd = g_file_open_tmp("sigmastar-i6c-boot-XXXXXX", &path, NULL);
 
     g_assert_cmpint(fd, >=, 0);
+    g_assert_cmpint(n * 4, <=, size);
     for (int i = 0; i < n; i++) {
         code[i] = cpu_to_le32(insn[i]);
     }
-    g_assert_cmpint(write(fd, code, n * 4), ==, n * 4);
+    g_assert_cmpint(write(fd, code, size), ==, size);
     close(fd);
     return path;
 }
 
-/* Run @args until the code has stored @n words at OUT, the last the magic */
-static void run_code(const char *args, uint32_t *out, int n)
+static char *write_code(const uint32_t *insn, int n)
 {
-    QTestState *qts = qtest_initf("-machine ssc377d -accel tcg %s", args);
+    return write_padded(insn, n, n * 4);
+}
+
+/* Wait until the code has stored @n words at OUT, the last the magic */
+static void wait_code(QTestState *qts, uint32_t *out, int n)
+{
     uint32_t end = OUT + 4 * (n - 1);
 
     for (int i = 0; i < 1000 && qtest_readl(qts, end) != DONE_MAGIC; i++) {
@@ -102,6 +114,13 @@ static void run_code(const char *args, uint32_t *out, int n)
         out[i] = qtest_readl(qts, OUT + 4 * i);
     }
     g_assert_cmphex(out[n - 1], ==, DONE_MAGIC);
+}
+
+static void run_code(const char *args, uint32_t *out, int n)
+{
+    QTestState *qts = qtest_initf("-machine ssc377d -accel tcg %s", args);
+
+    wait_code(qts, out, n);
     qtest_quit(qts);
 }
 
@@ -155,6 +174,153 @@ static void test_bios_kernel(void)
 
     i6c_refused(args, "-kernel and -bios both name what the CPU starts in");
     unlink(path);
+}
+
+static const uint32_t bootrom_code[] = {
+    0xe3004000, /* movw  r4, #0x0000 */
+    0xe3424010, /* movt  r4, #0x2010 */
+    0xe1a0000f, /* mov   r0, pc */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe10f0000, /* mrs   r0, cpsr */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xee110f11, /* mrc   p15, 0, r0, c1, c1, 0     SCR */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xee110f10, /* mrc   p15, 0, r0, c1, c0, 0     SCTLR */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe3061040, /* movw  r1, #0x6040 */
+    0xe3411f00, /* movt  r1, #0x1f00               TIMER0 CTRL */
+    0xe5910000, /* ldr   r0, [r1] */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe3a01000, /* mov   r1, #0                    the ROM's word 1 */
+    0xe3e00000, /* mvn   r0, #0 */
+    0xe5810004, /* str   r0, [r1, #4] */
+    0xe5910004, /* ldr   r0, [r1, #4] */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe3a01902, /* mov   r1, #0x8000               its second place */
+    0xe5810004, /* str   r0, [r1, #4] */
+    0xe5910004, /* ldr   r0, [r1, #4] */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xe30c00de, /* movw  r0, #0xc0de */
+    0xe4840004, /* str   r0, [r4], #4 */
+    0xeafffffe, /* 1: b  1b */
+};
+
+/*
+ * The chip's own ROM starts at 0 as out of reset, after each reset. A flash
+ * with an IPL changes nothing: the ROM is the one to read it
+ */
+static void bootrom_entry(const char *drive)
+{
+    g_autofree char *path = write_padded(bootrom_code,
+                                         ARRAY_SIZE(bootrom_code),
+                                         BOOTROM_SIZE);
+    QTestState *qts = qtest_initf("-machine ssc377d -accel tcg -bios %s %s",
+                                  path, drive);
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t out[8];
+
+        wait_code(qts, out, ARRAY_SIZE(out));
+        g_assert_cmphex(out[0], ==, 2 * 4 + 8);
+        g_assert_cmphex(out[1] & 0xff, ==, 0xd3);   /* SVC, no IRQ, FIQ */
+        g_assert_cmphex(out[2] & 1, ==, 0);         /* Secure */
+        g_assert_cmphex(out[3] & 0x1005, ==, 0);    /* no MMU, no caches */
+        g_assert_cmphex(out[4], ==, 0);             /* TIMER0 stopped */
+        g_assert_cmphex(out[5], ==, bootrom_code[1]);
+        g_assert_cmphex(out[6], ==, bootrom_code[1]);
+        for (int j = 0; j < 4; j++) {
+            g_assert_cmphex(qtest_readl(qts, IMI + 4 * j), ==, 0);
+        }
+        g_assert_cmphex(qtest_readw(qts, TIMER0_CNT_L), ==, 0);
+        g_assert_cmphex(qtest_readw(qts, TIMER0_CNT_H), ==, 0);
+        qtest_memset(qts, OUT, 0, sizeof(out));
+        qtest_system_reset(qts);
+    }
+    qtest_quit(qts);
+    unlink(path);
+}
+
+static void test_bootrom_entry(void)
+{
+    bootrom_entry("");
+}
+
+static void test_bootrom_flash(void)
+{
+    const uint32_t ipl[4] = { 0xeafffffe, IPL_MAGIC, 16 };
+    g_autofree char *flash = write_padded(ipl, ARRAY_SIZE(ipl), 16 * MIB);
+    g_autofree char *drive = g_strdup_printf(
+        "-drive if=mtd,format=raw,file=%s", flash);
+    QTestState *qts = qtest_initf("-machine ssc377d %s", drive);
+
+    /* Without the ROM its stand-in copies this IPL */
+    g_assert_cmphex(qtest_readl(qts, IMI + 4), ==, IPL_MAGIC);
+    qtest_quit(qts);
+    bootrom_entry(drive);
+    unlink(flash);
+}
+
+/* A 32 KiB file is the ROM, at 0 and again after it, and nothing else */
+static void test_bootrom_map(void)
+{
+    uint32_t words[BOOTROM_SIZE / 4];
+    g_autofree char *path = NULL;
+    QTestState *qts;
+
+    for (int i = 0; i < ARRAY_SIZE(words); i++) {
+        words[i] = 0xb0070000 | i;
+    }
+    path = write_padded(words, ARRAY_SIZE(words), BOOTROM_SIZE);
+    qts = qtest_initf("-machine ssc377d -bios %s", path);
+    for (int copy = 0; copy < 2; copy++) {
+        uint32_t base = copy * BOOTROM_SIZE;
+
+        g_assert_cmphex(qtest_readl(qts, base), ==, words[0]);
+        g_assert_cmphex(qtest_readl(qts, base + BOOTROM_SIZE - 4), ==,
+                        words[ARRAY_SIZE(words) - 1]);
+        qtest_writel(qts, base + 0x100, 0x12345678);
+        g_assert_cmphex(qtest_readl(qts, 0x100), ==, words[0x40]);
+        g_assert_cmphex(qtest_readl(qts, BOOTROM_SIZE + 0x100), ==,
+                        words[0x40]);
+    }
+    g_assert_cmphex(qtest_readl(qts, 2 * BOOTROM_SIZE), ==, 0);
+    g_assert_cmphex(qtest_readl(qts, IMI), ==, 0);
+    g_assert_cmphex(qtest_readw(qts, TIMER0_CTRL), ==, 0);
+    qtest_quit(qts);
+    unlink(path);
+}
+
+/* With the IPL's magic, or of another size, it is an image for the IMI */
+static void test_bootrom_raw(void)
+{
+    static const struct {
+        int size;
+        uint32_t word1;
+    } raw[] = {
+        { BOOTROM_SIZE, IPL_MAGIC },
+        { BOOTROM_SIZE + 4, 0x12345678 },
+        { BOOTROM_SIZE - 4, 0x12345678 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(raw); i++) {
+        const uint32_t words[] = { 0xeafffffe, raw[i].word1 };
+        g_autofree char *path = write_padded(words, ARRAY_SIZE(words),
+                                             raw[i].size);
+        QTestState *qts = qtest_initf("-machine ssc377d -bios %s", path);
+
+        g_assert_cmphex(qtest_readl(qts, 0), ==, 0);
+        g_assert_cmphex(qtest_readl(qts, IMI), ==, words[0]);
+        g_assert_cmphex(qtest_readl(qts, IMI + 4), ==, words[1]);
+        g_assert_cmphex(qtest_readw(qts, TIMER0_CTRL), ==, 1);
+        qtest_quit(qts);
+        unlink(path);
+    }
+}
+
+static void test_bios_missing(void)
+{
+    i6c_refused("-machine ssc377d -bios /nonexistent/rom.bin",
+                "could not read '/nonexistent/rom.bin' (-bios)");
 }
 
 #ifndef _WIN32
@@ -276,9 +442,16 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/boot/rom-timer", test_rom_timer);
     qtest_add_func("sigmastar-i6c/boot/bios-kernel", test_bios_kernel);
     qtest_add_func("sigmastar-i6c/boot/qtest-kernel", test_qtest_kernel);
+    qtest_add_func("sigmastar-i6c/boot/bootrom-map", test_bootrom_map);
+    qtest_add_func("sigmastar-i6c/boot/bootrom-raw", test_bootrom_raw);
+    qtest_add_func("sigmastar-i6c/boot/bios-missing", test_bios_missing);
     if (qtest_has_accel("tcg")) {
         qtest_add_func("sigmastar-i6c/boot/rom-mode", test_rom_mode);
         qtest_add_func("sigmastar-i6c/boot/kernel-entry", test_kernel_entry);
+        qtest_add_func("sigmastar-i6c/boot/bootrom-entry",
+                       test_bootrom_entry);
+        qtest_add_func("sigmastar-i6c/boot/bootrom-flash",
+                       test_bootrom_flash);
 #ifndef _WIN32
         qtest_add_func("sigmastar-i6c/boot/nothing", test_nothing);
 #endif

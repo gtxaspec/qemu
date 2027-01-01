@@ -3421,8 +3421,10 @@ IPL, IPL_CUST and U-Boot then run from the image as on the part, so the
 image has to hold them where a camera's flash does. Only a SPI NOR boots
 this way: with a SPI NAND the machine says that booting from it is not
 modelled, and the NAND serves a kernel started with `-kernel`. `-bios`
-loads a raw image into the IMI and starts it the same way; it does not go
-with `-kernel`.
+loads a raw image into the IMI and starts it the same way, or runs the
+chip's own boot ROM (see
+[The chip's own boot ROM](#the-chips-own-boot-rom)); it does not go with
+`-kernel`.
 
 With `-kernel`, the kernel starts directly, in Secure SVC as the vendor
 boot chain leaves it, after the Secure set-up the IPL would make; the
@@ -3498,6 +3500,41 @@ but a picture too big for its buffer is coded again, up to four times, at
 a coarser quantizer. Noise all over, as H.264 into a buffer of 100 bytes,
 held a stop for 2 to 3 s at 3840x2160 and for about 20 s at 8192x8192.
 H.265 took a third of that on one host core (two threads), and less on more.
+
+### The chip's own boot ROM
+
+`-bios` with a file of exactly 32 KiB runs it as the chip's boot ROM, at
+address 0 and again at 0x8000. The CPU starts at 0 in its reset state and
+the machine does nothing in the ROM's stead: the ROM finds the IPL, loads
+it into the IMI and starts it. A file whose bytes 4 to 7 are `IPL_`, and
+one of any other size, is a raw image for the IMI as above. A raw image of
+exactly 32 KiB without that magic would be taken for the ROM: pad it by
+four bytes.
+
+This tree ships no ROM: it is SigmaStar's code. Read the one in a camera
+of your own, as root on the camera, with BusyBox's `devmem`, and make a
+file of the words on the computer:
+
+```sh
+# on the camera
+i=0; while [ $i -lt 32768 ]; do devmem $i 32; i=$((i + 4)); done > /tmp/rom.txt
+# on the computer
+python3 -c "import struct, sys; sys.stdout.buffer.write(b''.join(
+    struct.pack('<I', int(w, 16)) for w in sys.stdin))" \
+    < rom.txt > bootrom.bin
+```
+
+The ROMs read from cameras with an SSC377, an SSC377D and an SSC378DE are
+the same file, and it starts on all six machines. From SPI NOR:
+
+```sh
+qemu-system-aarch64 -M ssc377d -nographic -bios bootrom.bin \
+    -drive if=mtd,format=raw,file=flash.bin -nic user
+```
+
+A flash without an IPL gets `SPI HDR ERR` on the console. The ROM then
+waits for a USB host for ever, and the machine has no device side of the
+USB controller.
 
 ### The neural networks
 
