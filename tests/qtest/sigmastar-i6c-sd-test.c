@@ -21,7 +21,8 @@
  * a reset, a new job and a migration may come in the middle. One whose card
  * is taken out, one that runs past the card's end, an ADMA table with no
  * last entry in its 128 and a job of over 65535 blocks end with the data
- * timeout.
+ * timeout. With IMI_SEL set when it starts a job moves its data, and reads
+ * its ADMA table, in the IMI.
  */
 
 #include "qemu/osdep.h"
@@ -49,6 +50,7 @@
 #define SD_CTL              0x0c
 #define SD_STS              0x0d
 #define CFIFO               0x20
+#define BOOT                0x37
 #define FCIE_RST            0x3f
 
 #define EV_DATA_END         0x01
@@ -68,10 +70,13 @@
 #define STS_DAT_RD_TOUT     0x0020
 #define STS_ERRORS          0x003f
 #define STS_DAT0            0x0100
+#define BOOT_IMI_SEL        0x0004
 
 #define DRAM                0x20000000
 #define BUF                 0x00400000      /* bus addresses */
 #define ADMA_TABLE          0x00600000
+#define IMI                 0xA0000000
+#define IMI_BUF             0xA0012058      /* the boot ROM's sector buffer */
 #define CARD_SIZE           (1 * 1024 * 1024)
 #define BLK                 512
 
@@ -202,14 +207,20 @@ static uint16_t sd_card_up(QTestState *qts)
     return rca;
 }
 
-static void check_blocks(QTestState *qts, uint32_t first, int count)
+static void check_blocks_at(QTestState *qts, uint32_t addr, uint32_t first,
+                            int count)
 {
     g_autofree uint8_t *got = g_malloc(count * BLK);
 
-    qtest_memread(qts, DRAM + BUF, got, count * BLK);
+    qtest_memread(qts, addr, got, count * BLK);
     for (int i = 0; i < count * BLK; i++) {
         g_assert_cmphex(got[i], ==, (uint8_t)((first + i / BLK) * 7 + i % BLK));
     }
+}
+
+static void check_blocks(QTestState *qts, uint32_t first, int count)
+{
+    check_blocks_at(qts, DRAM + BUF, first, count);
 }
 
 static void test_card(void)
@@ -755,6 +766,149 @@ static void test_job_max(void)
     unlink(path);
 }
 
+static void check_untouched(QTestState *qts, uint32_t addr, int len)
+{
+    g_autofree uint8_t *got = g_malloc(len);
+
+    qtest_memread(qts, addr, got, len);
+    for (int i = 0; i < len; i++) {
+        g_assert_cmphex(got[i], ==, 0xee);
+    }
+}
+
+/* With BOOT's IMI_SEL the data goes to the IMI, without it to DRAM */
+static void test_imi(void)
+{
+    const uint32_t off = IMI_BUF - IMI;
+    QTestState *qts = sd_start(true);
+
+    sd_card_up(qts);
+    qtest_memset(qts, IMI_BUF, 0xee, 2 * BLK);
+    qtest_memset(qts, DRAM + off, 0xee, 2 * BLK);
+    qtest_writew(qts, FCIE(BOOT), BOOT_IMI_SEL);
+    sd_dma(qts, IMI_BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 9 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks_at(qts, IMI_BUF, 9, 1);
+    check_untouched(qts, IMI_BUF + BLK, BLK);
+    check_untouched(qts, DRAM + off, 2 * BLK);
+
+    /* A table in the IMI, and its segment */
+    qtest_writel(qts, IMI + 0x1000, 1);
+    qtest_writel(qts, IMI + 0x1004, IMI_BUF + BLK);
+    qtest_writel(qts, IMI + 0x1008, BLK);
+    sd_dma(qts, IMI + 0x1000, 0x10, 1);
+    g_assert_cmphex(sd_job(qts, 17, 11 * BLK, 5, CTL_DTRX_EN | CTL_ADMA_EN),
+                    ==, EV_CMD_END | EV_DATA_END);
+    check_blocks_at(qts, IMI_BUF + BLK, 11, 1);
+
+    /* From the IMI to the card */
+    sd_dma(qts, IMI_BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 24, 40 * BLK, 5, CTL_JOB_DIR), ==,
+                    EV_CMD_END);
+    qtest_writew(qts, FCIE(SD_CTL), CTL_DTRX_EN | CTL_JOB_DIR |
+                 CTL_JOB_START);
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+
+    /* The bit clear: the same offset, in DRAM */
+    qtest_memset(qts, IMI_BUF, 0xee, 2 * BLK);
+    qtest_writew(qts, FCIE(BOOT), 0);
+    sd_dma(qts, off, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 40 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks_at(qts, DRAM + off, 9, 1);
+    check_untouched(qts, IMI_BUF, 2 * BLK);
+
+    /*
+     * The address has 28 bits: one with a bit above them is the buffer's,
+     * one with a bit below them is past the IMI, where nothing is. That is
+     * the model's rule: which bits the chip looks at is not confirmed on
+     * silicon
+     */
+    qtest_writew(qts, FCIE(BOOT), BOOT_IMI_SEL);
+    for (int bit = 20; bit <= 28; bit++) {
+        qtest_memset(qts, IMI_BUF, 0xee, 2 * BLK);
+        sd_dma(qts, IMI_BUF | 1 << bit, BLK, 1);
+        g_assert_cmphex(sd_job(qts, 17, 9 * BLK, 5, CTL_DTRX_EN), ==,
+                        EV_CMD_END | EV_DATA_END);
+        if (bit == 28) {
+            check_blocks_at(qts, IMI_BUF, 9, 1);
+        } else {
+            check_untouched(qts, IMI_BUF, 2 * BLK);
+        }
+    }
+    qtest_quit(qts);
+}
+
+/*
+ * A saved job to DRAM stays one in a machine whose own last job went to the
+ * IMI: the state names the IMI only for a job to it, and the reset before
+ * the load is what clears the rest
+ */
+static void test_imi_reset(void)
+{
+    g_autofree char *args = g_strdup_printf(
+        "-machine ssc377d -drive if=sd,format=raw,file=%s", card_path);
+    g_autofree char *path = NULL, *uri = NULL;
+    QTestState *qts = sd_start(true);
+
+    sd_card_up(qts);
+    sd_dma(qts, BUF, LONG_LEN, LONG_BLOCKS);
+    g_assert_cmphex(sd_job_start(qts, 18, LONG_FIRST * BLK, 5, CTL_DTRX_EN),
+                    ==, EV_CMD_END);
+    path = i6c_save(qts);
+
+    qts = qtest_initf("%s -incoming defer", args);
+    sd_card_up(qts);
+    qtest_writew(qts, FCIE(BOOT), BOOT_IMI_SEL);
+    sd_dma(qts, IMI_BUF, BLK, 1);
+    g_assert_cmphex(sd_job(qts, 17, 9 * BLK, 5, CTL_DTRX_EN), ==,
+                    EV_CMD_END | EV_DATA_END);
+    check_blocks_at(qts, IMI_BUF, 9, 1);
+    qtest_system_reset(qts);
+
+    uri = g_strdup_printf("file:%s", path);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'migrate-incoming',"
+                             " 'arguments': { 'uri': %s } }", uri);
+    i6c_wait_status(qts, "query-status", "paused");
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    g_unlink(path);
+    g_assert_true(sd_running(qts));
+    g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+    check_blocks(qts, LONG_FIRST, LONG_BLOCKS);
+    qtest_quit(qts);
+}
+
+/* A long job keeps the memory it started with, over a migration too */
+static void test_imi_long(void)
+{
+    const int len = 128 * 1024;
+    g_autofree char *args = g_strdup_printf(
+        "-machine ssc377d -drive if=sd,format=raw,file=%s", card_path);
+
+    for (int imi = 0; imi < 2; imi++) {
+        uint32_t addr = (imi ? IMI : DRAM) + 0x1000;
+        uint32_t other = (imi ? DRAM : IMI) + 0x1000;
+        QTestState *qts = sd_start(true);
+
+        sd_card_up(qts);
+        qtest_memset(qts, addr, 0xee, len);
+        qtest_memset(qts, other, 0xee, len);
+        qtest_writew(qts, FCIE(BOOT), imi ? BOOT_IMI_SEL : 0);
+        sd_dma(qts, 0x1000, len, len / BLK);
+        g_assert_cmphex(sd_job_start(qts, 18, LONG_FIRST * BLK, 5,
+                                     CTL_DTRX_EN), ==, EV_CMD_END);
+        g_assert_true(sd_running(qts));
+        qtest_writew(qts, FCIE(BOOT), imi ? 0 : BOOT_IMI_SEL);
+        qts = i6c_migrate(qts, args);
+        g_assert_true(sd_running(qts));
+        g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+        check_blocks_at(qts, addr, LONG_FIRST, len / BLK);
+        check_untouched(qts, other, len);
+        qtest_quit(qts);
+    }
+}
+
 /* The busy detection of a job with data and no command */
 static void test_busy_data(void)
 {
@@ -812,6 +966,9 @@ int main(int argc, char **argv)
     qtest_add_func("sigmastar-i6c/sd/bad-state", test_bad_state);
     qtest_add_func("sigmastar-i6c/sd/lengths", test_lengths);
     qtest_add_func("sigmastar-i6c/sd/job-max", test_job_max);
+    qtest_add_func("sigmastar-i6c/sd/imi", test_imi);
+    qtest_add_func("sigmastar-i6c/sd/imi-long", test_imi_long);
+    qtest_add_func("sigmastar-i6c/sd/imi-reset", test_imi_reset);
     qtest_add_func("sigmastar-i6c/sd/busy-data", test_busy_data);
     qtest_add_func("sigmastar-i6c/sd/no-card", test_no_card);
     ret = g_test_run();

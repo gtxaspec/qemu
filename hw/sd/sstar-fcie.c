@@ -26,6 +26,7 @@
  *         line levels
  *   0x20-0x27  CFIFO: the command token in, the response out, byte i
  *         in the low (even i) or high (odd i) half of 0x20 + i / 2
+ *   0x37  BOOT: bit 2 IMI_SEL, the DMA is to the IMI and not to DRAM
  *   0x3F  FCIE_RST: bit 0 soft reset, active low; bits 3:1 read 1 while
  *         it is held
  *
@@ -54,6 +55,11 @@
  * and DATA_END. What the chip does past the two bounds is not confirmed on
  * silicon.
  *
+ * With IMI_SEL the boot ROM gives the IMI's CPU address, 0xA00xxxxx; its low
+ * 28 bits count, as at the BDMA's IMI port. Which bits the chip looks at,
+ * and that an ADMA table then is in the IMI too, is not confirmed on
+ * silicon.
+ *
  * The job keeps the address and length it started with. It is given up,
  * with no DATA_END, by a write of SD_CTL with JOB_START clear or by the
  * soft reset, the two steps of the vendor driver's error path (not
@@ -68,7 +74,7 @@
  * with no response does not set it.
  *
  * The CIFD path is not modelled. Card detect is the cdz output, low
- * while a card is in. Bus addresses are CPU addresses less 0x20000000.
+ * while a card is in. DRAM bus addresses are CPU addresses less 0x20000000.
  */
 
 #include "qemu/osdep.h"
@@ -98,6 +104,7 @@
 #define R_SD_CTL        0x0c
 #define R_SD_STS        0x0d
 #define R_CFIFO         0x20
+#define R_BOOT          0x37
 #define R_FCIE_RST      0x3f
 
 #define EV_DATA_END     BIT(0)
@@ -124,6 +131,8 @@
 #define STS_ERRORS      0x003f
 /* Not busy, every DAT line high: not confirmed on silicon */
 #define STS_LINES_IDLE  0xff00
+
+#define BOOT_IMI_SEL    BIT(2)
 
 #define RST_SOFT        BIT(0)
 #define RST_STS         0x000e
@@ -246,6 +255,12 @@ static void fcie_job_drop(SStarFcieState *s)
     timer_del(&s->timer);
 }
 
+/* The CPU address of the job's DMA address @addr */
+static uint64_t fcie_dma_addr(SStarFcieState *s, uint64_t addr)
+{
+    return s->imi ? s->imi_base + (addr & 0x0fffffff) : s->dram_base + addr;
+}
+
 /* On to the next segment of the table; false when there is none */
 static bool fcie_adma_next(SStarFcieState *s)
 {
@@ -261,9 +276,9 @@ static bool fcie_adma_next(SStarFcieState *s)
         return false;
     }
     dma_memory_read(&address_space_memory,
-                    s->dram_base + s->adma_table +
-                    s->adma_entry * ADMA_ENTRY, e, sizeof(e),
-                    MEMTXATTRS_UNSPECIFIED);
+                    fcie_dma_addr(s, (uint64_t)s->adma_table +
+                                  s->adma_entry * ADMA_ENTRY),
+                    e, sizeof(e), MEMTXATTRS_UNSPECIFIED);
     s->adma_entry++;
     s->adma_last = le32_to_cpu(e[0]) & ADMA_END;
     s->seg_addr = le32_to_cpu(e[1]);
@@ -271,11 +286,11 @@ static bool fcie_adma_next(SStarFcieState *s)
     return true;
 }
 
-/* Up to a block between the card and DRAM; false on an error */
+/* Up to a block between the card and memory; false on an error */
 static bool fcie_block(SStarFcieState *s, uint32_t *moved)
 {
     uint8_t buf[BLOCK];
-    uint64_t addr = s->dram_base + s->seg_addr;
+    uint64_t addr = fcie_dma_addr(s, s->seg_addr);
     uint32_t n = MIN(s->seg_len, BLOCK);
 
     if (s->job_left < n) {
@@ -353,6 +368,7 @@ static void fcie_data_start(SStarFcieState *s)
         fcie_job_end(s, EV_DATA_END);
         return;
     }
+    s->imi = s->regs[R_BOOT] & BOOT_IMI_SEL;
     s->adma = s->regs[R_SD_CTL] & CTL_ADMA_EN;
     s->adma_table = addr;
     s->adma_entry = 0;
@@ -479,6 +495,7 @@ static void sstar_fcie_reset_hold(Object *obj, ResetType type)
     /* not confirmed on silicon: every register resets to 0 */
     memset(s->regs, 0, sizeof(s->regs));
     fcie_job_drop(s);
+    s->imi = false;
     s->card_left = NO_CARD_END;
     qemu_irq_lower(s->irq);
 }
@@ -527,6 +544,24 @@ static int sstar_fcie_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool sstar_fcie_imi_needed(void *opaque)
+{
+    SStarFcieState *s = opaque;
+
+    return s->running && s->imi;
+}
+
+static const VMStateDescription vmstate_sstar_fcie_imi = {
+    .name = TYPE_SSTAR_FCIE "/imi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sstar_fcie_imi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(imi, SStarFcieState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_sstar_fcie = {
     .name = TYPE_SSTAR_FCIE,
     .version_id = 2,
@@ -546,12 +581,17 @@ static const VMStateDescription vmstate_sstar_fcie = {
         VMSTATE_UINT32(seg_len, SStarFcieState),
         VMSTATE_UINT32(job_left, SStarFcieState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sstar_fcie_imi,
+        NULL
     }
 };
 
 static const Property sstar_fcie_props[] = {
     DEFINE_PROP_STRING("bus-name", SStarFcieState, bus_name),
     DEFINE_PROP_UINT64("dram-base", SStarFcieState, dram_base, 0x20000000),
+    DEFINE_PROP_UINT64("imi-base", SStarFcieState, imi_base, 0xa0000000),
 };
 
 static void sstar_fcie_bus_class_init(ObjectClass *oc, const void *data)
