@@ -61,7 +61,10 @@ enum { RSP_NONE, RSP_R1, RSP_R1B, RSP_R2, RSP_R3 };
 #define CSR_SWITCH_ERROR    (1u << 7)
 #define CSR_ERASE_PARAM     (1u << 27)
 #define CSR_STATE(r)        (((r) >> 9) & 0xf)
+#define STATE_STANDBY       3
 #define STATE_TRANSFER      4
+#define STATE_SLEEP         10
+#define SLEEP               (1u << 15)
 #define RCA                 (1u << 16)
 
 typedef struct {
@@ -534,6 +537,92 @@ static void test_rev5(const void *opaque)
     unlink(path);
 }
 
+/* Deselected, then CMD5 to sleep: nothing but CMD0 and CMD5 answers */
+static void emmc_sleep(Host *h)
+{
+    uint32_t r;
+
+    must(h, 7, 0, RSP_NONE);
+    g_assert_cmpuint(CSR_STATE(must(h, 5, RCA | SLEEP, RSP_R1B)), ==,
+                     STATE_STANDBY);
+    g_assert_false(command(h, 13, RCA, RSP_R1, &r));
+    g_assert_false(command(h, 7, RCA, RSP_R1B, &r));
+    g_assert_false(command(h, 1, 0x40ff8080, RSP_R3, &r));
+}
+
+/* CMD5 back to standby, and the sector is still there */
+static void emmc_awake(Host *h)
+{
+    g_assert_cmpuint(CSR_STATE(must(h, 5, RCA, RSP_R1B)), ==, STATE_SLEEP);
+    g_assert_cmpuint(CSR_STATE(status(h)), ==, STATE_STANDBY);
+    must(h, 7, RCA, RSP_R1B);
+    check_sector(h, 100, 9, false);
+}
+
+static void wait_migrated(QTestState *qts, const char *query)
+{
+    for (int i = 0; i < 3000; i++) {
+        QDict *r = qtest_qmp_assert_success_ref(qts, "{'execute': %s}", query);
+        const char *s = qdict_get_try_str(r, "status");
+        bool done = s && !strcmp(s, "completed");
+
+        g_assert_cmpstr(s, !=, "failed");
+        qobject_unref(r);
+        if (done) {
+            return;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_not_reached();
+}
+
+static void test_sleep(const void *opaque)
+{
+    const EmmcCase *c = opaque;
+    g_autofree char *path = image_file(4 * GiB);
+    g_autofree char *state = image_file(0);
+    g_autofree char *uri = g_strdup_printf("file:%s", state);
+    g_autofree char *args = g_strdup_printf("-machine %s,msc0=emmc "
+                                            "-drive file=%s,if=sd,format=raw",
+                                            c->machine, path);
+    QTestState *qts = qtest_init(args);
+    Host h;
+
+    host_init(&h, qts, c->sdhci, 0);
+    emmc_init(&h);
+    write_sector(&h, 100, 9);
+
+    emmc_sleep(&h);
+    emmc_awake(&h);
+
+    /* CMD0 with either argument resets it */
+    for (int i = 0; i < 2; i++) {
+        emmc_sleep(&h);
+        must(&h, 0, i ? 0xf0f0f0f0 : 0, RSP_NONE);
+        emmc_init(&h);
+        g_assert_cmpuint(CSR_STATE(status(&h)), ==, STATE_TRANSFER);
+        check_sector(&h, 100, 9, false);
+    }
+
+    /* asleep in a snapshot */
+    emmc_sleep(&h);
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'migrate', 'arguments': {'uri': %s}}", uri);
+    wait_migrated(qts, "query-migrate");
+    qtest_quit(qts);
+
+    qts = qtest_initf("%s -incoming defer", args);
+    qtest_qmp_assert_success(qts,
+        "{'execute': 'migrate-incoming', 'arguments': {'uri': %s}}", uri);
+    wait_migrated(qts, "query-migrate");
+    h.qts = qts;
+    g_assert_false(command(&h, 13, RCA, RSP_R1, NULL));
+    emmc_awake(&h);
+    qtest_quit(qts);
+    unlink(state);
+    unlink(path);
+}
+
 /* Without the option the slot has an SD card, which has no CMD1 */
 static void test_sd_default(const void *opaque)
 {
@@ -568,6 +657,7 @@ int main(int argc, char **argv)
         { "erase", test_erase },
         { "rev5", test_rev5 },
         { "rev7", test_rev7 },
+        { "sleep", test_sleep },
         { "tuning", test_tuning },
         { "auto-cmd23", test_auto_cmd23 },
     };
