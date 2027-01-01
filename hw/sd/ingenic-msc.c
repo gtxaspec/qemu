@@ -110,6 +110,8 @@
 #define STAT_DATA_FIFO_AFULL    (1 << 10)
 #define STAT_DATA_FIFO_FULL     (1 << 7)
 #define STAT_DATA_FIFO_EMPTY    (1 << 6)
+#define STAT_CRC_WRITE_ERROR    (1 << 2)
+#define STAT_CRC_READ_ERROR     (1 << 4)
 #define STAT_TIME_OUT_RES       (1 << 1)
 #define STAT_TIME_OUT_READ      (1 << 0)
 
@@ -123,6 +125,8 @@
 #define CMDAT_RESPONSE_R3       0x3
 
 /* IFLG bits */
+#define IFLG_CRC_WRITE_ERR      (1 << 10)
+#define IFLG_CRC_READ_ERR       (1 << 11)
 #define IFLG_TIME_OUT_RES       (1 << 9)
 #define IFLG_SDIO               (1 << 7)
 #define IFLG_TIME_OUT_READ      (1 << 8)
@@ -221,6 +225,44 @@ static void ingenic_msc_dma_check(hwaddr addr, uint32_t len, bool to_mem)
 }
 
 /*
+ * A block the card fails is a data CRC error, read or write, up until the
+ * next command. On a read it is up with the command's answer, where 7.4's
+ * jz4740-mmc looks for it: later, that driver takes the data for good. The
+ * transfer still runs its whole length, zeros on a read, and ends in
+ * DATA_TRAN_DONE; a failed read does not report its DMA as done. Not
+ * measured on silicon.
+ */
+static void ingenic_msc_check_card(IngenicMscState *s, uint32_t at)
+{
+    if (!s->reg_blklen || at % s->reg_blklen || !sdbus_data_error(&s->sdbus)) {
+        return;
+    }
+    if (s->data_is_write) {
+        s->stat_extra |= STAT_CRC_WRITE_ERROR;
+        s->reg_iflg |= IFLG_CRC_WRITE_ERR;
+    } else {
+        s->stat_extra |= STAT_CRC_READ_ERROR;
+        s->reg_iflg |= IFLG_CRC_READ_ERR;
+    }
+}
+
+static uint8_t ingenic_msc_card_read(IngenicMscState *s, uint32_t at)
+{
+    uint8_t b = sdbus_read_byte(&s->sdbus);
+
+    /* the card fetches a block on its first byte */
+    ingenic_msc_check_card(s, at);
+    return b;
+}
+
+static void ingenic_msc_card_write(IngenicMscState *s, uint32_t at, uint8_t b)
+{
+    sdbus_write_byte(&s->sdbus, b);
+    /* and stores it on its last */
+    ingenic_msc_check_card(s, at + 1);
+}
+
+/*
  * Descriptor DMA (DMAC/DMANDA, jzmmc v12): the kernel driver builds a
  * chain of {next, addr, len, cmd} descriptors in RAM, points DMANDA at
  * the first and sets DMAC.DMAEN. Data commands prefetch reads into
@@ -259,7 +301,7 @@ static void ingenic_msc_dma_run(IngenicMscState *s)
             if (s->data_is_write) {
                 physical_memory_read(da, buf, n);
                 for (i = 0; i < n; i++) {
-                    sdbus_write_byte(&s->sdbus, buf[i]);
+                    ingenic_msc_card_write(s, s->data_pos + i, buf[i]);
                     if (s->data_pos + i < s->data_buffered) {
                         s->data_buf[s->data_pos + i] = buf[i];
                     }
@@ -269,7 +311,7 @@ static void ingenic_msc_dma_run(IngenicMscState *s)
                     if (s->data_pos + i < s->data_buffered) {
                         buf[i] = s->data_buf[s->data_pos + i];
                     } else {
-                        buf[i] = sdbus_read_byte(&s->sdbus);
+                        buf[i] = ingenic_msc_card_read(s, s->data_pos + i);
                     }
                 }
                 physical_memory_write(da, buf, n);
@@ -294,11 +336,11 @@ static void ingenic_msc_dma_run(IngenicMscState *s)
      * rerun the last descriptors.
      */
     s->reg_dmac &= ~DMAC_DMAEN;
-    s->reg_iflg |= IFLG_DATA_TRAN_DONE | IFLG_DMAEND;
+    s->reg_iflg |= IFLG_DATA_TRAN_DONE;
     if (s->data_is_write) {
-        s->reg_iflg |= IFLG_PRG_DONE | IFLG_WR_ALL_DONE;
-    } else {
-        s->reg_iflg |= IFLG_DMA_DATA_DONE;
+        s->reg_iflg |= IFLG_DMAEND | IFLG_PRG_DONE | IFLG_WR_ALL_DONE;
+    } else if (!(s->stat_extra & STAT_CRC_READ_ERROR)) {
+        s->reg_iflg |= IFLG_DMAEND | IFLG_DMA_DATA_DONE;
     }
     if (s->reg_cmdat & CMDAT_AUTO_CMD12) {
         SDRequest stop = { .cmd = 12, .arg = 0 };
@@ -367,7 +409,7 @@ static void ingenic_msc_run_command(IngenicMscState *s)
 
         if (!s->data_is_write) {
             for (uint32_t i = 0; i < s->data_buffered; i++) {
-                s->data_buf[i] = sdbus_read_byte(&s->sdbus);
+                s->data_buf[i] = ingenic_msc_card_read(s, i);
             }
         }
         s->data_pending = true;
@@ -581,7 +623,7 @@ static uint64_t ingenic_msc_read(void *opaque, hwaddr offset,
             for (unsigned i = 0; i < n; i++) {
                 uint32_t at = s->data_pos + i;
                 uint8_t b = at < s->data_buffered ? s->data_buf[at]
-                                                  : sdbus_read_byte(&s->sdbus);
+                                : ingenic_msc_card_read(s, at);
 
                 val |= (uint32_t)b << (8 * i);
             }
@@ -749,7 +791,7 @@ static void ingenic_msc_write(void *opaque, hwaddr offset,
             for (unsigned i = 0; i < n; i++) {
                 uint8_t b = val >> (8 * i);
 
-                sdbus_write_byte(&s->sdbus, b);
+                ingenic_msc_card_write(s, s->data_pos + i, b);
                 if (s->data_pos + i < s->data_buffered) {
                     s->data_buf[s->data_pos + i] = b;
                 }

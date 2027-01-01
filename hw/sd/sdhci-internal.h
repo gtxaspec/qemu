@@ -157,6 +157,8 @@ FIELD(SDHC_TIMEOUTCON, COUNTER,        0, 4);
 #define SDHC_EIS_CMDTIMEOUT            0x0001
 #define SDHC_EIS_BLKGAP                0x0004
 #define SDHC_EIS_CMDIDX                0x0008
+#define SDHC_EIS_DATATIMEOUT           0x0010
+#define SDHC_EIS_DATACRC               0x0020
 #define SDHC_EIS_CMD12ERR              0x0100
 #define SDHC_EIS_ADMAERR               0x0200
 

@@ -301,6 +301,9 @@ static bool fcie_block(SStarFcieState *s, uint32_t *moved)
         dma_memory_read(&address_space_memory, addr, buf, n,
                         MEMTXATTRS_UNSPECIFIED);
         sdbus_write_data(&s->sdbus, buf, n);
+        if (sdbus_data_error(&s->sdbus)) {
+            return false;
+        }
     } else {
         /*
          * By the byte: after a command that a card sending blocks does not
@@ -309,6 +312,9 @@ static bool fcie_block(SStarFcieState *s, uint32_t *moved)
          */
         for (uint32_t i = 0; i < n; i++) {
             buf[i] = sdbus_read_byte(&s->sdbus);
+        }
+        if (sdbus_data_error(&s->sdbus)) {
+            return false;
         }
         dma_memory_write(&address_space_memory, addr, buf, n,
                          MEMTXATTRS_UNSPECIFIED);

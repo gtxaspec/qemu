@@ -501,6 +501,30 @@ static void sdhci_send_command(SDHCIState *s)
     }
 }
 
+/*
+ * A block the card failed ends the transfer: Data Timeout on a read, Data
+ * CRC on a write, without Auto CMD12 or Transfer Complete. The DAT line
+ * stays busy until the driver resets it.
+ */
+static bool sdhci_data_failed(SDHCIState *s)
+{
+    uint16_t err = s->trnmod & SDHC_TRNS_READ ? SDHC_EIS_DATATIMEOUT
+                                              : SDHC_EIS_DATACRC;
+
+    if (!sdbus_data_error(&s->sdbus)) {
+        return false;
+    }
+    if (s->errintstsen & err) {
+        s->errintsts |= err;
+        s->norintsts |= SDHC_NIS_ERR;
+    }
+    s->data_count = 0;
+    s->sdma_boundary_paused = false;
+    timer_del(s->transfer_timer);
+    sdhci_update_irq(s);
+    return true;
+}
+
 static void sdhci_end_transfer(SDHCIState *s)
 {
     /* Automatically send CMD12 to stop transfer if AutoCMD12 enabled */
@@ -567,6 +591,10 @@ static void sdhci_read_block_from_card(SDHCIState *s)
             s->norintsts |= SDHC_NIS_RBUFRDY;
         }
         goto read_done;
+    }
+
+    if (sdhci_data_failed(s)) {
+        return;
     }
 
     /* New data now available for READ through Buffer Port Register */
@@ -660,6 +688,9 @@ static void sdhci_write_block_to_card(SDHCIState *s)
     }
 
     sdbus_write_data(&s->sdbus, s->fifo_buffer, s->blksize & BLOCK_SIZE_MASK);
+    if (sdhci_data_failed(s)) {
+        return;
+    }
 
     /* Next data can be written through BUFFER DATORT register */
     s->prnsts |= SDHC_SPACE_AVAILABLE;
@@ -819,6 +850,9 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
         while (s->blkcnt) {
             if (s->data_count == 0) {
                 sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
+                if (sdhci_data_failed(s)) {
+                    return;
+                }
             }
             begin = s->data_count;
             if (((boundary_count + begin) < block_size) && page_aligned) {
@@ -863,6 +897,9 @@ static void sdhci_sdma_transfer_multi_blocks(SDHCIState *s)
             sdhci_advance_sdma_address(s, s->data_count - begin);
             if (s->data_count == block_size) {
                 sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
+                if (sdhci_data_failed(s)) {
+                    return;
+                }
                 s->data_count = 0;
                 if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
                     s->blkcnt--;
@@ -893,6 +930,9 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
 
     if (s->trnmod & SDHC_TRNS_READ) {
         sdbus_read_data(&s->sdbus, s->fifo_buffer, datacnt);
+        if (sdhci_data_failed(s)) {
+            return;
+        }
         sdhci_dma_check(s, sdhci_sdma_address(s), datacnt, true);
         dma_memory_write(s->dma_as, sdhci_sdma_address(s),
                          s->fifo_buffer, datacnt,
@@ -903,6 +943,9 @@ static void sdhci_sdma_transfer_single_block(SDHCIState *s)
                         s->fifo_buffer, datacnt,
                         MEMTXATTRS_UNSPECIFIED);
         sdbus_write_data(&s->sdbus, s->fifo_buffer, datacnt);
+        if (sdhci_data_failed(s)) {
+            return;
+        }
     }
     s->blkcnt--;
 
@@ -1041,6 +1084,9 @@ static void sdhci_do_adma(SDHCIState *s)
                 while (length) {
                     if (s->data_count == 0) {
                         sdbus_read_data(&s->sdbus, s->fifo_buffer, block_size);
+                        if (sdhci_data_failed(s)) {
+                            return;
+                        }
                     }
                     begin = s->data_count;
                     if ((length + begin) < block_size) {
@@ -1093,6 +1139,9 @@ static void sdhci_do_adma(SDHCIState *s)
                     dscr.addr += s->data_count - begin;
                     if (s->data_count == block_size) {
                         sdbus_write_data(&s->sdbus, s->fifo_buffer, block_size);
+                        if (sdhci_data_failed(s)) {
+                            return;
+                        }
                         s->data_count = 0;
                         if (s->trnmod & SDHC_TRNS_BLK_CNT_EN) {
                             s->blkcnt--;
