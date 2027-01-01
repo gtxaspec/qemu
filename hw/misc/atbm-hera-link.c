@@ -15,8 +15,8 @@
  * if it can take it.
  *
  * Unlinked (no "chardev"), the device does nothing. A message that is not
- * for the chip is logged and dropped. While the chip is powered off the
- * SDIO function answers zeros.
+ * for the chip is logged and dropped. While the chip is powered off or held
+ * in reset the SDIO function drops writes and answers zeros.
  *
  * Copyright (C) 2026 Alfonso Gamboa <gtxent@gmail.com>
  *
@@ -145,6 +145,12 @@ static void link_hello(AtbmHeraLinkState *s)
     link_chip_reset(s, 0, AHL_CHIP_RESET_COLD);
 }
 
+/* The bus reaches the chip: powered, and its reset pin let go */
+static bool link_chip_live(AtbmHeraLinkState *s)
+{
+    return s->powered && !s->reset_held;
+}
+
 static void link_sdio(AtbmHeraLinkState *s, const AtbmHeraLinkMsg *m,
                       const uint8_t *data)
 {
@@ -155,7 +161,7 @@ static void link_sdio(AtbmHeraLinkState *s, const AtbmHeraLinkMsg *m,
     g_autofree uint8_t *buf = NULL;
 
     if (le32_to_cpu(m->type) == AHL_SDIO_WRITE) {
-        if (s->powered && fn == 1) {
+        if (link_chip_live(s) && fn == 1) {
             atbm_hera_hif_host_write(s->hif, addr, incr, data, len);
         } else if (fn != 1) {
             qemu_log_mask(LOG_UNIMP, "atbm-hera-link: write to function "
@@ -165,7 +171,7 @@ static void link_sdio(AtbmHeraLinkState *s, const AtbmHeraLinkMsg *m,
         return;
     }
     buf = g_malloc0(len ?: 1);
-    if (s->powered && fn == 1) {
+    if (link_chip_live(s) && fn == 1) {
         atbm_hera_hif_host_read(s->hif, addr, incr, buf, len);
     } else if (fn != 1) {
         qemu_log_mask(LOG_UNIMP, "atbm-hera-link: read of function %u "
