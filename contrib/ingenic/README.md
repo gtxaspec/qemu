@@ -496,7 +496,7 @@ ramp, crossed by a white stripe every two seconds. Its options:
   gc2063, gc2083, gc3003a, gc4023, gc4653, gc4663, gc5603, gc5613,
   gc8613a, imx307, imx327, imx335, imx415, imx681, jxf22, jxf23, jxf28,
   jxf37, jxh42, jxh62, jxh63p, jxk04, jxq03, jxq03p, mis2008, mis20c1,
-  os02b10, os02g10, os02n10, os03b10, os04d10, os05a10, os08a10,
+  os02b10, os02g10, os02n10, os03a10, os03b10, os04d10, os05a10, os08a10,
   ov2710, ov2735b, ov9712, ov9732, ov9750, ps5250, ps5260, sc1235,
   sc1a4t, sc2135, sc2232, sc2232h, sc2235, sc223a, sc2300, sc2310,
   sc231hai, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
@@ -531,8 +531,9 @@ ramp, crossed by a white stripe every two seconds. Its options:
 - `light`: the scene's brightness in percent, 100 by default: a well-lit
   room. The cv2003, cv2005, gc2053, gc2063, gc2083, gc4023, gc4653,
   gc4663, imx307, imx327, imx335, imx415, jxf22, jxf23, jxf37, jxh42,
-  jxh62, jxh63p, jxq03, jxq03p, mis20c1, os02b10, os02g10, os03b10,
-  os08c10, ov2735b, ps5250, ps5260, sc1235, sc1a4t, sc2235, sc223a,
+  jxh62, jxh63p, jxq03, jxq03p, mis20c1, os02b10, os02g10, os03a10,
+  os03b10, os08c10, ov2735b, ps5250, ps5260, sc1235, sc1a4t, sc2235,
+  sc223a,
   sc2300, sc2331, sc2332, sc2336, sc2336p, sc301iot, sc3235, sc3332,
   sc3335, sc3336, sc3338, sc401ai, sc4236, sc4336, sc4336p, sc438hai,
   sc5235 and sc5336 follow

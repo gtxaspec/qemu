@@ -471,6 +471,28 @@ static const Case jxh42_gain = {
     150.0 / 405, 300.0 / 405,
 };
 
+/* OS03A10: lines 0x3501:0x3502, the gain 0x3508:0x3509 in 1/256ths, ref 730 */
+static const Case os03a10_gain = {
+    "os03a10-gain", "os03a10", 0x36, 2, { 0x0100, 1 },
+    { { 0x3501, 0x00 }, { 0x3502, 0x96 }, { 0x3508, 0x01 },
+      { 0x3509, 0x00 } },
+    { { 0x3508, 0x02 } },
+    150.0 / 730, 300.0 / 730,
+};
+
+/*
+ * OS03A10: 0x376c = 0x10, the stock module's low conversion gain, in the
+ * group it writes it in, divides by 4.29
+ */
+static const Case os03a10_lcg = {
+    "os03a10-lcg", "os03a10", 0x36, 2, { 0x0100, 1 },
+    { { 0x3502, 0x96 }, { 0x3508, 0x04 }, { 0x3208, 0x00 },
+      { 0x376c, 0x10 }, { 0x3208, 0x10 }, { 0x3208, 0xa0 } },
+    { { 0x3208, 0x00 }, { 0x376c, 0x00 }, { 0x3208, 0x10 },
+      { 0x3208, 0xa0 } },
+    150.0 * 4 / 4.29 / 730, 600.0 / 730,
+};
+
 int main(int argc, char **argv)
 {
     static const Case *cases[] = {
@@ -499,6 +521,8 @@ int main(int argc, char **argv)
         &jxh42_gain,
         &sc401ai_gain,
         &jxf23_gain,
+        &os03a10_gain,
+        &os03a10_lcg,
     };
 
     g_test_init(&argc, &argv, NULL);

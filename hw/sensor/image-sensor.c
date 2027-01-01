@@ -313,6 +313,30 @@ static const ImageSensorExposure image_sensor_os08c10_exposure = {
     .ref = 1250,
 };
 
+/*
+ * OS03A10 (the T32, T33 and T41 drivers): the gain in 1/256ths at 0x3508
+ * (bits 5:0) and 0x3509, lines 0x3501:0x3502. The stock T41 camera's module
+ * also switches the conversion gain: its gain table's high-gain entries
+ * leave 0x376c at 0x00, as every init table does, the low ones set it to
+ * 0x10, and the table's steps put the two 4.29x apart. What the init tables
+ * leave counts as 1x. Read from the drivers, not measured on silicon
+ */
+static uint32_t image_sensor_os03a10_gain(ImageSensorState *s)
+{
+    uint32_t g = ((s->regs[0x3508] & 0x3f) << 8 | s->regs[0x3509]) * 4;
+
+    return s->regs[0x376c] == 0x10 ? g * 100 / 429 : g;
+}
+
+static const ImageSensorExposure image_sensor_os03a10_exposure = {
+    /* 0x3208: 0x00 opens group 0, 0x10 ends it, 0xa0 launches it */
+    .hold = IMAGE_SENSOR_HOLD_GROUP, .hold_reg = 0x3208,
+    .hold_open = 0x00, .hold_close = 0xa0,
+    .it = { { 0x3501, 0xff, 8 }, { 0x3502, 0xff, 0 } },
+    .gain = image_sensor_os03a10_gain,
+    .ref = 730,                 /* not confirmed on silicon */
+};
+
 /* CV2003 and CV2005: analog gain 256 / (256 - code), to 32x at 0xf8 */
 static uint32_t image_sensor_cv_gain(uint8_t code)
 {
@@ -1587,6 +1611,16 @@ static const ImageSensorModel image_sensor_models[] = {
     { "os04d10", 0x3c, 1, 0xfd,  { { 0x02, 0x53 }, { 0x03, 0x04 },
                                    { 0x04, 0x44 }, { 0x05, 0x10 } },
       .bayer = IMAGE_SENSOR_BGGR },
+    /*
+     * The flip (0x3820 bits 2:1) leaves the media bus code alone in every
+     * driver, so the order stays put
+     */
+    { "os03a10", 0x36, 2, 0,     { { 0x300a, 0x53 }, { 0x300b, 0x03 },
+                                   { 0x300c, 0x41 } },
+      0x0100, 0x01, .exposure = &image_sensor_os03a10_exposure,
+      .lines = 1624, .lines_fps = 30,
+      .line_time = &image_sensor_os03a10_line,
+      .bayer = IMAGE_SENSOR_BGGR },
     { "os05a10", 0x36, 2, 0,     { { 0x300a, 0x53 }, { 0x300b, 0x05 },
                                    { 0x300c, 0x41 } },
       0x0100, 0x01,
@@ -1869,6 +1903,7 @@ static const ImageSensorSoftReset image_sensor_soft_resets[] = {
     { "ov2710", 2, 0x3008, 0x80, 0x80, 0 },
     { "ov9732", 2, 0x0103, 0x01, 0x01, 0 },
     { "ov9750", 2, 0x0103, 0x01, 0x01, 0 },
+    { "os03a10", 2, 0x0103, 0x01, 0x01, 0 },
     { "os05a10", 2, 0x0103, 0x01, 0x01, 0 },
     { "os08", 2, 0x0103, 0x01, 0x01, 0 },
     { "sc", 2, 0x0103, 0x01, 0x01, 0 },

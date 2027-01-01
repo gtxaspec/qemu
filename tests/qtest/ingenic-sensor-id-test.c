@@ -80,6 +80,19 @@ static void test_os02g10(void)
     qtest_quit(qts);
 }
 
+/* As the T32, T33 and T41 drivers' sensor_detect() reads it */
+static void test_os03a10(void)
+{
+    QTestState *qts = qtest_init("-machine ingenic-t41 -device image-sensor,"
+                                 "bus=i2c0,model=os03a10");
+
+    select_target(qts, 0x36);
+    g_assert_cmphex(read_reg(qts, 2, 0x300a), ==, 0x53);
+    g_assert_cmphex(read_reg(qts, 2, 0x300b), ==, 0x03);
+    g_assert_cmphex(read_reg(qts, 2, 0x300c), ==, 0x41);
+    qtest_quit(qts);
+}
+
 /* Nothing answers at the other sensor's address */
 static void test_noack(const char *model, unsigned other)
 {
@@ -111,6 +124,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("ingenic-sensor-id/mis2008", test_mis2008);
     qtest_add_func("ingenic-sensor-id/os02g10", test_os02g10);
+    qtest_add_func("ingenic-sensor-id/os03a10", test_os03a10);
     qtest_add_func("ingenic-sensor-id/mis2008-noack", test_mis2008_noack);
     qtest_add_func("ingenic-sensor-id/os02g10-noack", test_os02g10_noack);
     return g_test_run();

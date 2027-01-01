@@ -556,6 +556,23 @@ static const ImageSensorLineTime image_sensor_mis2008_line = {
 };
 
 /*
+ * OS03A10 (the T32, T33 and T41 drivers, one 2560x1440 mode): the sclk of
+ * set_fps, 71.91072 MHz, over the table's line length 1476 (0x380c:0x380d),
+ * 48720 lines a second, 1624 lines at 30 fps; told by the PLL's 0x0305 and
+ * 0x0325. The driver's numbers, not measured.
+ */
+static const ImageSensorLineMode image_sensor_os03a10_line_modes[] = {
+    { IMAGE_SENSOR_PART_NONE, 1476, 48720, { 0x48, 0x90 } },
+};
+
+static const ImageSensorLineTime image_sensor_os03a10_line = {
+    .hts = { 0x380c, 0x380d }, .vts = { 0x380e, 0x380f },
+    .sig = { 0x0305, 0x0325 }, .nsig = 2,
+    .modes = image_sensor_os03a10_line_modes,
+    .n = ARRAY_SIZE(image_sensor_os03a10_line_modes),
+};
+
+/*
  * OS05A10 (the T23, T30, T31 and T40 drivers): the line length 0x380c:0x380d
  * tells the mode and the driver's sclk over it is the rate: 107.9694 MHz /
  * 3696 (2337 lines, 12.5 fps), 107.8272 MHz / 2880 (2496, 15 fps, the

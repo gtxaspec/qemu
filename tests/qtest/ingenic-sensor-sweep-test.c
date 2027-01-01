@@ -401,6 +401,16 @@ static const Row rows[] = {
                 { { { 0x3508, 0x01 }, { 0x3509, 0x00 } }, 2 },
                 { { { 0x3508, 0x02 }, { 0x3509, 0x00 } }, 4 },
                 { { { 0x3508, 0x04 }, { 0x3509, 0x00 } }, 8 } } },
+    /*
+     * OS03A10: the gain 0x3508:0x3509 in 1/256ths, divided by 4.29 with the
+     * low conversion gain, 0x376c = 0x10
+     */
+    { .model = "os03a10", .addr = 0x36, .reg_bytes = 2, .stream = SC_STREAM,
+      .pre = { { 0x3508, 0x01 }, { 0x3509, 0x00 } },
+      .it = { { 0x3501, 0xff, 8 }, { 0x3502, 0xff, 0 } }, .ref = 730,
+      .gain = { { { { 0x3508, 0x01 } }, 1 }, { { { 0x3508, 0x02 } }, 2 },
+                { { { 0x3508, 0x04 } }, 4 }, { { { 0x3508, 0x08 } }, 8 },
+                { { { 0x376c, 0x10 } }, 8 / 4.29 } } },
     /* MIS20C1: lines 0x3100:0x3101, the gain code 0x3102:0x3103 */
     { .model = "mis20c1", .addr = 0x30, .reg_bytes = 2,
       .pre = { { 0x3102, 0x00 }, { 0x3103, 0x00 } }, .post = { 0x3008, 0x01 },

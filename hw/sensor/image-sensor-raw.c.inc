@@ -402,6 +402,18 @@ static const ImageSensorRaw image_sensor_raw_os04d10_t41 = {
     .b = { 297, 322, 341, 370, 423, 475, 516, 573, 632, 686 },
 };
 
+/* os03a10 t33 */
+static const ImageSensorRaw image_sensor_raw_os03a10_t33 = {
+    .r = { 958, 773, 656, 596, 585, 572, 537, 488, 468, 459 },
+    .b = { 277, 313, 321, 365, 421, 469, 506, 573, 646, 697 },
+};
+
+/* os03a10 t41 */
+static const ImageSensorRaw image_sensor_raw_os03a10_t41 = {
+    .r = { 980, 830, 753, 677, 606, 548, 517, 471, 439, 423 },
+    .b = { 265, 306, 339, 378, 424, 476, 524, 599, 679, 730 },
+};
+
 /* os05a10 t40 */
 static const ImageSensorRaw image_sensor_raw_os05a10_t40 = {
     .r = { 859, 727, 649, 590, 547, 519, 490, 452, 427, 402 },
@@ -1053,6 +1065,8 @@ static const struct {
     { "os02g10", IMAGE_SENSOR_PART_T32, &image_sensor_raw_os02g10_t32 },
     { "os02g10", IMAGE_SENSOR_PART_T40, &image_sensor_raw_os02g10_t40 },
     { "os02n10", IMAGE_SENSOR_PART_T23, &image_sensor_raw_os02n10_t23 },
+    { "os03a10", IMAGE_SENSOR_PART_T33, &image_sensor_raw_os03a10_t33 },
+    { "os03a10", IMAGE_SENSOR_PART_T41, &image_sensor_raw_os03a10_t41 },
     { "os03b10", IMAGE_SENSOR_PART_T31, &image_sensor_raw_os03b10_t31 },
     { "os04d10", IMAGE_SENSOR_PART_T32, &image_sensor_raw_os04d10_t32 },
     { "os04d10", IMAGE_SENSOR_PART_T41, &image_sensor_raw_os04d10_t41 },
