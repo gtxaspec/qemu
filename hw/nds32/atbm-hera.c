@@ -68,6 +68,7 @@
 #include "system/blockdev.h"
 #include "system/reset.h"
 #include "system/runstate.h"
+#include "migration/vmstate.h"
 #include "system/block-backend.h"
 #include "hw/misc/atbm-hera-link.h"
 #include "hw/misc/unimp.h"
@@ -634,6 +635,26 @@ static void atbm_hera_link(AtbmHeraMachine *m, DeviceState *hif,
     qdev_connect_gpio_out_named(dev, "reset", 0, m->ctl[4]);
 }
 
+/* Saved only when the core does not run: older snapshots have no section */
+static bool atbm_hera_held_needed(void *opaque)
+{
+    AtbmHeraMachine *m = opaque;
+
+    return m->held || m->rom_stopped;
+}
+
+static const VMStateDescription vmstate_atbm_hera_held = {
+    .name = "atbm-hera/held",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = atbm_hera_held_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(held, AtbmHeraMachine),
+        VMSTATE_BOOL(rom_stopped, AtbmHeraMachine),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void atbm_hera_init(MachineState *machine)
 {
     AtbmHeraMachine *m = ATBM_HERA_MACHINE(machine);
@@ -832,6 +853,7 @@ static void atbm_hera_init(MachineState *machine)
     if (m->cpu) {
         qemu_add_vm_change_state_handler(atbm_hera_vm_state, m);
     }
+    vmstate_register(NULL, 0, &vmstate_atbm_hera_held, m);
 }
 
 static bool atbm_hera_get_wire(Object *obj, Error **errp)

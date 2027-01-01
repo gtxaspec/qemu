@@ -376,6 +376,70 @@ static void test_rom_stopped(const void *accel)
     unlink(flash);
 }
 
+static void hmp_ok(QTestState *qts, const char *cmd)
+{
+    g_autofree char *out = qtest_hmp(qts, "%s", cmd);
+
+    g_assert_cmpstr(out, ==, "");
+}
+
+static void test_snapshot(const void *accel)
+{
+    const char *img = g_getenv("QTEST_QEMU_IMG");
+    g_autofree char *disk = NULL, *cmd = NULL, *args = NULL;
+    g_autoptr(GError) err = NULL;
+    uint32_t boots;
+    int fd, status;
+    Chip c;
+
+    if (!img) {
+        g_test_skip("no QTEST_QEMU_IMG");
+        return;
+    }
+    fd = g_file_open_tmp("atbm-hera-snap-XXXXXX", &disk, &err);
+    g_assert_no_error(err);
+    close(fd);
+    cmd = g_strdup_printf("%s create -q -f qcow2 %s 16M", img, disk);
+    g_assert(g_spawn_command_line_sync(cmd, NULL, NULL, &status, &err));
+    g_assert_cmpint(status, ==, 0);
+    args = g_strdup_printf("-drive if=none,format=qcow2,file=%s", disk);
+    chip_start(&c, accel, false, args);
+
+    /* of a running core: it goes on where it was */
+    hmp_ok(c.qts, "savevm running");
+    hmp_ok(c.qts, "loadvm running");
+    assert_runs(&c, 1);
+
+    boots = 1;
+    for (int by = BY_SMU; by < BY_LINK; by++) {
+        g_autofree char *save = g_strdup_printf("savevm held%d", by);
+        g_autofree char *load = g_strdup_printf("loadvm held%d", by);
+
+        hold(&c, by, true);
+        assert_stands_still(&c);
+        hmp_ok(c.qts, save);
+        hold(&c, by, false);
+        assert_runs(&c, boots + 1);
+
+        hmp_ok(c.qts, load);
+        assert_stands_still(&c);
+        g_assert_cmpuint(qtest_readl(c.qts, BOOTS), ==, boots);
+        hold(&c, by, false);
+        assert_runs(&c, ++boots);
+
+        /* a running core's snapshot, loaded while the core is held */
+        hold(&c, by, true);
+        hmp_ok(c.qts, "loadvm running");
+        assert_runs(&c, 1);
+        hmp_ok(c.qts, load);
+        assert_stands_still(&c);
+        hold(&c, by, false);
+        assert_runs(&c, boots);
+    }
+    chip_done(&c);
+    unlink(disk);
+}
+
 int main(int argc, char **argv)
 {
     static const char * const accels[][2] = {
@@ -390,6 +454,7 @@ int main(int argc, char **argv)
         { "reset", test_reset },
         { "stop-cont", test_stop_cont },
         { "rom-stopped", test_rom_stopped },
+        { "snapshot", test_snapshot },
     };
 
     g_test_init(&argc, &argv, NULL);
