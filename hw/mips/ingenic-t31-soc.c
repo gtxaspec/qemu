@@ -28,6 +28,7 @@
 #include "system/reset.h"
 #include "hw/core/loader.h"
 #include "hw/mips/ingenic-boot.h"
+#include "hw/sd/sd.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/sysbus.h"
@@ -2621,6 +2622,9 @@ static void ingenic_t31_realize(DeviceState *dev, Error **errp)
              * As the parts read them: a DesignWare MSHC of SDHCI 4.20, with
              * SDMA, ADMA2 and the UHS modes. The kernels replace the caps
              */
+            /* without it the tuning bits of Host Control 2 stay 0 */
+            object_property_set_uint(OBJECT(&s->sdhci[j]), "uhs", UHS_I,
+                                     &error_abort);
             object_property_set_uint(OBJECT(&s->sdhci[j]), "capareg",
                                      0x08002077276dc898ULL, &error_abort);
             object_property_set_uint(OBJECT(&s->sdhci[j]), "preset-lo",
