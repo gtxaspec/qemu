@@ -34,7 +34,8 @@ struct SStarFcieState {
     qemu_irq cdz;               /* card detect: low while a card is in */
     SDBus sdbus;
     char *bus_name;
-    uint64_t dram_base;         /* CPU address of bus address 0 */
+    uint64_t dram_base;         /* CPU address of DRAM's bus address 0 */
+    uint64_t imi_base;          /* and of the IMI */
 
     uint16_t regs[SSTAR_FCIE_NUM_REGS];
     uint64_t card_left;         /* bytes from the last command to its end */
@@ -43,6 +44,7 @@ struct SStarFcieState {
     QEMUTimer timer;            /* its next slice */
     bool running;
     bool to_card;
+    bool imi;                   /* its memory is the IMI */
     bool adma;
     bool adma_last;             /* the segment is the table's last */
     uint32_t adma_table;        /* bus addresses */

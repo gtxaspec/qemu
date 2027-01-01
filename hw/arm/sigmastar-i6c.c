@@ -313,6 +313,7 @@ static void i6c_fcie_init(SigmaStarI6CMachineState *s)
     object_initialize_child(OBJECT(s), "fcie", &s->fcie, TYPE_SSTAR_FCIE);
     sbd = SYS_BUS_DEVICE(&s->fcie);
     qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+    qdev_prop_set_uint64(DEVICE(sbd), "imi-base", I6C_IMI_BASE);
     sysbus_realize(sbd, &error_fatal);
     i6c_riu_map(sbd, I6C_FCIE_BANK, 0);
     sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_FCIE_LINE));
