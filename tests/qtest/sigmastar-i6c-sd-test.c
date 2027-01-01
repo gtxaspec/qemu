@@ -1,5 +1,5 @@
 /*
- * QTest testcase for the SigmaStar Infinity6C's FCIE SD host
+ * QTest testcase for the SigmaStar Infinity6C's FCIE SD hosts
  *
  * Copyright (c) 2026 andylee77 <andylee77@users.noreply.github.com>
  *
@@ -23,20 +23,39 @@
  * last entry in its 128 and a job of over 65535 blocks end with the data
  * timeout. With IMI_SEL set when it starts a job moves its data, and reads
  * its ADMA table, in the IMI.
+ *
+ * FCIE IP 0 (bank 0x1413, main intc line 18, card detect on pad 6) is the
+ * boot ROM's: its card is brought up with the ROM's own register values
+ * and commands, and a block read to the IMI. The two hosts have a card
+ * each, and neither sees the other's.
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
 #include "sigmastar-i6c-migrate.h"
+#include "sigmastar-i6c-refused.h"
 
 #define RIU                 0x1F000000
 #define REG(bank, r)        (RIU + (bank) * 0x200 + (r) * 4)
 #define INTC_IRQ_MASK(k)    REG(0x1009, 0x54 + (k) / 16)
 #define SPI_IRQ(k)          (32 + (k))
-#define FCIE_LINE           54
-#define CDZ_PAD             REG(0x103e, 22)
+#define PAD(n)              REG(0x103e, (n))
 
-#define FCIE(r)             REG(0x1410, (r))
+/* The hosts, by the index of their -drive if=sd; the tests use one at a time */
+static const struct sd_host {
+    int bank;
+    int line;
+    int pad;
+} hosts[] = {
+    { 0x1410, 54, 22 },         /* IP 1 */
+    { 0x1413, 18, 6 },          /* IP 0 */
+};
+static const struct sd_host *host = &hosts[0];
+
+#define FCIE_LINE           (host->line)
+#define CDZ_PAD             PAD(host->pad)
+
+#define FCIE(r)             REG(host->bank, (r))
 #define MIE_EVENT           0x00
 #define MIE_INT_EN          0x01
 #define DMA_ADDR_L          0x03
@@ -45,10 +64,12 @@
 #define DMA_LEN_H           0x06
 #define JOB_BLK_CNT         0x08
 #define BLK_SIZE            0x09
+#define MIE_FUNC_CTL        0x07
 #define CMD_RSP_SIZE        0x0a
 #define SD_MODE             0x0b
 #define SD_CTL              0x0c
 #define SD_STS              0x0d
+#define DDR_MOD             0x0f
 #define CFIFO               0x20
 #define BOOT                0x37
 #define FCIE_RST            0x3f
@@ -88,7 +109,8 @@ static QTestState *sd_start(bool card)
 
     if (card) {
         qts = qtest_initf("-machine ssc377d "
-                          "-drive if=sd,format=raw,file=%s", card_path);
+                          "-drive if=sd,index=%d,format=raw,file=%s",
+                          (int)(host - hosts), card_path);
     } else {
         qts = qtest_init("-machine ssc377d");
     }
@@ -223,10 +245,19 @@ static void check_blocks(QTestState *qts, uint32_t first, int count)
     check_blocks_at(qts, DRAM + BUF, first, count);
 }
 
-static void test_card(void)
+/* @data: the host, of hosts[] */
+static void test_card(const void *data)
 {
-    QTestState *qts = sd_start(true);
+    const struct sd_host *other;
+    QTestState *qts;
     uint16_t ev;
+
+    host = data;
+    other = host == &hosts[0] ? &hosts[1] : &hosts[0];
+    qts = sd_start(true);
+    qtest_writew(qts, INTC_IRQ_MASK(other->line),
+                 0xffff & ~(1 << (other->line % 16)));
+    g_assert_cmphex(qtest_readw(qts, PAD(other->pad)) & 1, ==, 1);
 
     g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, 0);
     g_assert_cmphex(qtest_readw(qts, FCIE(SD_STS)) & STS_DAT0, ==, STS_DAT0);
@@ -243,6 +274,7 @@ static void test_card(void)
     qtest_writew(qts, FCIE(CFIFO), 0x40);
     qtest_writew(qts, FCIE(SD_CTL), CTL_CMD_EN | CTL_JOB_START);
     g_assert_true(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
+    g_assert_false(qtest_get_irq(qts, SPI_IRQ(other->line)));
     qtest_writew(qts, FCIE(MIE_EVENT), EV_CMD_END);
     g_assert_false(qtest_get_irq(qts, SPI_IRQ(FCIE_LINE)));
     qtest_writew(qts, FCIE(MIE_INT_EN), 0);
@@ -291,6 +323,7 @@ static void test_card(void)
     g_assert_cmphex(ev, ==, EV_CMD_END | EV_DATA_END);
     check_blocks(qts, 9, 1);
     qtest_quit(qts);
+    host = &hosts[0];
 }
 
 /*
@@ -705,9 +738,11 @@ static void test_read_upset(void)
 /* A saved job that no job can be is refused */
 static void test_bad_state(void)
 {
-    static const char name[] = "\x0asstar-fcie";
-    /* The name, the instance and version, the registers, the card's end */
-    const size_t at = strlen(name) + 8 + 3 * 0x80 * 2 + 8;
+    /* IP 1's: the name and the instance, 0 */
+    static const char name[] = "\x0asstar-fcie\0\0\0\0";
+    const size_t name_len = sizeof(name) - 1;
+    /* Those, the version, the registers, the card's end */
+    const size_t at = name_len + 4 + 3 * 0x80 * 2 + 8;
     static const struct {
         int off, len;
         uint8_t bad[8];
@@ -729,7 +764,7 @@ static void test_bad_state(void)
     path = i6c_save(qts);
     g_assert_true(g_file_get_contents(path, &good, &len, NULL));
     for (int i = 0; i < ARRAY_SIZE(f); i++) {
-        i6c_patch(path, name, strlen(name), at + f[i].off, f[i].bad, f[i].len);
+        i6c_patch(path, name, name_len, at + f[i].off, f[i].bad, f[i].len);
         i6c_load_fails(path, args);
         g_assert_true(g_file_set_contents(path, good, len, NULL));
     }
@@ -955,6 +990,171 @@ static void test_imi_long(void)
     }
 }
 
+/*
+ * A command with what the boot ROM writes for it: the response size and
+ * SD_CTL, then SD_CTL again with JOB_START. Returns the response's word.
+ */
+static uint32_t rom_cmd(QTestState *qts, int cmd, uint32_t arg, uint16_t rsp,
+                        uint16_t ctl, uint32_t addr)
+{
+    uint16_t want = ctl & CTL_DTRX_EN ? EV_CMD_END | EV_DATA_END : EV_CMD_END;
+
+    qtest_writew(qts, FCIE(SD_STS), 0x3f);
+    qtest_writew(qts, FCIE(MIE_EVENT), 0x37);
+    sd_dma(qts, addr, BLK, 1);
+    qtest_writew(qts, FCIE(MIE_FUNC_CTL), 4);
+    qtest_writew(qts, FCIE(CMD_RSP_SIZE), rsp);
+    qtest_writew(qts, FCIE(SD_MODE), ctl & CTL_DTRX_EN ? 3 : 1);
+    qtest_writew(qts, FCIE(DDR_MOD), 0x2400);
+    qtest_writew(qts, FCIE(BOOT), BOOT_IMI_SEL);
+    qtest_writew(qts, FCIE(CFIFO), (arg >> 24) << 8 | 0x40 | cmd);
+    qtest_writew(qts, FCIE(CFIFO + 1), (arg & 0xff00) | (arg >> 16 & 0xff));
+    qtest_writew(qts, FCIE(CFIFO + 2), arg & 0xff);
+    qtest_writew(qts, FCIE(SD_CTL), ctl);
+    qtest_writew(qts, FCIE(SD_CTL), ctl | CTL_JOB_START);
+    g_assert_cmphex(qtest_readw(qts, FCIE(MIE_EVENT)), ==, want);
+    if (cmd == 41) {
+        /* No CRC in an R3: the ROM clears CMDRSP_CERR and looks again */
+        qtest_writew(qts, FCIE(SD_STS), 0x10);
+    }
+    g_assert_cmphex(qtest_readw(qts, FCIE(SD_STS)) & STS_ERRORS, ==, 0);
+    return rsp_status(qts);
+}
+
+/* IP 0 as the boot ROM drives it, up to a block in its sector buffer */
+static void test_as_rom(void)
+{
+    uint32_t ocr = 0, rca;
+    QTestState *qts;
+
+    host = &hosts[1];
+    qts = sd_start(true);
+    qtest_writew(qts, CDZ_PAD, 0x0004);
+    g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, 0);
+
+    rom_cmd(qts, 0, 0, 0x0500, 0x04, 0);
+    g_assert_cmphex(rom_cmd(qts, 8, 0x1aa, 0x0505, 0x06, 0), ==, 0x1aa);
+    for (int i = 0; i < 1000 && !(ocr & 0x80000000); i++) {
+        rom_cmd(qts, 55, 0, 0x0505, 0x06, 0);
+        ocr = rom_cmd(qts, 41, 0x401e0000, 0x0505, 0x06, 0);
+    }
+    g_assert_cmphex(ocr & 0x80000000, ==, 0x80000000);
+    rom_cmd(qts, 2, 0, 0x0510, 0x07, 0);
+    rca = rom_cmd(qts, 3, 0x10000, 0x0505, 0x06, 0) & 0xffff0000;
+    rom_cmd(qts, 7, rca, 0x0505, 0x06, 0);
+    g_assert_cmphex(qtest_readw(qts, FCIE(SD_STS)) & STS_DAT0, ==, STS_DAT0);
+    rom_cmd(qts, 55, rca, 0x0505, 0x06, 0);
+    rom_cmd(qts, 6, 2, 0x0505, 0x06, 0);
+
+    /* Block 9 of a card that is addressed in bytes */
+    g_assert_cmphex(ocr & 0x40000000, ==, 0);
+    qtest_memset(qts, IMI_BUF, 0xee, 2 * BLK);
+    rom_cmd(qts, 17, 9 * BLK, 0x0505, 0x0e, IMI_BUF);
+    check_blocks_at(qts, IMI_BUF, 9, 1);
+    check_untouched(qts, IMI_BUF + BLK, BLK);
+    qtest_quit(qts);
+    host = &hosts[0];
+}
+
+/* A second card image: its block b is the first's block b + 5 */
+static char *second_card(void)
+{
+    g_autofree uint8_t *data = g_malloc(CARD_SIZE);
+    char *path = NULL;
+    int fd = g_file_open_tmp("sigmastar-i6c-sd-XXXXXX", &path, NULL);
+
+    g_assert(fd >= 0);
+    for (int i = 0; i < CARD_SIZE; i++) {
+        data[i] = (i / BLK + 5) * 7 + i % BLK;
+    }
+    g_assert_cmpint(write(fd, data, CARD_SIZE), ==, CARD_SIZE);
+    close(fd);
+    return path;
+}
+
+/*
+ * A card that names no bus is in the cameras' slot, alone and beside one in
+ * the boot ROM's, whose bus takes no other than that one
+ */
+static void test_no_bus(void)
+{
+    g_autofree char *path = second_card();
+    g_autofree char *no_bus = g_strdup_printf(
+        "-machine ssc377d -drive if=none,id=d,format=raw,file=%s "
+        "-device sd-card,drive=d", card_path);
+    g_autofree char *both = g_strdup_printf(
+        "%s -drive if=sd,index=1,format=raw,file=%s", no_bus, path);
+    g_autofree char *named = g_strdup_printf("%s,bus=sd-bus-ip0", no_bus);
+
+    for (int cards = 1; cards <= 2; cards++) {
+        QTestState *qts = qtest_init(cards == 2 ? both : no_bus);
+
+        for (int i = 0; i < 2; i++) {
+            host = &hosts[i];
+            g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, i >= cards);
+            if (i >= cards) {
+                g_assert_cmphex(sd_job(qts, 8, 0x1aa, 5, 0), ==,
+                                EV_CMD_END | EV_ERR_STS);
+                continue;
+            }
+            sd_card_up(qts);
+            sd_dma(qts, BUF, BLK, 1);
+            g_assert_cmphex(sd_job(qts, 17, 9 * BLK, 5, CTL_DTRX_EN), ==,
+                            EV_CMD_END | EV_DATA_END);
+            check_blocks(qts, 9 + 5 * i, 1);
+        }
+        qtest_quit(qts);
+    }
+    host = &hosts[0];
+    i6c_refused(named, "Bus 'sd-bus-ip0' is full");
+    unlink(path);
+}
+
+/* Long reads on both hosts at once, over a migration; then each ejected */
+static void test_two_cards(void)
+{
+    static const char * const eject[] = { "sd0", "sd1" };
+    const uint32_t dst[] = { DRAM + BUF, DRAM + BUF + LONG_LEN };
+    g_autofree char *path = second_card();
+    g_autofree char *args = NULL;
+    QTestState *qts;
+
+    args = g_strdup_printf("-machine ssc377d "
+                           "-drive if=sd,index=0,format=raw,file=%s "
+                           "-drive if=sd,index=1,format=raw,file=%s",
+                           card_path, path);
+    qts = qtest_init(args);
+    for (int i = 0; i < 2; i++) {
+        host = &hosts[i];
+        g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, 0);
+        sd_card_up(qts);
+        sd_dma(qts, dst[i] - DRAM, LONG_LEN, LONG_BLOCKS);
+        g_assert_cmphex(sd_job_start(qts, 18, LONG_FIRST * BLK, 5,
+                                     CTL_DTRX_EN), ==, EV_CMD_END);
+    }
+    qts = i6c_migrate(qts, args);
+    for (int i = 0; i < 2; i++) {
+        host = &hosts[i];
+        g_assert_cmphex(qtest_readw(qts, CDZ_PAD) & 1, ==, 0);
+        g_assert_true(sd_running(qts));
+    }
+    for (int i = 0; i < 2; i++) {
+        host = &hosts[i];
+        g_assert_cmphex(sd_job_wait(qts), ==, EV_DATA_END);
+        check_blocks_at(qts, dst[i], LONG_FIRST + 5 * i, LONG_BLOCKS);
+    }
+    for (int i = 0; i < 2; i++) {
+        qtest_qmp_assert_success(qts, "{ 'execute': 'eject', 'arguments': "
+                                 "{ 'device': %s, 'force': true } }",
+                                 eject[i]);
+        g_assert_cmphex(qtest_readw(qts, PAD(hosts[0].pad)) & 1, ==, 1);
+        g_assert_cmphex(qtest_readw(qts, PAD(hosts[1].pad)) & 1, ==, i);
+    }
+    qtest_quit(qts);
+    unlink(path);
+    host = &hosts[0];
+}
+
 /* The busy detection of a job with data and no command */
 static void test_busy_data(void)
 {
@@ -999,7 +1199,11 @@ int main(int argc, char **argv)
     close(fd);
 
     g_test_init(&argc, &argv, NULL);
-    qtest_add_func("sigmastar-i6c/sd/card", test_card);
+    qtest_add_data_func("sigmastar-i6c/sd/card", &hosts[0], test_card);
+    qtest_add_data_func("sigmastar-i6c/sd/card-ip0", &hosts[1], test_card);
+    qtest_add_func("sigmastar-i6c/sd/as-rom", test_as_rom);
+    qtest_add_func("sigmastar-i6c/sd/two-cards", test_two_cards);
+    qtest_add_func("sigmastar-i6c/sd/no-bus", test_no_bus);
     qtest_add_func("sigmastar-i6c/sd/write-stop", test_write_stop);
     qtest_add_func("sigmastar-i6c/sd/long", test_long);
     qtest_add_func("sigmastar-i6c/sd/job-over", test_job_over);

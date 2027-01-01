@@ -77,6 +77,7 @@
 
 #define I6C_NUM_UARTS       3
 #define I6C_NUM_BDMA        2
+#define I6C_NUM_FCIE        2
 #define I6C_NUM_MIIC        3
 
 #define TYPE_SIGMASTAR_I6C_MACHINE MACHINE_TYPE_NAME("sigmastar-i6c")
@@ -102,7 +103,7 @@ struct SigmaStarI6CMachineState {
     SStarFspState fsp;
     SStarBdmaState bdma[I6C_NUM_BDMA];
     SStarEmacState emac;
-    SStarFcieState fcie;
+    SStarFcieState fcie[I6C_NUM_FCIE];
     SStarRtcpwcState rtcpwc;
     SStarAesdmaState aesdma;
     SStarUhcState uhc;
