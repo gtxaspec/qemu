@@ -199,6 +199,9 @@ static void emmc_init(Host *h)
     uint32_t ocr = 0;
 
     must(h, 0, 0, RSP_NONE);
+    /* busy at first, as a part that is still initialising */
+    ocr = must(h, 1, 0x40ff8080, RSP_R3);
+    g_assert_cmphex(ocr & 0x80000000, ==, 0);
     for (int i = 0; i < 100 && !(ocr & 0x80000000); i++) {
         ocr = must(h, 1, 0x40ff8080, RSP_R3);
         qtest_clock_step(h->qts, 10 * 1000 * 1000);

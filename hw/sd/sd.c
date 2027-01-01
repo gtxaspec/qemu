@@ -3431,6 +3431,8 @@ static const Property sd_properties[] = {
 };
 
 static const Property emmc_properties[] = {
+    /* the first CMD1s answered busy, as ACMD41 is for "sd-card" */
+    DEFINE_PROP_UINT8("acmd41-busy", SDState, acmd41_busy, 0),
     DEFINE_PROP_UINT64("boot-partition-size", SDState, boot_part_size, 0),
     DEFINE_PROP_UINT8("boot-config", SDState, boot_config, 0x0),
     DEFINE_PROP_UINT8("ext-csd-rev", SDState, ext_csd_rev, 5),

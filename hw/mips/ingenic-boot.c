@@ -631,9 +631,14 @@ static void ingenic_set_msc1(Object *obj, const char *value, Error **errp)
 
 void ingenic_machine_compat(MachineClass *mc)
 {
-    /* a current part: eMMC 5.1 */
+    /*
+     * A current part: eMMC 5.1. It answers its first CMD1 busy, as real
+     * parts do: the vendor U-Boot sends one CMD1 more, which fails on a
+     * card that is already ready.
+     */
     static GlobalProperty compat[] = {
         { TYPE_EMMC, "ext-csd-rev", "8" },
+        { TYPE_EMMC, "acmd41-busy", "1" },
     };
 
     compat_props_add(mc->compat_props, compat, G_N_ELEMENTS(compat));
