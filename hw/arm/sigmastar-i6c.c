@@ -22,7 +22,8 @@
  *               the UARTs are 16550s with their registers 8 bytes
  *               apart: UART0 (the console) at 0x1F221000, UART1 at
  *               0x1F221200 and the FUART at 0x1F220400
- *               the SD host (FCIE IP 1) at bank 0x1410, the EMAC
+ *               the SD hosts at banks 0x1410 (FCIE IP 1, the cameras'
+ *               slot) and 0x1413 (IP 0, the boot ROM's), the EMAC
  *               at banks 0x1510 and 0x1518, the RTC at PM bank 0x0034,
  *               the crypto engine at bank 0x1122, the USB host
  *               (EHCI) at bank 0x1424 and its PHY at 0x1421, the
@@ -296,39 +297,55 @@ static void i6c_emac_init(SigmaStarI6CMachineState *s)
 }
 
 /*
- * The SD host the boards use, FCIE IP 1: banks 0x1410 to 0x1412, main
- * intc IRQ 54, its card detect on GPIO pad 22 (low: a card is in). It
- * takes the first -drive if=sd.
+ * The SD hosts, two FCIEs, each with a slot, a main intc IRQ and a card
+ * detect pad (low: a card is in) of its own. The cameras' slot is on IP 1,
+ * banks 0x1410 to 0x1412, and the first -drive if=sd is its card. The boot
+ * ROM reads its card on IP 0, banks 0x1413 to 0x1415: that is the drive at
+ * index=1. IP 0 comes second, as a saved state numbers them in this order.
+ *
+ * A -device sd-card that names no bus goes to the newest host that is not
+ * full, which would be IP 0. It is a card for the camera: IP 0's bus is
+ * marked full, and index=1 is the one way to its slot.
  */
-#define I6C_FCIE_BANK       0x1410
-#define I6C_FCIE_LINE       54
-#define I6C_FCIE_CDZ_PAD    22
+static const struct {
+    const char *name;
+    const char *bus;
+    int bank;
+    int line;
+    int cdz_pad;
+} i6c_fcie[I6C_NUM_FCIE] = {
+    { "fcie", "sd-bus", 0x1410, 54, 22 },
+    { "fcie-ip0", "sd-bus-ip0", 0x1413, 18, 6 },
+};
 
 static void i6c_fcie_init(SigmaStarI6CMachineState *s)
 {
-    DriveInfo *di = drive_get(IF_SD, 0, 0);
-    SysBusDevice *sbd;
-    DeviceState *card;
+    for (int i = 0; i < I6C_NUM_FCIE; i++) {
+        DriveInfo *di = drive_get(IF_SD, 0, i);
+        qemu_irq cdz = qdev_get_gpio_in_named(DEVICE(&s->riu), "pad-in",
+                                              i6c_fcie[i].cdz_pad);
+        SysBusDevice *sbd;
+        DeviceState *card;
 
-    object_initialize_child(OBJECT(s), "fcie", &s->fcie, TYPE_SSTAR_FCIE);
-    sbd = SYS_BUS_DEVICE(&s->fcie);
-    qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
-    qdev_prop_set_uint64(DEVICE(sbd), "imi-base", I6C_IMI_BASE);
-    sysbus_realize(sbd, &error_fatal);
-    i6c_riu_map(sbd, I6C_FCIE_BANK, 0);
-    sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, I6C_FCIE_LINE));
-    qdev_connect_gpio_out_named(DEVICE(sbd), "cdz", 0,
-                                qdev_get_gpio_in_named(DEVICE(&s->riu),
-                                                       "pad-in",
-                                                       I6C_FCIE_CDZ_PAD));
-    if (di) {
-        card = qdev_new(TYPE_SD_CARD);
-        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
-                                &error_fatal);
-        qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(sbd),
-                                                        "sd-bus"),
-                               &error_fatal);
+        object_initialize_child(OBJECT(s), i6c_fcie[i].name, &s->fcie[i],
+                                TYPE_SSTAR_FCIE);
+        sbd = SYS_BUS_DEVICE(&s->fcie[i]);
+        qdev_prop_set_string(DEVICE(sbd), "bus-name", i6c_fcie[i].bus);
+        qdev_prop_set_uint64(DEVICE(sbd), "dram-base", I6C_DRAM_BASE);
+        qdev_prop_set_uint64(DEVICE(sbd), "imi-base", I6C_IMI_BASE);
+        sysbus_realize(sbd, &error_fatal);
+        i6c_riu_map(sbd, i6c_fcie[i].bank, 0);
+        sysbus_connect_irq(sbd, 0, i6c_intc_line(s, false, i6c_fcie[i].line));
+        qdev_connect_gpio_out_named(DEVICE(sbd), "cdz", 0, cdz);
+        if (di) {
+            card = qdev_new(TYPE_SD_CARD);
+            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
+                                    &error_fatal);
+            qdev_realize_and_unref(card, BUS(&s->fcie[i].sdbus),
+                                   &error_fatal);
+        }
     }
+    qbus_mark_full(BUS(&s->fcie[1].sdbus));
 }
 
 /* The RTC and power controller: PM bank 0x0034, main intc IRQ 8 */

@@ -3367,9 +3367,11 @@ SigmaStar's own interrupt controller, the RIU register window at
 0x1f000000, the PM timers and watchdog, three UARTs (UART0, the first
 `-serial`, is the console), the FSP with its flash (`-drive if=mtd`: a
 SPI NOR, or a SPI NAND when the image starts with a NAND SNI), the BDMA,
-the EMAC and its PHY (the first `-nic`), the SD host (`-drive if=sd`),
-the USB host, the RTC, the crypto engine (its RSA only in a build with
-GMP), three I2C masters, the MIU MMU, the command queues, the video input
+the EMAC and its PHY (the first `-nic`), the SD hosts (`-drive if=sd`;
+the card at `index=1` is in the slot of
+[the chip's own boot ROM](#the-chips-own-boot-rom)), the USB host, the
+RTC, the crypto engine (its RSA only in a build with GMP), three I2C
+masters, the MIU MMU, the command queues, the video input
 (VIF, ISP, scaler) fed by the image sensor model, the H.264, H.265 and
 JPEG encoders, and the audio codec's capture DMA. The IPU computes the
 networks that the vendor's compilers S1.0.1 and S1.0.9 made
@@ -3508,6 +3510,7 @@ the boot type, which the straps set on a board and
 | Boot type | The ROM tries | Here |
 |---|---|---|
 | `0x0a02`, the default | SPI NOR, then USB | boots |
+| `0x0a20` | SD, then SPI NOR, then USB | boots, see below |
 | `0x4a00` | UART, then USB | boots, see below |
 | `0x1a00` | USB | waits: the USB controller's device side is not modelled |
 | `0x0a04`, `0x0a10` | SPI NAND; SD, then SPI NAND | not tried |
@@ -3534,6 +3537,52 @@ qemu-system-aarch64 -M ssc377d -nographic -bios bootrom.bin \
 
 A flash without an IPL gets `SPI HDR ERR` on the console, and the ROM
 goes on to wait for a USB host, for ever.
+
+From an SD card, with the rest of the software in the SPI NOR:
+
+```sh
+qemu-system-aarch64 -M ssc377d -nographic -bios bootrom.bin \
+    -global sstar-riu.boot-strap=0x0a20 \
+    -drive if=mtd,format=raw,file=flash.bin -nic user \
+    -drive if=sd,index=1,format=raw,file=card.img
+```
+
+The chip has two SD hosts, each with pins of its own, and the ROM uses the
+other one than the cameras: `index=1` is the ROM's slot, `index=0` the
+cameras', which the kernel uses. So a camera's own slot is most likely not
+one that the ROM can boot from (not confirmed on silicon). A card given
+with `-device sd-card` and no `bus=` is in the cameras' slot; only
+`-drive if=sd,index=1` puts one into the ROM's.
+
+The card holds the IPL in a file named `IPL`, no extension, in the root
+directory of a FAT16 or FAT32 file system, in the first partition of an
+MBR (no GPT, and a file system with no partition table is not found). The
+partition's type has to fit: 4, 6 or `e` for FAT16, `b` or `c` for FAT32.
+On FAT32 the ROM looks only at the first cluster of the root directory, 16
+entries on the card below: copy `IPL` first, onto a new file system. The
+file is the start of a NOR image: what comes after the IPL in it does no
+harm, but it must stay under 72 KiB, as the ROM loads all of it. To make
+one:
+
+```sh
+truncate -s 64M card.img            # QEMU wants a power of two
+printf '2048,,c\n' | sfdisk card.img
+mkfs.vfat -F 32 --offset 2048 card.img 64512
+head -c 64K flash.bin > IPL
+mcopy -i card.img@@1M IPL ::IPL
+```
+
+Without a card the ROM says `E:CD`; with one that does not answer as an SD
+card `E:I`, with no partition table it can read, or no such partition in
+it, `E:F`, and with no such file `NF` and `E:R`. It then goes on to the
+SPI NOR. A file `IPL` that is not a whole IPL is the exception: the ROM
+says `HDR ERR` or `TAIL ERR` and stops there, whatever the SPI NOR holds.
+With a card that boots it says nothing. The IPLs seen read IPL_CUST, the
+next stage, from the SPI NOR all the same.
+
+The vendor's U-Boot looks for a card too, in the ROM's slot first, for an
+upgrade file of its own. A boot card that also holds one may start that
+upgrade, which writes to the flash (not tried).
 
 Over UART0, the first `-serial`:
 

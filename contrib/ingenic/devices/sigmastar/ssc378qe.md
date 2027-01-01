@@ -50,7 +50,8 @@ Memory map of the `ssc378qe` machine (SSC378QE: Infinity6C, 256 MiB of DRAM in t
 | 0x1f26c200 | 0x200 | sstar-cmdq9 | `sstar-cmdq` | modelled |
 | 0x1f26c400 | 0x200 | sstar-cmdq10 | `sstar-cmdq` | modelled |
 | 0x1f26c600 | 0x200 | sstar-cmdq11 | `sstar-cmdq` | modelled |
-| 0x1f282000 | 0x600 | sstar-fcie | `sstar-fcie` | modelled |
+| 0x1f282000 | 0x600 | sstar-fcie #0 | `sstar-fcie` | modelled |
+| 0x1f282600 | 0x600 | sstar-fcie #1 | `sstar-fcie` | modelled |
 | 0x1f284200 | 0x200 | sstar-uhc.utmi | `sstar-uhc` | modelled |
 | 0x1f284800 | 0x200 | sstar-uhc | `sstar-uhc` | modelled |
 | 0x1f2a0400 | 1 KiB | sstar-bach | `sstar-bach` | modelled |
@@ -68,6 +69,6 @@ Memory map of the `ssc378qe` machine (SSC378QE: Infinity6C, 256 MiB of DRAM in t
 | 0xa0000000 | 240 KiB | sigmastar.imi | `memory region (ram)` | helper region |
 | 0xa003c000 | 1572624 KiB | sigmastar.high | `unimplemented-device` | stub |
 
-59 blocks: 4 helper region, 51 modelled, 1 register storage, 3 stub.
+60 blocks: 4 helper region, 52 modelled, 1 register storage, 3 stub.
 
 A block is listed with the span its region maps. The stubs and the RIU window have the lowest priorities, so any block inside their span answers in its place. No silicon census has been taken of this machine.

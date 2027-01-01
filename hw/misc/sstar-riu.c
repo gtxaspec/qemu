@@ -38,9 +38,6 @@
  *   CPU PLL (0x1032) 0x5D     bit 0 (LPF done) always reads 1
  *   PM_SLEEP (0x000E) 0x2E    a write whose low byte is 0x79 resets the
  *                             chip
- *   FCIE0 (0x1413) 0x3F       the first SD host's soft reset: bits 3:1
- *                             (MIU, MIE, MCU in reset) read 1 while bit 0
- *                             (active low) is 0, and 0 once it is 1
  *   PADGPIO (0x103E) 0x00-0x17, 0x19-0x2A  pads 0 to 23, then the PM
  *                             pads 24 to 41 (PM_UART_RX to PM_LED1): bit 0
  *                             reads the level on the device's "pad-in"
@@ -84,7 +81,6 @@
 #define BANK_MIUPLL             0x1031
 #define BANK_CPUPLL             0x1032
 #define BANK_PADGPIO            0x103e
-#define BANK_FCIE0              0x1413
 #define BANK_MIU_PROTECT        0x1659
 
 /* PMPOR registers that a chip reset leaves alone; 1 holds the reboot reason */
@@ -102,9 +98,6 @@
 #define DIDKEY_BOOT_TYPE        IDX(BANK_DIDKEY, 0x70)
 #define MAILBOX_PARTNAME        IDX(BANK_MAILBOX, 0x0f)
 #define MIU_PROTECT_DDR_SIZE    IDX(BANK_MIU_PROTECT, 0x0d)
-#define FCIE0_RST               IDX(BANK_FCIE0, 0x3f)
-#define FCIE_SOFT_RST           0x0001      /* active low */
-#define FCIE_RST_STS            0x000e
 #define MIU_BIST_CTRL           IDX(BANK_MIU_DIG, 0x70)
 #define MIU_BIST_START          0x0001
 #define MIU_BIST_FAIL           0x6000
@@ -171,10 +164,6 @@ static uint16_t riu_reg_read(SStarRiuState *s, uint32_t idx)
         return L3_FLUSH_STATUS_VAL;
     case CPUPLL_LPF_STATUS:
         return s->regs[idx] | CPUPLL_LPF_DONE;
-    case FCIE0_RST:
-        /* The status bits show the reset held by bit 0, at once */
-        return (s->regs[idx] & ~FCIE_RST_STS) |
-               (s->regs[idx] & FCIE_SOFT_RST ? 0 : FCIE_RST_STS);
     case PM_ISP_RD_DATARDY:
         /* not confirmed on silicon: ready at once, after any request */
         return s->regs[idx] | PM_ISP_RD_DATARDY_BIT;
