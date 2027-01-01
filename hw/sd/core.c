@@ -231,6 +231,19 @@ bool sdbus_data_ready(SDBus *sdbus)
     return false;
 }
 
+bool sdbus_data_error(SDBus *sdbus)
+{
+    SDState *card = get_card(sdbus);
+
+    if (card) {
+        SDCardClass *sc = card_class(card);
+
+        return sc->data_error && sc->data_error(card);
+    }
+
+    return false;
+}
+
 bool sdbus_get_inserted(SDBus *sdbus)
 {
     SDState *card = get_card(sdbus);

@@ -133,6 +133,7 @@ struct SDCardClass {
     size_t (*read_data)(SDState *sd, void* buf, size_t len);
     bool (*receive_ready)(SDState *sd);
     bool (*data_ready)(SDState *sd);
+    bool (*data_error)(SDState *sd);
     void (*set_voltage)(SDState *sd, uint16_t millivolts);
     uint8_t (*get_dat_lines)(SDState *sd);
     bool (*get_cmd_line)(SDState *sd);
@@ -219,6 +220,16 @@ void sdbus_write_data(SDBus *sdbus, const void *buf, size_t length);
 void sdbus_read_data(SDBus *sdbus, void *buf, size_t length);
 bool sdbus_receive_ready(SDBus *sd);
 bool sdbus_data_ready(SDBus *sd);
+/**
+ * sdbus_data_error: Did the card fail the block just transferred?
+ * @sd: bus
+ *
+ * For a read, what sdbus_read_data() returned since is not the card's data:
+ * a host should report a data timeout instead of delivering it. For a write,
+ * the card refused the block, as with a bad CRC status. Cleared by the
+ * next command but CMD13.
+ */
+bool sdbus_data_error(SDBus *sd);
 bool sdbus_get_inserted(SDBus *sd);
 bool sdbus_get_readonly(SDBus *sd);
 /**

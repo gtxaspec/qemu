@@ -150,6 +150,8 @@ struct SDState {
     uint8_t csd[16];
     uint16_t rca;
     uint32_t card_status;
+    /* The host failed a block of the transfer, see sdbus_data_error() */
+    bool data_error;
     uint8_t sd_status[64];
     union {
         uint8_t ext_csd[512];
@@ -956,6 +958,7 @@ static void sd_reset(DeviceState *dev)
 
     sd->state = sd_idle_state;
     sd->acmd41_busy_left = sd->acmd41_busy;
+    sd->data_error = false;
 
     /* card registers */
     sd->rca = sd_is_emmc(sd) ? 0x0001 : 0x0000;
@@ -1105,6 +1108,24 @@ static const VMStateDescription emmc_extcsd_vmstate = {
     },
 };
 
+static bool sd_data_error_vmstate_needed(void *opaque)
+{
+    SDState *sd = opaque;
+
+    return sd->data_error;
+}
+
+static const VMStateDescription sd_data_error_vmstate = {
+    .name = "sd-card/data-error",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sd_data_error_vmstate_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(data_error, SDState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static int sd_vmstate_pre_load(void *opaque)
 {
     SDState *sd = opaque;
@@ -1171,26 +1192,37 @@ static const VMStateDescription sd_vmstate = {
         &sd_acmd41_busy_vmstate,
         &emmc_extcsd_vmstate,
         &emmc_rpmb_vmstate,
+        &sd_data_error_vmstate,
         NULL
     },
 };
 
-static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+/* On failure the buffer is zeroed, for hosts that don't ask about errors */
+static bool sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_read_block(addr, len);
     addr += sd_part_offset(sd);
     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
-        fprintf(stderr, "sd_blk_read: read error on host side\n");
+        trace_sdcard_read_error(addr, len);
+        warn_report_once("sd: read error on the host side, reported to "
+                         "the guest");
+        memset(sd->data, 0, len);
+        return false;
     }
+    return true;
 }
 
-static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
+static bool sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
     addr += sd_part_offset(sd);
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
-        fprintf(stderr, "sd_blk_write: write error on host side\n");
+        trace_sdcard_write_error(addr, len);
+        warn_report_once("sd: write error on the host side, reported to "
+                         "the guest");
+        return false;
     }
+    return true;
 }
 
 static bool rpmb_calc_hmac(SDState *sd, const RPMBDataFrame *frame,
@@ -1495,7 +1527,9 @@ static void sd_erase(SDState *sd, uint32_t arg)
                 continue;
             }
         }
-        sd_blk_write(sd, erase_addr, erase_len);
+        if (!sd_blk_write(sd, erase_addr, erase_len)) {
+            sd->card_status |= R_CSR_ERROR_MASK;
+        }
     }
 }
 
@@ -2137,7 +2171,7 @@ static sd_rsp_type_t sd_cmd_READ_SINGLE_BLOCK(SDState *sd, SDRequest req)
         return sd_r1;
     }
 
-    sd_blk_read(sd, addr, blk_len);
+    sd->data_error = !sd_blk_read(sd, addr, blk_len);
     return sd_cmd_to_sendingdata(sd, req, addr, NULL, blk_len);
 }
 
@@ -2694,6 +2728,7 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
     int last_state;
     sd_rsp_type_t rtype;
     int rsplen;
+    bool stops_failed_write = false;
 
     if (!sd->blk || !blk_is_inserted(sd->blk)) {
         return 0;
@@ -2731,6 +2766,19 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
             rtype = sd_illegal;
             goto send_response;
         }
+    }
+
+    stops_failed_write = sd->data_error && req->cmd == 12 &&
+                         sd->state == sd_receivingdata_state;
+
+    /* CMD13 may poll a card while it transfers, ACMD13 starts a transfer */
+    if (sd->data_error && (req->cmd != 13 || sd->expecting_acmd ||
+                           sd->current_cmd == 17)) {
+        /* a single block read that failed has no data to send */
+        if (sd->state == sd_sendingdata_state && sd->current_cmd == 17) {
+            sd->state = sd_transfer_state;
+        }
+        sd->data_error = false;
     }
 
     last_state = sd->state;
@@ -2810,6 +2858,19 @@ send_response:
          * sent any response
          */
         sd->card_status &= ~CARD_STATUS_B;
+    }
+
+    /* The read came after this answer: the next one carries the error */
+    if (sd->data_error && rtype != sd_illegal && req->cmd == 17) {
+        sd->card_status |= CARD_ECC_FAILED;
+    }
+
+    /*
+     * A card programs after the CMD12 answer, so the status read next has
+     * the error too. 7.4's jz4740-mmc never reads the CMD12 answer.
+     */
+    if (stops_failed_write) {
+        sd->card_status |= R_CSR_ERROR_MASK;
     }
 
 #ifdef DEBUG_SD
@@ -2895,8 +2956,12 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
         if (sd_generic_write_data(sd, buf, &length)) {
             /* TODO: Check CRC before committing */
             sd->state = sd_programming_state;
-            sd_blk_write(sd, sd->data_start, sd->data_offset);
-            sd->blk_written ++;
+            if (sd_blk_write(sd, sd->data_start, sd->data_offset)) {
+                sd->blk_written++;
+            } else {
+                sd->card_status |= R_CSR_ERROR_MASK;
+                sd->data_error = true;
+            }
             sd->csd[14] |= 0x40;
             /* Bzzzzzzztt .... Operation complete.  */
             sd->state = sd_transfer_state;
@@ -2904,6 +2969,11 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
         break;
 
     case 25:  /* CMD25:  WRITE_MULTIPLE_BLOCK */
+        /* After a failed block the rest is ignored until CMD12 */
+        if (sd->data_error) {
+            break;
+        }
+
         /*
          * Only read one byte at a time. We will be called again with the
          * remaining.
@@ -2931,8 +3001,14 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
                     & EXT_CSD_PART_CONFIG_ACC_MASK;
             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
                 emmc_rpmb_blk_write(sd, sd->data_start, sd->data_offset);
-            } else {
-                sd_blk_write(sd, sd->data_start, sd->data_offset);
+            } else if (!sd_blk_write(sd, sd->data_start, sd->data_offset)) {
+                sd->card_status |= R_CSR_ERROR_MASK;
+                sd->data_error = true;
+                sd->data_offset = 0;
+                /* after the last announced block there is nothing to stop */
+                sd->state = sd->multi_blk_cnt == 1 ? sd_transfer_state
+                                                   : sd_receivingdata_state;
+                break;
             }
             sd->blk_written++;
             sd->data_start += blk_len;
@@ -3079,8 +3155,10 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
                     & EXT_CSD_PART_CONFIG_ACC_MASK;
             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
                 emmc_rpmb_blk_read(sd, sd->data_start, blk_len);
-            } else {
-                sd_blk_read(sd, sd->data_start, blk_len);
+            } else if (!sd->data_error &&
+                       !sd_blk_read(sd, sd->data_start, blk_len)) {
+                sd->card_status |= CARD_ECC_FAILED;
+                sd->data_error = true;
             }
         }
         *value = sd->data[sd->data_offset++];
@@ -3116,6 +3194,11 @@ static bool sd_receive_ready(SDState *sd)
 static bool sd_data_ready(SDState *sd)
 {
     return sd->state == sd_sendingdata_state;
+}
+
+static bool sd_data_error(SDState *sd)
+{
+    return sd->data_error;
 }
 
 static const SDProto sd_proto_spi = {
@@ -3461,6 +3544,7 @@ static void sdmmc_common_class_init(ObjectClass *klass, const void *data)
     sc->read_data = sd_read_data;
     sc->receive_ready = sd_receive_ready;
     sc->data_ready = sd_data_ready;
+    sc->data_error = sd_data_error;
     sc->get_inserted = sd_get_inserted;
     sc->get_readonly = sd_get_readonly;
 }
