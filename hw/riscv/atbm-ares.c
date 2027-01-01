@@ -515,9 +515,62 @@ static void ares_restart_later(Atbm6461State *s)
 }
 
 /*
+ * The devices the machine itself holds: the registers not modelled yet,
+ * the SMU overlay's counter and the software interrupts
+ */
+static void ares_reset_regs(Atbm6461State *s)
+{
+    g_hash_table_remove_all(s->regs);
+    s->wrtc_on = false;
+    s->wrtc_base = s->wrtc_load = 0;
+    timer_del(s->wrtc_timer);
+    s->plicsw_pend = s->plicsw_en = 0;
+    s->uart_lvl = 0;
+    qemu_set_irq(s->plicsw_irq, 0);
+    qemu_set_irq(s->yield_irq, 0);
+}
+
+/*
+ * At a system reset, beside the devices (which reset on their own), the
+ * memories come up as on a cold start too (a run's leftovers in the MAC's
+ * descriptor memory or the firmware's own data made the next boot assert)
+ */
+static void ares_reset(void *opaque)
+{
+    Atbm6461State *s = opaque;
+    MemoryRegion *ram[] = { &s->itcm, &s->dtcm, &s->mac_a, &s->mac_b,
+                            &s->mac_c, &s->sram };
+
+    ares_reset_regs(s);
+    for (int i = 0; i < ARRAY_SIZE(ram); i++) {
+        address_space_set(&address_space_memory, ram[i]->addr, 0,
+                          memory_region_size(ram[i]), MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
+/*
+ * The camera SoC's reset pin (or the chip's supply) resets the chip's
+ * devices as well as its core. RAM and the flash keep what they hold. Run
+ * on the core's thread, so the core is not in the middle of using them.
+ */
+static void ares_pin_reset_work(CPUState *cs, run_on_cpu_data data)
+{
+    Atbm6461State *s = data.host_ptr;
+
+    s->resetting = true;
+    s->nor->keep_data = true;
+    bus_cold_reset(sysbus_get_default());
+    ares_reset_regs(s);
+    s->nor->keep_data = false;
+    s->resetting = false;
+    ares_restart_work(cs, data);
+}
+
+/*
  * Lines into the core: 0 the SDIO host's hold of the CPU in reset (HIF
  * CONFIG[14]) and 3 its hold through the SMU's CPU_CTRL, 1 the camera SoC's
- * hold (the chip off, or its reset pin, from the link), 2 the power-up after
+ * hold (the chip off, or its reset pin, from the link), which resets the
+ * devices too, 2 the power-up after
  * that, a reset of every device as a power cycle does. A hold stops the core
  * and a release restarts it from the boot ROM's stand-in. 4 is the
  * watchdogs' last stage, which resets the machine: the link tells the SoC
@@ -545,6 +598,13 @@ static void ares_ctl(void *opaque, int n, int level)
         /* the harts' reset restarts the core */
         return;
     }
+    if (n == 1 && level && !(was & BIT(1))) {
+        cpu_pause(CPU(&s->cpus.harts[0]));
+        /* done before the link takes the SoC's next message */
+        run_on_cpu(CPU(&s->cpus.harts[0]), ares_pin_reset_work,
+                   RUN_ON_CPU_HOST_PTR(s));
+        return;
+    }
     if (!was && s->held) {
         cpu_pause(CPU(&s->cpus.harts[0]));
         ares_restart_later(s);
@@ -554,33 +614,6 @@ static void ares_ctl(void *opaque, int n, int level)
         if (runstate_is_running()) {
             cpu_resume(CPU(&s->cpus.harts[0]));
         }
-    }
-}
-
-/*
- * What the machine itself holds, beside the devices (which reset on their
- * own): the registers not modelled yet, the SMU overlay's counter and
- * the software interrupts, and the memories, which come up as on a cold
- * start (a run's leftovers in the MAC's descriptor memory or the
- * firmware's own data made the next boot assert)
- */
-static void ares_reset(void *opaque)
-{
-    Atbm6461State *s = opaque;
-    MemoryRegion *ram[] = { &s->itcm, &s->dtcm, &s->mac_a, &s->mac_b,
-                            &s->mac_c, &s->sram };
-
-    g_hash_table_remove_all(s->regs);
-    s->wrtc_on = false;
-    s->wrtc_base = s->wrtc_load = 0;
-    timer_del(s->wrtc_timer);
-    s->plicsw_pend = s->plicsw_en = 0;
-    s->uart_lvl = 0;
-    qemu_set_irq(s->plicsw_irq, 0);
-    qemu_set_irq(s->yield_irq, 0);
-    for (int i = 0; i < ARRAY_SIZE(ram); i++) {
-        address_space_set(&address_space_memory, ram[i]->addr, 0,
-                          memory_region_size(ram[i]), MEMTXATTRS_UNSPECIFIED);
     }
 }
 

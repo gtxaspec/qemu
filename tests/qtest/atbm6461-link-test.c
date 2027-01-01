@@ -28,6 +28,7 @@
 #define F_CONFIG        0x00
 #define F_BASE          0x10
 #define F_AHB           0x0c
+#define F_QUEUE         0x08
 #define CFG_CPU_RESET   0x4000
 #define HIF             0x0ab00000
 #define H_CONFIG        0x134
@@ -528,6 +529,37 @@ static void test_hold_reset(const void *accel)
     counting_chip_done(&c);
 }
 
+/*
+ * The camera SoC's reset pin resets the chip's devices: what the last run
+ * armed takes no more of the host's writes, during the hold or after it
+ */
+static void test_pin_reset(const void *accel)
+{
+    const uint32_t buf = SRAM + 0x1000;
+    /* armed, the offset in words */
+    const uint32_t desc = 0x20000 | 0x400;
+    Chip c;
+
+    counting_chip(&c, accel, true, "");
+    qtest_writel(c.qts, HIF, desc);
+    f1_write32(c.fd, F_QUEUE, 0xaaaaaaaa);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+
+    qtest_writel(c.qts, HIF, desc);
+    hold(c.qts, c.fd, BY_LINK, true);
+    g_assert_cmphex(qtest_readl(c.qts, HIF), ==, 0);
+    f1_write32(c.fd, F_QUEUE, 0x55555555);
+    f1_write32(c.fd, F_BASE, buf);
+    f1_write32(c.fd, F_AHB, 0x55555555);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+
+    hold(c.qts, c.fd, BY_LINK, false);
+    assert_runs(c.qts, 2);
+    f1_write32(c.fd, F_QUEUE, 0x55555555);
+    g_assert_cmphex(qtest_readl(c.qts, buf), ==, 0xaaaaaaaa);
+    counting_chip_done(&c);
+}
+
 static void vm_stop_cont(QTestState *qts, bool run)
 {
     qtest_qmp_assert_success(qts, run ? "{'execute': 'cont'}"
@@ -626,6 +658,8 @@ int main(int argc, char **argv)
 
     qtest_add_func("/atbm6461-link/hif", test_link);
     qtest_add_func("/atbm6461-link/chip-reset", test_chip_reset);
+    qtest_add_data_func("/atbm6461-link/pin-reset", "-accel tcg",
+                        test_pin_reset);
     qtest_add_data_func("/atbm6461-link/hold", "-accel tcg", test_hold);
     qtest_add_data_func("/atbm6461-link/hold/icount",
                         "-accel tcg -icount shift=auto,sleep=on", test_hold);
