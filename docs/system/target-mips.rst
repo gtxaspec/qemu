@@ -164,6 +164,32 @@ by name or as 32 * port + bit; ``ingenic-t40.`` for the T40 and T41,
 ``ingenic-a1.`` for the A1), and ``sd-cd=none`` wires it to no pin. The
 pin follows the monitor's ``eject`` and ``change``.
 
+A slot can hold a soldered eMMC instead: ``msc0=emmc`` for the first,
+``msc1=emmc`` for the second, as a machine option, with its contents in the
+``if=sd`` drive of the same ``index``::
+
+    qemu-system-mipsel -M ingenic-t41,msc0=emmc \
+        -drive file=emmc.img,format=raw,if=sd,discard=unmap ...
+
+It is an eMMC 5.1 part of the drive's size (above 2 GiB a multiple of 512
+bytes, as on hardware it is then addressed by sector), with TRIM, DISCARD,
+a cache and HS200 and HS400 in its EXT_CSD; how wide and how fast the bus
+runs is the host's choice. ``discard=unmap`` lets what the guest trims
+leave the image. An eMMC has no socket, so no card-detect pin moves; a
+kernel set up for a socket watches that pin all the same and then needs
+``sd-cd=<pin>``, as above. It cannot be ejected.
+
+- ``-global emmc.ext-csd-rev=7`` makes it a 5.0 part, which the thingino
+  3.10 kernel of the T10 to T31 needs (it refuses revision 8); 5 is a 4.41
+  part.
+- ``-global emmc.boot-partition-size=4M`` adds the two boot partitions, and
+  ``-global emmc.rpmb-partition-size=128K`` an RPMB partition. They come
+  from the start of the image (boot 1, boot 2, RPMB, then the user area).
+- ``-global emmc.boot-config=8`` sets the EXT_CSD's PARTITION_CONFIG.
+
+An SD NAND (an SD card soldered to the board) answers as a card: give the
+``if=sd`` drive alone, with ``sd-cd=none`` for a board without a switch.
+
 ``qemu-system-mipsel`` also builds for WebAssembly (wasm64) with
 Emscripten, to run under Node.js or in a browser; "Building for
 WebAssembly" in ``contrib/ingenic/README.md`` has the container, the
