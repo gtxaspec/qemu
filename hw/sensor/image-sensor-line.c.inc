@@ -157,6 +157,7 @@ static const ImageSensorLineMode image_sensor_sc4336p_line_modes[] = {
 
 static const ImageSensorLineTime image_sensor_sc4336p_line = {
     .hts = { 0x320c, 0x320d }, .vts = { 0x320e, 0x320f },
+    .hts_reset = 2800,
     .sig = { 0x36e9 }, .nsig = 1,
     .modes = image_sensor_sc4336p_line_modes,
     .n = ARRAY_SIZE(image_sensor_sc4336p_line_modes),
