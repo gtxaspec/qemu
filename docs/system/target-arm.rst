@@ -98,6 +98,7 @@ Board-specific documentation
    arm/raspi
    arm/collie
    arm/sx1
+   arm/sigmastar
    arm/stellaris
    arm/stm32
    arm/virt
