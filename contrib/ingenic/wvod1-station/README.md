@@ -6,7 +6,8 @@ Linux machine with no route to anything else. A motion event on the
 camera ends as a 1920x1080 H.264 and A-law clip that the station writes
 to its storage, as it does with the real pair. It shows that the model
 of the camera (its MCU, Wi-Fi chip, fuel gauge, light sensor, sensor and
-SD card; see "Wyze Cam Outdoor v1" in [../README.md](../README.md)) is
+SD card; see
+[wyze-cam-outdoor.rst](../../../docs/system/mips/wyze-cam-outdoor.rst)) is
 complete enough for the vendor's firmware to run its whole job, not
 only to boot.
 
@@ -68,7 +69,7 @@ On the machine:
   itself if the package has not (and removes it again on `cleanup`).
   `ffmpeg` is only for looking at the result.
 - A `qemu-system-mipsel` of this tree, built as in "Building and testing" of
-  [../README.md](../README.md) (the `mipsel-softmmu` target is enough), or a
+  [docs/devel/testing/ingenic.rst](../../../docs/devel/testing/ingenic.rst) (the `mipsel-softmmu` target is enough), or a
   release binary.
 
 ## Steps

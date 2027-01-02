@@ -31,13 +31,14 @@ Three ways in, on every family:
 
 The pads (`ingenic-gpio.in-pc`), the eFuse words (`efuse-security`,
 `efuse-keyhash`, `efuse-chipid`, `efuse-file`) and the RAM aliases are
-described in the "Boot ROM and secure boot" and "Supported variants"
-sections of [../README.md](../README.md). `-S -kernel <blank file>` is how
-the generator starts a machine without running it.
+described in "Boot ROM and secure boot" of
+[ingenic-boot.rst](../../../docs/system/mips/ingenic-boot.rst) and "Supported
+variants" of [ingenic.rst](../../../docs/system/mips/ingenic.rst).
+`-S -kernel <blank file>` is how the generator starts a machine without running it.
 
 On the T31, T23, T32, T33, T41 and A1 a RISC-V core (and the T33's TNPU
-core) runs the fast-boot firmware that the SPL loads; its boot is in the
-"Zeratul fast boot" section of the same README.
+core) runs the fast-boot firmware that the SPL loads; its boot is in
+[ingenic-fast-boot.rst](../../../docs/system/mips/ingenic-fast-boot.rst).
 
 ## How the models were checked
 
@@ -54,7 +55,7 @@ core) runs the fast-boot firmware that the SPL loads; its boot is in the
 - Other tests pin CRC32s, ramps and register values of an engine (LDC,
   JPEG, IPU, I2D, HLDC, CPM, UART and others) to a part; each names its
   origin in its header. The "Silicon corpora" section of
-  [../README.md](../README.md) lists them and what was left out.
+  [docs/devel/testing/ingenic.rst](../../../docs/devel/testing/ingenic.rst) lists them and what was left out.
 - Address-map facts (bootroms, the unmapped windows, RAM aliases) are
   checked by `ingenic-bootrom-test.c`, `ingenic-boot-test.c` and
   `ingenic-busregs-test.c`.

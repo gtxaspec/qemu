@@ -200,7 +200,7 @@ def once():
     image = tmp + "/image"
     pair(args.image, image)
     con_path, qmp_path = tmp + "/con", tmp + "/qmp"
-    # the board of README.md's "Wyze Cam Outdoor v2 MCU" section
+    # the board of docs/system/mips/wyze-cam-outdoor.rst
     extra = (
         "-qmp unix:%s,server=on,wait=off "
         "-device image-sensor,model=gc2063,bus=i2c0 "

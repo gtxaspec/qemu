@@ -36,7 +36,7 @@
 #                             Wi-Fi chip instead of the GMAC, for Wi-Fi only
 #                             cameras: -W atbm6062s,bus=msc1,ssid=X,psk=Y adds
 #                             -device atbm6062s,bus=msc1,ssid=X,psk=Y,netdev=w0
-#                             (README "Wi-Fi" lists the chips and their buses).
+#                             (docs/system/mips/ingenic-wifi.rst lists them).
 #
 # SOC / MACHINE
 #   -M, --machine NAME        QEMU machine type (default: ingenic-t31).
@@ -46,7 +46,7 @@
 #                             else ingenic-t31.
 #   -V, --variant NAME        Select the SoC sub-model for EFUSE identification.
 #                             libimp and thingino's soc tool read this.
-#                             Valid: the variants README.md lists, or qemu
+#                             Valid: those of docs/system/mips/ingenic.rst, or qemu
 #                                    (default: qemu)
 #
 # RISC-V CORE (T31, T23, T32, T33, T40, T41, A1)
