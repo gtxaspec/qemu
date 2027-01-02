@@ -72,6 +72,7 @@ jobs:
           cp build/qemu-system-mipsel build/qemu-system-riscv32 build/qemu-system-nds32 dist/
           cp -r contrib/ingenic dist/
           tar cf - docs/system/mips docs/system/arm/sigmastar.rst docs/devel/testing/ingenic.rst | tar xf - -C dist
+          find dist/ingenic -name '*.md' -exec perl -pi -e 's|\.\./docs/|docs/|g' {} +
           (cd dist && shasum -a 256 qemu-system-mipsel > qemu-system-mipsel.sha256 &&
            shasum -a 256 qemu-system-riscv32 > qemu-system-riscv32.sha256 &&
            shasum -a 256 qemu-system-nds32 > qemu-system-nds32.sha256)
