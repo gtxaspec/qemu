@@ -1600,6 +1600,9 @@ F: hw/sensor/opt3001.c
 F: hw/misc/ms32006.c
 F: hw/misc/motor-iic.c
 F: contrib/ingenic/
+F: docs/devel/testing/ingenic.rst
+F: docs/system/mips/ingenic*.rst
+F: docs/system/mips/wyze-cam-outdoor.rst
 F: tests/qtest/ingenic-*.c
 F: chardev/char-wasm.c
 

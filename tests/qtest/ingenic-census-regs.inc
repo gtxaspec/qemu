@@ -1,6 +1,6 @@
 /*
  * Each part's peripheral registers as its silicon read them, see
- * contrib/ingenic/README.md
+ * docs/devel/testing/ingenic.rst
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
